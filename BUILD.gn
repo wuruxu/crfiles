@@ -6,7 +6,6 @@ import("//build/config/ui.gni")
 import("//build/util/process_version.gni")
 import("//crpdf/crpdf_sources.gni")
 import("//libcr/locales.gni")
-import("//media/media_options.gni")
 import("//mojo/public/tools/bindings/mojom.gni")
 import("//testing/test.gni")
 import("//tools/grit/grit_rule.gni")
@@ -245,7 +244,7 @@ crfiles_sources = [
   "crfiles_trash.cc",
   "crfiles_trash.h",
   "crfiles_tray.h",
-  "crfiles_video_thumbnail.cc",
+  "crfiles_video_thumbnail_service.cc",
   "crfiles_video_thumbnail.h",
   "crfiles_video_thumbnail_client.cc",
   "crfiles_window.cc",
@@ -274,7 +273,6 @@ crfiles_sources = [
   "sharing/share_bubble_anchor.h",
   "single_button_row_layout.cc",
   "single_button_row_layout.h",
-  "third_party/libde265/de265.h",
   "third_party/libheif/heif.h",
   "third_party/libheif/heif_version.h",
 ]
@@ -301,6 +299,9 @@ mojom("crfiles_video_thumbnail_mojom") {
 action("crfiles_buildtime") {
   script = "tools/generate_buildtime.py"
   inputs = crfiles_sources + [
+             "//libcr/video_thumbnail_frame.cc",
+             "//libcr/video_thumbnail_frame.h",
+             "//libcr/third_party/libde265/de265.h",
              "crfiles_archive.mojom",
              "crfiles_network.mojom",
              "crfiles_search.mojom",
@@ -431,6 +432,7 @@ executable("crFiles") {
       "//crypto",
       "//libcr",
       "//libcr:svg",
+      "//libcr:video_thumbnail_frame",
       "//libcr:viz",
       "//media",
       "//mojo/core/embedder",
@@ -467,13 +469,6 @@ executable("crFiles") {
       "//ui/views",
       "//url",
     ]
-    if (media_use_ffmpeg) {
-      deps += [
-        "//third_party/dav1d",
-        "//third_party/ffmpeg",
-        "//third_party/ffmpeg:ffmpeg_features",
-      ]
-    }
   }
   deps += [
     "//crpdf:launch_options",

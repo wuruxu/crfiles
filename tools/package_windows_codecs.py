@@ -74,9 +74,9 @@ def main():
     groups = []
     for kind, folder, names, explicit, source, macro in (
         ('HEVC', runtime, ('libde265.dll', 'de265.dll'), bool(args.runtime),
-         'crfiles_video_thumbnail.cc', 'CRFILES_DE265_FUNCTIONS'),
+         project.parent / 'libcr/video_thumbnail_frame.cc', 'LIBCR_DE265_FUNCTIONS'),
         ('HEIF', heif_runtime, ('heif.dll',), bool(args.heif_runtime),
-         'crfiles_heic_thumbnail.cc', 'HEIC_SYMBOLS'),
+         project / 'crfiles_heic_thumbnail.cc', 'HEIC_SYMBOLS'),
     ):
         files = dlls(folder)
         decoder = next((files[name] for name in names if name in files), None)
@@ -106,7 +106,7 @@ def main():
     # to execute a Windows DLL on the Linux packaging host.
     selected = {}
     for kind, folder, files, decoder, source, macro in groups:
-        declarations = (project / source).read_text()
+        declarations = source.read_text()
         api = declarations.split(f'#define {macro}(V)', 1)[1].split('\n\n', 1)[0]
         required = set(re.findall(r'V\((\w+)\)', api))
         exported = set(re.findall(r'^\s+Name: (\S+)$', inspect(decoder, '--coff-exports'), re.MULTILINE))

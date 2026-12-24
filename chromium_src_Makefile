@@ -38,7 +38,7 @@ wf0:
 		if test -f "$$file"; then cp "$$file" "$$package/"; fi; \
 	done; \
 	python3 crFiles/tools/package_windows_codecs.py --out-dir "$(CRFILES_WIN_OUT_DIR)" --runtime "$(CRFILES_HEVC_RUNTIME_DIR)" --heif-runtime "$(CRFILES_HEIF_RUNTIME_DIR)" --destination "$$package"; \
-	cp crFiles/third_party/libde265/COPYING "$$package/licenses/libde265-COPYING"; \
+	cp libcr/third_party/libde265/COPYING "$$package/licenses/libde265-COPYING"; \
 	cp crFiles/third_party/libheif/COPYING "$$package/licenses/libheif-COPYING"; \
 	cp third_party/unrar/src/license.txt "$$package/licenses/UnRAR-LICENSE"; \
 	cp third_party/lzma_sdk/LICENSE "$$package/licenses/LZMA-SDK-LICENSE"; \
@@ -72,7 +72,7 @@ fmsix:
 		if test -f "$$file"; then cp "$$file" "$$package/"; fi; \
 	done; \
 	python3 crFiles/tools/package_windows_codecs.py --out-dir "$(CRFILES_WIN_OUT_DIR)" --runtime "$(CRFILES_HEVC_RUNTIME_DIR)" --heif-runtime "$(CRFILES_HEIF_RUNTIME_DIR)" --destination "$$package"; \
-	cp crFiles/third_party/libde265/COPYING "$$package/licenses/libde265-COPYING"; \
+	cp libcr/third_party/libde265/COPYING "$$package/licenses/libde265-COPYING"; \
 	cp crFiles/third_party/libheif/COPYING "$$package/licenses/libheif-COPYING"; \
 	cp third_party/unrar/src/license.txt "$$package/licenses/UnRAR-LICENSE"; \
 	cp third_party/lzma_sdk/LICENSE "$$package/licenses/LZMA-SDK-LICENSE"; \
