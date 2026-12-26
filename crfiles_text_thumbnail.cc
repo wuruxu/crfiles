@@ -102,12 +102,12 @@ std::optional<std::u16string> DecodeText(std::string bytes, bool truncated) {
 }
 bool IsTextThumbnailPath(const base::FilePath& path) {
   if (base::EqualsCaseInsensitiveASCII(path.BaseName().AsUTF8Unsafe(), "Makefile")) return true;
-  constexpr std::array extensions = {FILE_PATH_LITERAL(".conf"), FILE_PATH_LITERAL(".md"),
+  constexpr std::array extensions = {FILE_PATH_LITERAL(".conf"),
       FILE_PATH_LITERAL(".txt"), FILE_PATH_LITERAL(".bat"), FILE_PATH_LITERAL(".sh"),
       FILE_PATH_LITERAL(".ini"), FILE_PATH_LITERAL(".json"), FILE_PATH_LITERAL(".yaml"),
       FILE_PATH_LITERAL(".yml"), FILE_PATH_LITERAL(".log"), FILE_PATH_LITERAL(".cfg"),
       FILE_PATH_LITERAL(".toml"), FILE_PATH_LITERAL(".csv"), FILE_PATH_LITERAL(".xml"),
-      FILE_PATH_LITERAL(".markdown"), FILE_PATH_LITERAL(".bash"), FILE_PATH_LITERAL(".zsh"),
+      FILE_PATH_LITERAL(".bash"), FILE_PATH_LITERAL(".zsh"),
       FILE_PATH_LITERAL(".cmd"), FILE_PATH_LITERAL(".ps1"), FILE_PATH_LITERAL(".patch"),
       FILE_PATH_LITERAL(".cc"), FILE_PATH_LITERAL(".h"), FILE_PATH_LITERAL(".desktop"),
       FILE_PATH_LITERAL(".cpp"), FILE_PATH_LITERAL(".c")};

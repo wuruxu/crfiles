@@ -56,6 +56,7 @@
 #include "crFiles/crfiles_network.h"
 #include "crFiles/crfiles_archive.h"
 #include "crFiles/crfiles_video_thumbnail.h"
+#include "crFiles/crfiles_office_thumbnail.h"
 #include "crFiles/crfiles_version.h"
 #include "crFiles/crfiles_window.h"
 #include "libcr/viz_context_factory.h"
@@ -473,6 +474,27 @@ int CrFilesEntry(int argc, char** argv) {
   mojo::core::Configuration mojo_configuration;
   mojo_configuration.is_broker_process = true;
   mojo::core::Init(mojo_configuration);
+  if (base::CommandLine::ForCurrentProcess()->HasSwitch(crfiles::kOfficePreviewProcessSwitch)) {
+#if BUILDFLAG(IS_WIN)
+    ui::ScopedOleInitializer ole_initializer;
+#endif
+    base::FeatureList::InitInstance("", "");
+    base::i18n::InitializeICU();
+    ui::RegisterPathProvider();
+    base::SingleThreadTaskExecutor executor(base::MessagePumpType::UI);
+    base::ThreadPoolInstance::CreateAndStartWithDefaultParams("OfficePreview");
+    base::ScopedClosureRunner shutdown(base::BindOnce([] { base::ThreadPoolInstance::Get()->Shutdown(); }));
+    base::Thread thread("OfficePreviewIPC");
+    if (!thread.StartWithOptions(base::Thread::Options(base::MessagePumpType::IO,0))) return 1;
+    mojo::core::ScopedIPCSupport ipc(thread.task_runner(),mojo::core::ScopedIPCSupport::ShutdownPolicy::CLEAN);
+    const auto locale = ResolveLocale(base::i18n::GetConfiguredLocale());
+    base::i18n::SetICUDefaultLocale(locale);
+    InitializeResources(locale);
+    gfx::InitializeFonts();
+    int result = crfiles::RunOfficePreviewProcess();
+    ui::ResourceBundle::CleanupSharedInstance();
+    return result;
+  }
   if (base::CommandLine::ForCurrentProcess()->HasSwitch(crfiles::kVideoThumbnailProcessSwitch)) {
     base::FeatureList::InitInstance("", "");
     return crfiles::RunVideoThumbnailProcess();

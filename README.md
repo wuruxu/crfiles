@@ -87,29 +87,19 @@ controls, menu, SVG renderer, themes and Viz compositor.
 - macOS uses the system window shadow. Other platforms draw the restored
   window's shadow and 12-pixel rounded corners; maximizing or entering fullscreen
   removes the shadow margins and corner rounding.
-- Chrome-style tabs occupy the titlebar and meet the navigation surface.
-  Drag tabs horizontally to reorder them without changing the selected page;
-  neighboring tabs slide aside and the dragged tab animates into its final slot.
-  Tab widths adapt from 184 down to 80 DIPs as space shrinks, with horizontal
-  scrolling retained when the minimum widths no longer fit. Order is saved in
-  the workspace.
-  Unpinned inactive tabs show their close button only while hovered; the active
-  unpinned tab keeps it visible. Pinned tabs have no close button. The New Tab
-  button follows the last tab when space permits and stays at the right edge
-  when tabs overflow, with 2 DIP horizontal margins and a centered 14 DIP icon
-  inside a compact 25 DIP button.
-  Its background highlights only on hover or press.
-  Selecting or adding a tab, and resizing the strip, reveals the active tab
-  after layout. Tab scrolling stays synchronized with layout so newly added tabs
-  are revealed using the updated content width, without waiting for a compositor
-  commit. Tab context
-  menus offer New Tab, Pin/Unpin, Close, and Close other tabs. Pinned tabs stay
-  ahead of ordinary tabs, can be reordered within their group, and survive Close
-  other tabs; their pinned state is saved with the workspace.
-  New Tab uses the add icon. In fullscreen, moving to the top edge reveals a circular
-  exit-fullscreen button with a slide and fade animation. Each
-  tab keeps its directory, navigation history, selected files, view mode and
-  scroll position. Tabs overflow horizontally. View options are independent per tab.
+- crFiles and crOffice share the titlebar tab strip in `//libcr:tab_strip`.
+  Regular tabs use 112–208 DIP slots. Pinned tabs use 44 DIP slots with a
+  separate scrolling area. Middle-click closes a tab. Escape cancels a drag.
+  Dragging to either edge scrolls the strip.
+- Use the tab context menu to create a color group or join an existing group.
+  Click its header to collapse or expand, right-click to rename or choose one
+  of nine colors, and drag the header to move the entire group. Pinning a tab
+  removes it from its group. The workspace saves tab order, groups, colors,
+  collapsed state and pane trees. A split tab moves as one unit.
+- Search tabs by name, path or group, including collapsed groups. Recently
+  closed tabs retain their pane trees. Hover cards use current directory data
+  and cached thumbnails. Viewing a card never opens a deferred folder.
+- In fullscreen, moving to the top edge reveals the exit-fullscreen button.
 - Breadcrumb segments navigate to parent folders; double-clicking the path bar
   opens an editable
   capsule-shaped path field. A segment click starts navigation immediately;
@@ -345,7 +335,12 @@ controls, menu, SVG renderer, themes and Viz compositor.
 | Shortcut | Action |
 | --- | --- |
 | Ctrl+T / Ctrl+W | New / close tab |
-| Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
+| Ctrl+Shift+T | Reopen the last closed tab |
+| Ctrl+Shift+A | Search open and recently closed tabs |
+| Ctrl+Tab / Ctrl+Shift+Tab | Cycle visible tabs in recent-use order, forward or backward |
+| Ctrl+F6 | Focus the active tab |
+| Ctrl+Shift+Page Up / Page Down | Move the active tab |
+| Shift+F10 | Open the focused tab's menu |
 | Ctrl+L (Cmd+L on macOS) | Edit the address and select the path |
 | Alt+Left / Alt+Right | Back / forward |
 | F5 | Refresh |
@@ -733,16 +728,43 @@ Writes use atomic replacement and eviction follows recent use. Linux stores reco
 
 ## Virtual file views
 
-Enable **Preview images on hover** in **Settings → General** (off by default).
-The preference is saved and takes effect immediately. Hover over an image entry
+Enable **Preview images and documents on hover** in **Settings → General** (off by default).
+The preference is saved and takes effect immediately. Hover over an image, Markdown file or Office document
 in List or Icon mode for about 400 ms to see a rounded
-preview, including SVG images. It fits within 360 × 280 display pixels and the
+preview. Images (including SVG) fit within 360 × 280 display pixels. Document previews fit within 600 × 640 display pixels. Each preview fits the
 available window space, preserves aspect ratio, and avoids covering the hovered
 row. A cached thumbnail appears first when available, followed by a sharper
 worker-decoded image. The overlay uses a 120 ms fade, does not take focus or
 intercept clicks, and closes on scrolling, dragging, navigation, or pointer exit.
 Each window runs at most one hover decode at a time; canceled requests cannot
 replace a newer preview.
+
+DOCX, XLSX and PPTX thumbnails use the stored Office poster when available.
+A separate process renders the first page, the active visible worksheet or the
+first slide when the poster is missing or a larger hover preview is requested.
+The renderer takes a read-only file handle and returns pixels and a quality
+status. An incomplete page falls back to the poster when available. Only a
+successful full preview can replace an existing row thumbnail in memory or
+on disk. Each Office format has an independent cache version. Spreadsheet
+cache keys also include the locale. Transient helper failures get up to two
+retries while the row remains in range. The document
+limit for layout is 64 MiB. Larger files can still display an embedded poster.
+On Linux, Windows and macOS the crFiles helper runs the shared
+`//crOffice:office_preview` renderer with `--office-preview-service`.
+It approximates layout and uses stored spreadsheet values. The Linux shared
+build includes the renderer in `libcr.so`. No crOffice installation or editor
+resources are required.
+Files that cannot be previewed keep their normal icon. Opening a document still
+uses its associated application.
+
+Markdown files (`.md`, `.markdown`, `.mdown`, `.mkd`) use the same helper and
+renderer in List and Icon modes. The preview reads up to 12 KiB and 64 lines
+of UTF-8 or BOM-marked UTF-16. It draws headings, emphasis, links, lists,
+tasks, quotes, tables and fenced code with basic highlighting. It skips
+closed YAML front matter when body text follows, joins soft-wrapped paragraphs
+and preserves nested list indentation. Image references
+show their alt text. The helper never opens linked files or fetches URLs.
+Markdown thumbnails are cached only in memory.
 
 Visible folder panes watch their directories for external changes on Linux and
 Windows. Panes showing the same path share a watcher and directory reads.
@@ -1090,15 +1112,15 @@ path input. Hover/press feedback does not change segment widths.
 ## Plain-text thumbnails
 
 In **Icon** mode, sizes **64, 96 and 128** can show a paper-style content preview
-for recognized text extensions, including `.conf`, `.md`, `.txt`, `.bat`, `.sh`,
+for recognized text extensions, including `.conf`, `.txt`, `.bat`, `.sh`,
 `.ini`, `.json`, `.yaml`, `.yml`, `.log`, `.cfg`, `.toml`, `.csv`, `.xml`,
-`.markdown`, `.bash`, `.zsh`, `.cmd` and `.ps1`. List mode and icon sizes of
+`.bash`, `.zsh`, `.cmd` and `.ps1`. List mode and icon sizes of
 48 or below keep the normal type icon, even if a text thumbnail is cached.
 
 A worker reads at most the first **16 KiB** and draws at most the first **5 lines**,
 with tabs expanded and long lines clipped. UTF-8 and BOM-marked UTF-16 are
 supported; binary controls or invalid encoding fall back to the type icon.
-Text is drawn without syntax highlighting or Markdown formatting, using basic
+Text is drawn without syntax highlighting, using basic
 glyph rendering with font fallback (not full bidirectional/complex-script layout).
 Linux resolves missing glyphs with worker-local Fontconfig queries and reuses
 resolved typefaces within each thumbnail; unavailable glyphs use a replacement.

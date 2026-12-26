@@ -1,0 +1,18 @@
+module crfiles.mojom;
+import "mojo/public/mojom/base/file.mojom";
+import "mojo/public/mojom/base/shared_memory.mojom";
+
+struct OfficeBitmap {
+  uint32 width;
+  uint32 height;
+  // Tightly packed, premultiplied N32. No native object crosses the pipe.
+  mojo_base.mojom.ReadOnlySharedMemoryRegion pixels;
+};
+
+enum DocumentKind { kOoxml, kMarkdown };
+
+enum PreviewStatus { kUnavailable, kRetry, kPartial, kEmbedded, kRendered };
+
+interface OfficePreview {
+  Render(mojo_base.mojom.ReadOnlyFile file, DocumentKind kind, uint32 edge) => (PreviewStatus status, OfficeBitmap? bitmap);
+};

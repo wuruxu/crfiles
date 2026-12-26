@@ -24,6 +24,7 @@
 #include "net/base/filename_util.h"
 #include "ui/display/screen.h"
 #include <algorithm>
+#include <functional>
 #include <deque>
 #include <functional>
 #include <atomic>
@@ -100,6 +101,7 @@
 #include "crFiles/crfiles_heic_thumbnail.h"
 #include "crFiles/crfiles_text_thumbnail.h"
 #include "crFiles/crfiles_video_thumbnail.h"
+#include "crFiles/crfiles_office_thumbnail.h"
 #include "chrome/app/vector_icons/vector_icons.h"
 #include "net/base/mime_util.h"
 #include "crFiles/crfiles_frame_view.h"
@@ -189,6 +191,8 @@
 #include "ui/views/controls/scroll_view.h"
 #include "ui/views/controls/scrollbar/base_scroll_bar_thumb.h"
 #include "libcr/overlay_scroll_bar.h"
+#include "libcr/tab_strip/tab_strip.h"
+#include "libcr/tab_strip/tab_hover_card.h"
 #include "ui/views/controls/textfield/textfield.h"
 #include "ui/views/controls/textfield/textfield_controller.h"
 #include "ui/views/layout/box_layout.h"
@@ -601,6 +605,8 @@ struct EntryVisuals {
   int thumbnail_display_edge = 0;
   bool thumbnail_display_only = false;
   bool thumbnail_attempted = false;
+  unsigned document_retries = 0;
+  base::TimeTicks document_retry_at;
   std::array<bool, kFileIconSizes.size()> icon_loaded = {};
   std::array<unsigned, kFileIconSizes.size()> icon_attempts = {};
   std::array<base::TimeTicks, kFileIconSizes.size()> icon_retry_at = {};
@@ -719,7 +725,9 @@ std::vector<size_t> SortDirectory(std::vector<SortRecord> records, FileSort mode
   for (auto& index : order) index = records[index].index;
   return order;
 }
-enum class FileVisualLane { kCache, kRaster, kPdf, kVideo };
+enum class FileVisualLane { kCache, kRaster, kPdf, kVideo, kDocument, kCount };
+constexpr size_t kVisualLaneCount = static_cast<size_t>(FileVisualLane::kCount);
+constexpr size_t kLargeRasterQueue = kVisualLaneCount;
 constexpr std::array kFileIconRetryDelays = {
     base::Milliseconds(250), base::Seconds(1), base::Seconds(3)};
 bool UsesApplicationIcon(const base::FilePath& path, bool directory) {
@@ -745,6 +753,7 @@ struct FileVisualResult {
   gfx::ImageSkia icon;
   gfx::ImageSkia thumbnail;
   bool retry_icon = false;
+  bool retry_document = false;
 };
 struct FileRowRange {
   uint64_t model_generation;
@@ -783,7 +792,7 @@ std::vector<FileVisualResult> LoadFileVisuals(std::vector<FileVisualRequest> bat
     }
     if (item.thumbnail && !stopped())
       result.thumbnail = item.probe ? FindCachedThumbnail(item.path, kFileIconSizes.back(), item.canceled) :
-          LoadCachedThumbnail(item.path, kFileIconSizes.back(), item.canceled);
+          LoadCachedThumbnail(item.path, kFileIconSizes.back(), item.canceled, &result.retry_document);
     // Return canceled items too, so the UI releases their pending reservations.
     results.push_back(std::move(result));
   }
@@ -3937,434 +3946,7 @@ class FileButton : public views::LabelButton {
 };
 BEGIN_METADATA(FileButton)
 END_METADATA
-constexpr int kTabIconSize = 18;
-constexpr int kTabIconSpacing = 2;
-constexpr int kTabMinimumWidth = 80 + kTabIconSize + kTabIconSpacing;
-constexpr int kTabPreferredWidth = 184 + kTabIconSize + kTabIconSpacing;
-class TabButton : public views::LabelButton, public views::ContextMenuController,
-                  public ui::SimpleMenuModel::Delegate {
-  METADATA_HEADER(TabButton, views::LabelButton)
- public:
-  void SetTabMenu(bool pinned, base::RepeatingCallback<void(int)> action) {
-    pinned_ = pinned; menu_action_ = std::move(action);
-    UpdateCloseVisibility();
-    set_context_menu_controller(this);
-    if (pinned_) {
-      SetTooltipText(std::u16string(GetText()) + u" · " + Text(IDS_CRFILES_PIN));
-      pin_icon_ = AddChildView(std::make_unique<views::ImageView>());
-      pin_icon_->SetProperty(views::kViewIgnoredByLayoutKey, true);
-      pin_icon_->SetCanProcessEventsWithinSubtree(false);
-      pin_icon_->SetImage(ui::ImageModel::FromVectorIcon(kKeepIcon, ui::kColorSysOnSurfaceSecondary, 14));
-    }
-  }
-  bool pinned() const { return pinned_; }
-  void ShowContextMenuForViewImpl(views::View*, const gfx::Point& point,
-                                 ui::mojom::MenuSourceType type) override {
-    menu_runner_.reset();
-    menu_ = std::make_unique<ui::SimpleMenuModel>(this);
-    menu_->AddItem(0, Text(IDS_CRFILES_NEW_TAB));
-    menu_->AddSeparator(ui::NORMAL_SEPARATOR);
-    menu_->AddItem(1, Text(pinned_ ? IDS_CRFILES_UNPIN : IDS_CRFILES_PIN));
-    menu_->AddSeparator(ui::NORMAL_SEPARATOR);
-    menu_->AddItem(2, Text(IDS_CRFILES_CLOSE));
-    menu_->AddItem(3, Text(IDS_CRFILES_CLOSE_OTHER_TABS));
-    menu_runner_ = std::make_unique<views::MenuRunner>(menu_.get(), views::MenuRunner::CONTEXT_MENU);
-    menu_runner_->RunMenuAt(GetWidget(), nullptr, gfx::Rect(point, gfx::Size()),
-        views::MenuAnchorPosition::kTopLeft, type);
-  }
-  void ExecuteCommand(int command, int) override {
-    base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(FROM_HERE,
-        base::BindOnce(menu_action_, command));
-  }
-  void OnMouseEntered(const ui::MouseEvent& event) override {
-    views::LabelButton::OnMouseEntered(event); UpdateCloseVisibility();
-  }
-  void OnMouseExited(const ui::MouseEvent& event) override {
-    views::LabelButton::OnMouseExited(event); UpdateCloseVisibility();
-  }
-  using DragCallback = base::RepeatingCallback<void(int, bool)>;
-  void SetDragCallback(DragCallback callback) {
-    pressed_ = dragging_ = false;
-    drag_callback_ = std::move(callback);
-  }
-  bool OnMousePressed(const ui::MouseEvent& event) override {
-    pressed_ = event.IsOnlyLeftMouseButton();
-    double_click_ = pressed_ && event.GetClickCount() == 2;
-    dragging_ = false;
-    press_point_ = event.location();
-    views::View::ConvertPointToScreen(this, &press_point_);
-    return views::LabelButton::OnMousePressed(event);
-  }
-  bool OnMouseDragged(const ui::MouseEvent& event) override {
-    if (!pressed_ || !drag_callback_) return views::LabelButton::OnMouseDragged(event);
-    auto point = event.location();
-    views::View::ConvertPointToScreen(this, &point);
-    drag_delta_ = point.x() - press_point_.x();
-    if (!dragging_ && std::abs(drag_delta_) < 6) return true;
-    dragging_ = true;
-    drag_callback_.Run(drag_delta_, false);
-    return true;
-  }
-  void OnMouseReleased(const ui::MouseEvent& event) override {
-    const bool double_click = std::exchange(double_click_, false);
-    pressed_ = false;
-    if (dragging_) {
-      dragging_ = false;
-      views::LabelButton::OnMouseCaptureLost();
-      drag_callback_.Run(drag_delta_, true);
-      return;
-    }
-    if (double_click && HitTestPoint(event.location()) && GetWidget()) {
-      auto* window = GetWidget()->GetTopLevelWidget();
-      if (!window->IsClosed() && !window->IsFullscreen() &&
-          window->widget_delegate()->CanMaximize() && !IsCrFilesWindowBlockedByModal(window)) {
-        views::LabelButton::OnMouseCaptureLost();
-        // Finish mouse dispatch before changing window bounds or tab layout.
-        base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(FROM_HERE,
-            base::BindOnce([](base::WeakPtr<views::Widget> widget) {
-              if (!widget || widget->IsClosed() || widget->IsFullscreen() ||
-                  !widget->widget_delegate()->CanMaximize() ||
-                  IsCrFilesWindowBlockedByModal(widget.get())) return;
-              if (widget->IsMaximized()) widget->Restore();
-              else widget->Maximize();
-            }, window->GetWeakPtr()));
-        return;
-      }
-    }
-    views::LabelButton::OnMouseReleased(event);
-  }
-  void OnMouseCaptureLost() override {
-    double_click_ = false;
-    pressed_ = false;
-    if (dragging_) {
-      dragging_ = false;
-      drag_callback_.Run(drag_delta_, true);
-    }
-    views::LabelButton::OnMouseCaptureLost();
-  }
-  TabButton(base::RepeatingClosure select, base::RepeatingClosure close, std::u16string title, bool active)
-      : views::LabelButton(std::move(select), title), active_(active) {
-    SetNotifyEnterExitOnChild(true);
-    // The custom tab background is drawn on the translucent window frame.
-    label()->SetSubpixelRenderingEnabled(false);
-    AnimateButton(this);
-    SetFocusBehavior(views::View::FocusBehavior::NEVER);
-    SetRequestFocusOnPress(false);
-    // Tab geometry paints its own hover/pressed state; the generic ink drop
-    // would add a second rounded rectangle over the Chrome-shaped tab.
-    views::InkDrop::Get(this)->SetMode(views::InkDropHost::InkDropMode::OFF);
-    SetInstallFocusRingOnFocus(false);
-    SetBorder(views::CreateEmptyBorder(gfx::Insets::TLBR(5, 16, 0, 32)));
-    SetHorizontalAlignment(gfx::ALIGN_LEFT);
-    SetTooltipText(title);
-    SetEnabledTextColors(active ? ui::kColorSysOnSurface : ui::kColorSysOnSurfaceSecondary);
-    SetImageLabelSpacing(kTabIconSpacing);
-    SetLocationIcon(ui::ImageModel::FromVectorIcon(vector_icons::kFolderOpenIcon, ui::kColorSysOnSurfaceSecondary, kTabIconSize));
-    close_ = AddIconButton(this, kCloseIcon, IDS_CRFILES_CLOSE, std::move(close));
-    close_->SetFocusBehavior(views::View::FocusBehavior::NEVER);
-    close_->SetRequestFocusOnPress(false);
-    close_->SetProperty(views::kViewIgnoredByLayoutKey, true);
-    close_->SetBorder(views::CreateEmptyBorder(4));
-    close_->SetPreferredSize(gfx::Size(24, 24));
-    close_->SetHorizontalAlignment(gfx::ALIGN_CENTER);
-    close_->SetImageModel(views::Button::STATE_NORMAL,
-        ui::ImageModel::FromVectorIcon(kCloseIcon, ui::kColorSysOnSurface, 16));
-    for (auto state : {views::Button::STATE_HOVERED, views::Button::STATE_PRESSED})
-      close_->SetImageModel(state, ui::ImageModel::FromVectorIcon(kCloseIcon, ui::kColorSysPrimary, 16));
-    views::InstallCircleHighlightPathGenerator(close_);
-    UpdateCloseVisibility();
-  }
-  void SetLocationIcon(const ui::ImageModel& icon) {
-    if (location_icon_ == icon) return;
-    location_icon_ = icon;
-    search_state_.reset();
-    if (search_icon_) {
-      search_icon_->SetVisible(false);
-      search_spinner_->Stop(); search_spinner_->SetVisible(false);
-    }
-    SetBorder(views::CreateEmptyBorder(gfx::Insets::TLBR(5, 16, 0, 32)));
-    SetImageModel(views::Button::STATE_NORMAL, icon);
-    SetTooltipText(std::u16string(GetText()) + (pinned_ ? u" · " + Text(IDS_CRFILES_PIN) : std::u16string()));
-  }
-  void SetSearchState(SearchPageState state) {
-    if (search_state_ == state) return;
-    search_state_ = state;
-    SetImageModel(views::Button::STATE_NORMAL, ui::ImageModel());
-    SetBorder(views::CreateEmptyBorder(gfx::Insets::TLBR(5, 16 + kTabIconSize + kTabIconSpacing, 0, 32)));
-    if (!search_icon_) {
-      search_icon_ = AddChildView(std::make_unique<views::ImageView>());
-      search_spinner_ = AddChildView(std::make_unique<views::Throbber>(kTabIconSize));
-      for (views::View* view : {static_cast<views::View*>(search_icon_.get()), static_cast<views::View*>(search_spinner_.get())}) {
-        view->SetProperty(views::kViewIgnoredByLayoutKey, true);
-        view->SetCanProcessEventsWithinSubtree(false);
-      }
-      search_spinner_->SetColorId(ui::kColorSysPrimary);
-    }
-    const gfx::VectorIcon* icon = &vector_icons::kSearchIcon;
-    int description = IDS_CRFILES_SEARCH_READY;
-    switch (state) {
-      case SearchPageState::kRunning: description = IDS_CRFILES_SEARCH_RUNNING; break;
-      case SearchPageState::kPaused: icon = &vector_icons::kPauseIcon; description = IDS_CRFILES_SEARCH_PAUSED; break;
-      case SearchPageState::kComplete: icon = &kCheckSmallIcon; description = IDS_CRFILES_SEARCH_COMPLETE; break;
-      case SearchPageState::kCanceled: icon = &kCloseIcon; description = IDS_CRFILES_SEARCH_CANCELED; break;
-      case SearchPageState::kFailed: icon = &vector_icons::kErrorFilledIcon; description = IDS_CRFILES_SEARCH_FAILED; break;
-      case SearchPageState::kReady: break;
-    }
-    const bool working = state == SearchPageState::kRunning;
-    search_icon_->SetVisible(!working); search_spinner_->SetVisible(working);
-    if (working) search_spinner_->Start(); else search_spinner_->Stop();
-    search_icon_->SetImage(ui::ImageModel::FromVectorIcon(*icon,
-        state == SearchPageState::kFailed ? ui::kColorSysError : ui::kColorSysPrimary, kTabIconSize));
-    SetTooltipText(std::u16string(GetText()) + u" · " + Text(description) +
-        (pinned_ ? u" · " + Text(IDS_CRFILES_PIN) : std::u16string()));
-    InvalidateLayout(); SchedulePaint();
-  }
-  void AddedToWidget() override {
-    views::LabelButton::AddedToWidget();
-    paint_active_subscription_ = GetWidget()->RegisterPaintAsActiveChangedCallback(
-        base::BindRepeating([](TabButton* tab) { tab->SchedulePaint(); }, base::Unretained(this)));
-    SchedulePaint();
-  }
-  void RemovedFromWidget() override {
-    paint_active_subscription_ = {};
-    views::LabelButton::RemovedFromWidget();
-  }
-  void OnThemeChanged() override {
-    views::LabelButton::OnThemeChanged();
-    SchedulePaint();
-  }
-  void Layout(PassKey) override {
-    UpdateCloseVisibility();
-    LayoutSuperclass<views::LabelButton>(this);
-    close_->SetBounds(std::max(0, width() - 34), (height() - 24) / 2, 24, 24);
-    if (pin_icon_) pin_icon_->SetBounds(std::max(0, width() - 29), (height() - 14) / 2, 14, 14);
-    if (search_icon_) {
-      search_icon_->SetBounds(16, (height() - kTabIconSize) / 2, kTabIconSize, kTabIconSize);
-      search_spinner_->SetBounds(16, (height() - kTabIconSize) / 2, kTabIconSize, kTabIconSize);
-    }
-  }
-  void OnPaintBackground(gfx::Canvas* canvas) override {
-    if (!active_) {
-      const bool frame_active = GetWidget()->ShouldPaintAsActive();
-      canvas->FillRect(GetLocalBounds(), GetColorProvider()->GetColor(frame_active ?
-          ui::kColorSysHeader : ui::kColorSysHeaderInactive));
-      cc::PaintFlags hover;
-      hover.setAntiAlias(true);
-      hover.setColor(GetColorProvider()->GetColor(frame_active ?
-          ui::kColorSysStateHeaderHover : ui::kColorSysStateHeaderHoverInactive));
-      hover.setAlphaf(hover.getAlphaf() * (GetState() == STATE_PRESSED ? 1.f :
-          static_cast<float>(hover_animation().GetCurrentValue())));
-      canvas->DrawRoundRect(gfx::Rect(6, 3, std::max(0, width() - 12), height() - 6), 8, hover);
-      if (HasFocus()) {
-        hover.setStyle(cc::PaintFlags::kStroke_Style); hover.setStrokeWidth(2);
-        hover.setColor(GetColorProvider()->GetColor(ui::kColorSysPrimary));
-        canvas->DrawRoundRect(gfx::Rect(6, 3, std::max(0, width() - 12), height() - 6), 8, hover);
-      }
-      canvas->DrawLine(gfx::Point(width() - 1, 10), gfx::Point(width() - 1, height() - 10),
-          GetColorProvider()->GetColor(ui::kColorSysOnHeaderDivider));
-    } else {
-      cc::PaintFlags flags;
-      flags.setAntiAlias(true);
-      flags.setColor(GetColorProvider()->GetColor(NavigationColor(this)));
-      const float w = width(), h = height();
-      SkPathBuilder path;
-      path.moveTo(0, h).cubicTo(5, h, 8, h - 3, 8, h - 8)
-          .lineTo(8, 14).cubicTo(8, 8, 12, 4, 18, 4)
-          .lineTo(w - 18, 4).cubicTo(w - 12, 4, w - 8, 8, w - 8, 14)
-          .lineTo(w - 8, h - 8).cubicTo(w - 8, h - 3, w - 5, h, w, h)
-          .close();
-      const auto shape = path.detach();
-      canvas->DrawPath(shape, flags);
-      flags.setColor(GetColorProvider()->GetColor(ui::kColorSysPrimary));
-      flags.setAlphaf(GetState() == STATE_PRESSED ? 0.12f :
-          0.06f * static_cast<float>(hover_animation().GetCurrentValue()));
-      canvas->DrawPath(shape, flags);
-      if (HasFocus()) {
-        flags.setColor(GetColorProvider()->GetColor(ui::kColorSysPrimary));
-        flags.setStyle(cc::PaintFlags::kStroke_Style); flags.setStrokeWidth(2);
-        canvas->DrawPath(shape, flags);
-      }
-    }
-  }
- private:
-  void UpdateCloseVisibility() {
-    if (close_) close_->SetVisible(!pinned_ && (active_ || IsMouseHovered()));
-  }
-  bool pinned_ = false;
-  base::RepeatingCallback<void(int)> menu_action_;
-  std::unique_ptr<ui::SimpleMenuModel> menu_;
-  std::unique_ptr<views::MenuRunner> menu_runner_;
-  DragCallback drag_callback_;
-  gfx::Point press_point_;
-  int drag_delta_ = 0;
-  bool pressed_ = false, dragging_ = false;
-  bool double_click_ = false;
-  std::optional<SearchPageState> search_state_;
-  ui::ImageModel location_icon_;
-  raw_ptr<views::ImageView> pin_icon_ = nullptr;
-  raw_ptr<views::ImageView> search_icon_ = nullptr;
-  raw_ptr<views::Throbber> search_spinner_ = nullptr;
-  base::CallbackListSubscription paint_active_subscription_;
-  bool active_;
-  raw_ptr<views::LabelButton> close_ = nullptr;
-};
-BEGIN_METADATA(TabButton)
-END_METADATA
-
-class TabStrip : public views::View {
-  METADATA_HEADER(TabStrip, views::View)
- public:
-  explicit TabStrip(base::RepeatingCallback<void(size_t, size_t)> reorder)
-      : reorder_(std::move(reorder)) {}
-  void TabsChanged() {
-    PreferredSizeChanged();
-    InvalidateLayout();
-  }
-  bool IsDraggingTab() const { return dragged_ != nullptr; }
-  void ResetDrag() {
-    dragged_ = nullptr;
-    for (const auto& child : children())
-      if (auto* tab = views::AsViewClass<TabButton>(child.get())) tab->SetDragCallback({});
-  }
-  gfx::Size CalculatePreferredSize(const views::SizeBounds& available) const override {
-    const int count = static_cast<int>(children().size());
-    const int minimum = count * (kTabMinimumWidth + 1);
-    return gfx::Size(available.width().is_bounded() ?
-        std::max(minimum, available.width().value()) : count * (kTabPreferredWidth + 1), 36);
-  }
-  void Layout(PassKey) override {
-    PositionTabs(false);
-    LayoutSuperclass<views::View>(this);
-  }
-  void Drag(TabButton* tab, int delta, bool done) {
-    if (children().empty()) return;
-    if (!dragged_) {
-      dragged_ = tab;
-      origin_x_ = tab->x();
-      tab->layer()->GetAnimator()->StopAnimating();
-      tab->layer()->parent()->StackAtTop(tab->layer());
-    }
-    const int count = static_cast<int>(children().size());
-    const int pinned_count = std::ranges::count_if(children(), [](const auto& child) {
-      return static_cast<TabButton*>(child.get())->pinned();
-    });
-    const int first = tab->pinned() ? 0 : pinned_count;
-    const int last = tab->pinned() ? pinned_count - 1 : count - 1;
-    const int stride = TabWidth() + 1;
-    drag_x_ = std::clamp(origin_x_ + delta, first * stride, last * stride);
-    const size_t from = GetIndexOf(tab).value();
-    const size_t to = std::clamp((drag_x_ + TabWidth() / 2) / stride, first, last);
-    if (from != to) {
-      ReorderChildView(tab, to);
-      reorder_.Run(from, to);
-    }
-    PositionTabs(true);
-    tab->layer()->parent()->StackAtTop(tab->layer());
-    if (done) {
-      dragged_ = nullptr;
-      ui::ScopedLayerAnimationSettings settings(tab->layer()->GetAnimator());
-      settings.SetTransitionDuration(base::Milliseconds(160));
-      settings.SetTweenType(gfx::Tween::EASE_OUT);
-      tab->layer()->SetTransform(gfx::Transform());
-      tab->layer()->SetOpacity(1.f);
-    } else {
-      tab->layer()->SetOpacity(0.9f);
-      tab->ScrollViewToVisible();
-    }
-  }
- private:
-  int TabWidth() const {
-    const int count = std::max(1, static_cast<int>(children().size()));
-    return std::clamp((width() - count) / count, kTabMinimumWidth, kTabPreferredWidth);
-  }
-  void PositionTabs(bool animate) {
-    const int tab_width = TabWidth();
-    int x = 0;
-    for (const auto& child : children()) {
-      const bool tab = views::AsViewClass<TabButton>(child.get());
-      const int old_x = child->x();
-      const bool positioned = !child->bounds().IsEmpty();
-      auto* layer = child->layer();
-      const float offset = layer ? layer->transform().To2dTranslation().x() : 0;
-      child->SetBounds(x, 0, tab ? tab_width : 36, 36);
-      if (child.get() == dragged_) {
-        layer->GetAnimator()->StopAnimating();
-        gfx::Transform transform; transform.Translate(drag_x_ - x, 0);
-        layer->SetTransform(transform);
-      } else if (layer && animate && positioned && old_x != x) {
-        layer->GetAnimator()->StopAnimating();
-        gfx::Transform transform; transform.Translate(old_x + offset - x, 0);
-        layer->SetTransform(transform);
-        ui::ScopedLayerAnimationSettings settings(layer->GetAnimator());
-        settings.SetTransitionDuration(base::Milliseconds(160));
-        settings.SetTweenType(gfx::Tween::EASE_OUT);
-        layer->SetTransform(gfx::Transform());
-      }
-      x += (tab ? tab_width : 36) + 1;
-    }
-  }
-  base::RepeatingCallback<void(size_t, size_t)> reorder_;
-  raw_ptr<TabButton> dragged_ = nullptr;
-  int origin_x_ = 0, drag_x_ = 0;
-};
-BEGIN_METADATA(TabStrip)
-END_METADATA
-
-// Keep the add button next to short tab strips, but outside an overflowing
-// viewport. Complete scrolling layout before revealing the selected tab.
-constexpr int kNewTabButtonSize = 28;
-constexpr int kNewTabButtonLeftPadding = 6;
-class NewTabButton : public views::LabelButton {
-  METADATA_HEADER(NewTabButton, views::LabelButton)
- public:
-  explicit NewTabButton(base::RepeatingClosure callback)
-      : views::LabelButton(std::move(callback), std::u16string()) {
-    AnimateButton(this);
-  }
-  void OnPaintBackground(gfx::Canvas* canvas) override {
-    const float opacity = GetState() == STATE_PRESSED ? 0.20f :
-        0.12f * static_cast<float>(hover_animation().GetCurrentValue());
-    if (opacity <= 0.f) return;
-    cc::PaintFlags flags;
-    flags.setAntiAlias(true);
-    flags.setColor(GetColorProvider()->GetColor(ui::kColorSysPrimary));
-    flags.setAlphaf(opacity);
-    canvas->DrawCircle(gfx::PointF(width() / 2.f, height() / 2.f),
-        std::min(width(), height()) / 2.f, flags);
-  }
-};
-BEGIN_METADATA(NewTabButton)
-END_METADATA
-class TabBar : public views::View {
-  METADATA_HEADER(TabBar, views::View)
- public:
-  explicit TabBar(base::RepeatingCallback<void(views::ScrollView*)> laid_out)
-      : laid_out_(std::move(laid_out)) {}
-  void Layout(PassKey) override {
-    if (children().size() != 2) return;
-    auto* scroll = static_cast<views::ScrollView*>(children()[0].get());
-    // Keep offsets on the main side: a newly added tab can extend beyond the
-    // compositor's previous content bounds until the next commit. Scrolling
-    // against those stale bounds would leave the new tab out of view.
-    if (!scroll_synchronizer_)
-      scroll_synchronizer_ = scroll->EnableScrollSynchronization();
-    const int desired = static_cast<int>(scroll->contents()->children().size()) * (kTabPreferredWidth + 1);
-    const int viewport_width = std::min(desired,
-        std::max(0, width() - kNewTabButtonSize - kNewTabButtonLeftPadding - 2));
-    scroll->SetBounds(0, 0, viewport_width, 36);
-    children()[1]->SetBounds(viewport_width + kNewTabButtonLeftPadding, (36 - kNewTabButtonSize) / 2,
-                            kNewTabButtonSize, kNewTabButtonSize);
-    LayoutSuperclass<views::View>(this);
-    scroll->DeprecatedLayoutImmediately();
-    scroll->contents()->DeprecatedLayoutImmediately();
-    laid_out_.Run(scroll);
-  }
- private:
-  base::RepeatingCallback<void(views::ScrollView*)> laid_out_;
-  std::unique_ptr<views::ScrollView::ScopedScrollSynchronizer> scroll_synchronizer_;
-};
-BEGIN_METADATA(TabBar)
-END_METADATA
+constexpr int kTabIconSize = 20;
 // An IME may activate a native window temporarily. Restore the editor only
 // when our window becomes active again, never while the IME owns activation.
 // File rows can be recycled during a native drag. Observe the window's drag
@@ -5316,6 +4898,10 @@ std::unique_ptr<views::WidgetDelegate>& Delegate() {
 }
 struct Tab {
   int id;
+  size_t slot = 0;
+  int collection = 0;
+  uint64_t last_activation = 0;
+  ui::ImageModel icon;
   bool pinned = false;
   raw_ptr<views::View> pane_host = nullptr;
   raw_ptr<FilesView> active_pane = nullptr;
@@ -5342,25 +4928,125 @@ struct Tab {
   void InvalidateOrder() { sorted_mode.reset(); }
 
 };
+// Only the shell has a strip. Its tabs own whole
+// pane trees, including unloaded trees restored from a previous session.
+class FilesTabModel final : public libcr::TabModel, public ui::EventHandler, public views::WidgetObserver {
+ public:
+  explicit FilesTabModel(FilesView* shell);
+  ~FilesTabModel() override;
+  std::unique_ptr<views::View> Create(views::Widget* widget,libcr::TabStripMenu& menu);
+  void Attach(views::View* root);
+  void OnWidgetActivationChanged(views::Widget*,bool active) override;
+  void OnWidgetDestroyed(views::Widget*) override;
+  void CreateCards();
+  void Detach(views::View* root);
+  void Stop();
+  void Reindex();
+  void Refresh();
+  size_t TabCount() const override;
+  size_t ActiveTab() const override;
+  const Tab& At(size_t slot) const;
+  std::vector<libcr::TabModel::Slot> TabOrder() const override;
+  std::u16string Title(const Tab& tab) const;
+  std::u16string TabTitle(size_t index) const override;
+  const ui::ImageModel& TabIcon(size_t index) const override;
+  libcr::TabActivity ActivityForTab(size_t index) const override;
+  base::FilePath Path(const Tab& tab) const;
+  std::u16string Detail(const Tab& tab) const;
+  std::vector<libcr::TabModel::Entry> TabEntries() const override;
+  void SearchOpened(views::Widget*,base::OnceClosure) override;
+  void ChooseTab(uint64_t id,const base::FilePath&,bool close) override;
+  void ReturnToDocument() override;
+  void SelectTab(size_t index) override;
+  void CloseTab(size_t index,base::OnceClosure before_remove) override;
+  void CloseById(int id,base::OnceClosure anchor);
+  void Ungroup(size_t) override;
+  void PreviewTab(size_t,gfx::Point) override;
+  void CancelTabPreview() override;
+  void DropTab(size_t,gfx::Point) override;
+  void Save(const Tab& tab,base::DictValue& item) const;
+  void Restore(Tab& tab,const base::DictValue& item);
+  void Prune();
+  void Normalize();
+  bool Hidden(const Tab& tab) const;
+  void Reveal(const Tab& tab);
+  std::optional<int> Neighbor(size_t pos) const;
+  void Changed();
+  bool MoveTabs(size_t begin,size_t end,size_t before,int group,MoveMode mode) override;
+  void DragFinished() override;
+  void DismissPopups();
+  bool PreviewingOrder() const { return previewing_order_; }
+  void EditGroup(int number,std::u16string title,int color) override;
+  size_t GroupEnd(int number) const;
+  void GroupCommand(int number,GroupAction action) override;
+  void NewAt(size_t before,int group);
+  void CloseMany(const std::vector<int>& ids);
+  ui::ImageModel GroupActionIcon(int id) const override;
+  void TabMenu(size_t index,gfx::Point screen,bool keyboard) override;
+  bool IsCommandIdEnabled(int command) const override;
+  void ExecuteCommand(int command,int) override;
+  void RunCommand(int id,int command);
+  gfx::ImageSkia Preview(const Tab& tab) const;
+  void ShowCard(libcr::TabHoverCard* card,const Tab& tab,gfx::Point screen,bool fast);
+  void HideTabHover() override;
+  void HoverTab(size_t index,gfx::Point screen) override;
+  void HoverGroup(int number,gfx::Point screen) override;
+  void StartHover(int id,int number,gfx::Point screen);
+  void ShowHover(int id,int number,gfx::Point screen,bool fast,bool all);
+  void SelectMember(int id,int number);
+  void LeaveGroupHeader() override;
+  void Cycle(bool backwards);
+  void ShowSwitch();
+  void FinishSwitch(bool accept);
+  void OnKeyEvent(ui::KeyEvent* event) override;
+  void OnMouseEvent(ui::MouseEvent* event) override;
+ private:
+  static constexpr int kNewGroup=5000000;
+  raw_ptr<FilesView> shell_;
+  base::RepeatingClosure refresh_;
+  base::RepeatingClosure dismiss_popups_;
+  std::vector<size_t> positions_;
+  uint64_t activation_=0;
+  int last_active_=0,context_id_=0;
+  bool previewing_order_=false;
+  ui::SimpleMenuModel groups_{this},menu_{this};
+  std::unique_ptr<views::MenuRunner> menu_runner_;
+  raw_ptr<libcr::TabHoverCard> hover_=nullptr;
+  base::OneShotTimer hover_delay_,switch_delay_;
+  base::TimeTicks last_exit_;
+  std::array<raw_ptr<libcr::TabHoverCard>,3> cards_{};
+  std::vector<std::pair<uint64_t,int>> switch_order_;
+  size_t switch_pos_=0;
+  base::ScopedObservation<views::Widget,views::WidgetObserver> observation_{this};
+  base::WeakPtrFactory<FilesTabModel> weak_{this};
+};
+
 // The shell owns shared navigation, tabs and sharing. Each leaf has its own
 // controller and file state; hidden leaf chrome is never registered for shortcuts.
 class FilesView : public views::View, public views::TextfieldController, public views::ResizeAreaDelegate, public views::DragController, public ui::SimpleMenuModel::Delegate, public views::ContextMenuController, public ui::SelectFileDialog::Listener, public views::BoundsAnimatorObserver {
   METADATA_HEADER(FilesView, views::View)
+  friend class FilesTabModel;
  public:
   void NewTabFromTitlebar() { NewCurrentTab(); }
   bool CanReopenTab() const { return !closed_tabs_.empty(); }
-  void ReopenTab() {
+  void ReopenTab(int id = 0) {
     if (closed_tabs_.empty()) return;
-    auto saved = std::move(closed_tabs_.back()); closed_tabs_.pop_back();
+    auto it = id ? std::ranges::find_if(closed_tabs_, [id](const auto& saved) {
+      return saved.FindInt("tab_id") == id;
+    }) : closed_tabs_.end() - 1;
+    if (it == closed_tabs_.end()) return;
+    auto saved = std::move(*it);
+    closed_tabs_.erase(it);
     SuspendPanePopups();
     for (auto& tab : tabs_) tab.pane_host->SetVisible(false);
-    tabs_.push_back(Tab{.id = next_id_++}); active_ = tabs_.size() - 1;
+    tabs_.push_back(Tab{.id = next_id_++, .slot = tabs_.size()}); active_ = tabs_.size() - 1;
     auto* host = split_host_->AddChildView(std::make_unique<views::View>());
     host->SetLayoutManager(std::make_unique<views::FillLayout>());
     Current().pane_host = host;
     Current().deferred_tree = saved.FindDict("tree")->Clone();
     Current().deferred_active = *saved.FindString("active_pane");
-    Current().pinned = saved.FindBool("pinned").value_or(false);
+    tab_model_->Restore(Current(), saved);
+    tab_model_->Normalize();
     SelectPaneTab(Current().id);
   }
   void BookmarkTabs() {
@@ -5382,7 +5068,10 @@ class FilesView : public views::View, public views::TextfieldController, public 
     bookmarks_->BookmarkPaths(std::move(paths));
   }
   explicit FilesView(FilesView* root = nullptr, base::FilePath initial_path = {}, bool history_page = false, bool deferred_start = false, bool search_page = false, int64_t tag_id = -1, std::string tag_name = {}, SearchScope search_scope = {}, bool network_page = false) : search_scope_(std::move(search_scope)), tag_id_(tag_id), tag_name_(std::move(tag_name)), history_page_(history_page || search_page || network_page), search_page_(search_page), network_page_(network_page), root_(root), sharing_(root ? nullptr : std::make_shared<NearbySharing>()) {
-    if (!root_) g_contents = this;
+    if (!root_) {
+      g_contents = this;
+      tab_model_ = std::make_unique<FilesTabModel>(this);
+    }
     if (root_) {
       // Keep the pane outline in the same layer subtree as its scrolling content.
       SetPaintToLayer(); layer()->SetFillsBoundsOpaquely(false);
@@ -5499,12 +5188,11 @@ class FilesView : public views::View, public views::TextfieldController, public 
     trash_epoch_ = ObserveFileCachePath(TrashRoot(), true);
     UpdateTrashIcon();
     base::ThreadPool::PostTaskAndReplyWithResult(FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE},
-        base::BindOnce([] { return std::array{LoadNetworkWorkgroupIcon(kTabIconSize), LoadNetworkWorkgroupIcon(20)}; }),
-        base::BindOnce([](base::WeakPtr<FilesView> view, std::array<gfx::ImageSkia, 2> images) {
+        base::BindOnce([] { return LoadNetworkWorkgroupIcon(kTabIconSize); }),
+        base::BindOnce([](base::WeakPtr<FilesView> view, gfx::ImageSkia image) {
           if (!view) return;
-          if (!images[0].isNull()) view->network_tab_icon_ = ui::ImageModel::FromImageSkia(images[0]);
-          if (!images[1].isNull()) {
-            view->network_location_icon_ = ui::ImageModel::FromImageSkia(images[1]);
+          if (!image.isNull()) {
+            view->network_location_icon_ = ui::ImageModel::FromImageSkia(image);
             auto* sidebar = view->sidebar_buttons_.at(IDS_CRFILES_NETWORK).get();
             auto* breadcrumb = views::AsViewClass<BreadcrumbButton>(view->network_breadcrumb_.view());
             for (auto state : {views::Button::STATE_NORMAL, views::Button::STATE_HOVERED,
@@ -5687,6 +5375,7 @@ class FilesView : public views::View, public views::TextfieldController, public 
     footer_layout->SetFlexForView(footer_status_, 2);
     CreateFooterLabels(footer_status_, footer_folder_name_, status_);
     if (!root_) for (auto accelerator : {ui::Accelerator(ui::VKEY_T, kPrimaryModifier),
+             ui::Accelerator(ui::VKEY_T, kPrimaryModifier | ui::EF_SHIFT_DOWN),
              ui::Accelerator(ui::VKEY_Q, kPrimaryModifier),
              ui::Accelerator(ui::VKEY_C, kPrimaryModifier),
              ui::Accelerator(ui::VKEY_X, kPrimaryModifier),
@@ -5723,6 +5412,7 @@ class FilesView : public views::View, public views::TextfieldController, public 
     fullscreen_exit_->SetPaintToLayer();
     fullscreen_exit_->layer()->SetFillsBoundsOpaquely(false);
     fullscreen_exit_->SetVisible(false);
+    tab_model_->CreateCards();
     }
     if (root_) {
       activation_ = std::make_unique<PaneActivation>(this, base::BindRepeating(&FilesView::ActivateFromInput, base::Unretained(this)));
@@ -6142,6 +5832,7 @@ class FilesView : public views::View, public views::TextfieldController, public 
 #endif
       return;
     }
+    tab_model_->Attach(GetWidget()->GetRootView());
     outside_click_handler_ = std::make_unique<AddressOutsideClickHandler>(
         GetWidget()->GetRootView(), address_,
         Deferred(base::BindRepeating(&FilesView::EndAddressEditing, weak_.GetWeakPtr())),
@@ -6154,6 +5845,7 @@ class FilesView : public views::View, public views::TextfieldController, public 
     footer_pointer_timer_.Start(FROM_HERE, base::Milliseconds(50), this, &FilesView::PollFooterHover);
   }
   void RemovedFromWidget() override {
+    if (tab_model_) tab_model_->Detach(GetWidget()->GetRootView());
     footer_pointer_timer_.Stop();
     outside_click_handler_.reset();
     views::View::RemovedFromWidget();
@@ -6277,7 +5969,12 @@ class FilesView : public views::View, public views::TextfieldController, public 
     sidebar_animation_timer_.Stop();
     CancelDirectoryWork();
     CancelFileVisuals();
-    if (!root_) { workspace_timer_.Stop(); SaveWorkspace(); }
+    if (!root_) {
+      // Restore any uncommitted drag before saving the final tab order.
+      tab_model_->DismissPopups();
+      workspace_timer_.Stop();
+      SaveWorkspace();
+    }
     if (!root_ && !tabs_.empty()) for (auto& tab : tabs_)
       VisitPanes(tab.pane_host, base::BindRepeating([](FilesView* pane) { pane->PrepareToClose(); }));
     outside_click_handler_.reset();
@@ -6303,43 +6000,11 @@ class FilesView : public views::View, public views::TextfieldController, public 
     quick_sharing_.reset();
 #endif
     timer_.Stop(); weak_.InvalidateWeakPtrs();
-    active_tab_ = nullptr; tabs_view_ = nullptr; if (sharing_) sharing_->Disable();
+    if (tab_model_) tab_model_->Stop();
+    if (sharing_) sharing_->Disable();
   }
-  std::unique_ptr<views::View> CreateTabs() {
-    rendered_tab_id_ = -1; rendered_tab_titles_.clear();
-    tab_reveal_pending_ = true; tab_viewport_width_ = -1;
-    auto container = std::make_unique<TabBar>(base::BindRepeating(
-        &FilesView::TabsLaidOut, weak_.GetWeakPtr()));
-    auto scroll = std::make_unique<views::ScrollView>(views::ScrollView::ScrollWithLayers::kEnabled);
-    scroll->SetUseContentsPreferredSize(true);
-    scroll->SetBackgroundColor(std::nullopt);
-    scroll->SetVerticalScrollBarMode(views::ScrollView::ScrollBarMode::kDisabled);
-    scroll->SetHorizontalScrollBarMode(views::ScrollView::ScrollBarMode::kHiddenButEnabled);
-    tabs_view_ = scroll->SetContents(std::make_unique<TabStrip>(
-        base::BindRepeating(&FilesView::ReorderTabs, weak_.GetWeakPtr())));
-    container->AddChildView(std::move(scroll));
-    auto* add = container->AddChildView(std::make_unique<NewTabButton>(
-        Deferred(base::BindRepeating(&FilesView::NewCurrentTab, weak_.GetWeakPtr()))));
-    add->SetFocusBehavior(views::View::FocusBehavior::NEVER);
-    add->SetRequestFocusOnPress(false);
-    add->SetTooltipText(Text(IDS_CRFILES_NEW_TAB));
-    add->SetAccessibleName(Text(IDS_CRFILES_NEW_TAB));
-    add->SetPreferredSize(gfx::Size(kNewTabButtonSize, kNewTabButtonSize));
-    add->SetBorder(views::CreateEmptyBorder(0));
-    add->SetBackground(nullptr);
-    add->SetHorizontalAlignment(gfx::ALIGN_CENTER);
-    add->SetImageCentered(true);
-    add->SetImageModel(views::Button::STATE_NORMAL,
-        ui::ImageModel::FromVectorIcon(vector_icons::kAdd2Icon, ui::kColorSysOnSurface, 14));
-    add->SetInstallFocusRingOnFocus(false);
-    views::InstallCircleHighlightPathGenerator(add);
-    // Paint the hover directly on the titlebar, without a separate ink layer.
-    add->SetHasInkDropActionOnClick(false);
-    views::InkDrop::Get(add)->SetMode(views::InkDropHost::InkDropMode::OFF);
-    for (auto state : {views::Button::STATE_HOVERED, views::Button::STATE_PRESSED})
-      add->SetImageModel(state, ui::ImageModel::FromVectorIcon(vector_icons::kAdd2Icon, ui::kColorSysPrimary, 14));
-    RenderTabs();
-    return container;
+  std::unique_ptr<views::View> CreateTabs(views::Widget* widget, libcr::TabStripMenu& menu) {
+    return tab_model_->Create(widget, menu);
   }
   bool QuickShareBusy() const {
 #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
@@ -6430,13 +6095,13 @@ class FilesView : public views::View, public views::TextfieldController, public 
       case ui::VKEY_C: ActivePane()->CopySelection(false); break;
       case ui::VKEY_X: ActivePane()->CopySelection(true); break;
       case ui::VKEY_V: ActivePane()->PasteSelection(a.IsAltDown()); break;
-      case ui::VKEY_T: NewCurrentTab(); break;
+      case ui::VKEY_T: if (a.IsShiftDown()) ReopenTab(); else NewCurrentTab(); break;
       case ui::VKEY_W:
         Deferred(base::BindRepeating(&FilesView::CloseActivePaneOrTab,
                                      weak_.GetWeakPtr())).Run();
         break;
       case ui::VKEY_L: EditAddress(); break;
-      case ui::VKEY_TAB: SelectTab(tabs_[(active_ + tabs_.size() + (a.IsShiftDown() ? -1 : 1)) % tabs_.size()].id); break;
+      case ui::VKEY_TAB: tab_model_->Cycle(a.IsShiftDown()); break;
       case ui::VKEY_LEFT: History(-1); break;
       case ui::VKEY_RIGHT: History(1); break;
       case ui::VKEY_ESCAPE:
@@ -7642,6 +7307,7 @@ class FilesView : public views::View, public views::TextfieldController, public 
           for (const auto& [entry, button] : pane->visible_buttons_) {
             if (entry->directory || pane->Current().removed.contains(entry->path) ||
                 (!entry->mime.starts_with("image/") && !IsHeicThumbnailPath(entry->path) &&
+                 !IsDocumentThumbnailPath(entry->path) &&
                  !entry->path.MatchesExtension(FILE_PATH_LITERAL(".svg")))) continue;
             auto row = pane->row_views_.find(entry->path);
             if (row != pane->row_views_.end() && row->second->GetBoundsInScreen().Contains(point)) {
@@ -7669,14 +7335,30 @@ class FilesView : public views::View, public views::TextfieldController, public 
     hover_decode_running_ = true;
     const auto canceled = hover_cancel_;
     base::ThreadPool::PostTaskAndReplyWithResult(FROM_HERE, {base::MayBlock(), base::WithBaseSyncPrimitives(), base::TaskPriority::USER_VISIBLE},
-        base::BindOnce(&LoadCachedThumbnail, hover_path_, 720, canceled),
+        base::BindOnce(&LoadCachedThumbnail, hover_path_, 720, canceled, nullptr),
         base::BindOnce(&FilesView::HoverImageLoaded, weak_.GetWeakPtr(), canceled));
   }
   void HoverImageLoaded(CancelFlag canceled, gfx::ImageSkia image) {
     hover_decode_running_ = false;
     if (canceled != hover_cancel_ || Stopped(canceled)) { LoadHoverPreview(); return; }
     if (!HoverPreviewValid()) { CloseHoverPreview(); return; }
-    if (!image.isNull()) ShowHoverImage(image);
+    if (image.isNull()) return;
+    ShowHoverImage(image);
+    if (!IsDocumentThumbnailPath(hover_path_)) return;
+    for (const auto& [entry, button] : hover_owner_->visible_buttons_) {
+      if (!button || entry->path != hover_path_) continue;
+      auto row = FindMemoryThumbnail(entry->path,entry->size,entry->modified,kFileIconSizes.back());
+      if (row.isNull()) return;
+      auto& tab = hover_owner_->Current();
+      auto& visual = tab.visuals[entry->path];
+      visual.thumbnail = std::move(row);
+      visual.thumbnail_display = {};
+      visual.thumbnail_display_only = false;
+      visual.thumbnail_attempted = true;
+      tab.failed_thumbnails.erase(entry->path);
+      static_cast<FileButton*>(button.get())->SetFileImage(hover_owner_->FileImage(*entry));
+      return;
+    }
   }
   void ShowHoverImage(const gfx::ImageSkia& image) {
     if (!HoverPreviewValid() || image.isNull() || image.width() <= 0 || image.height() <= 0) return;
@@ -7690,15 +7372,17 @@ class FilesView : public views::View, public views::TextfieldController, public 
       gfx::Rect(area.x(), area.y(), std::max(0, anchor.x() - area.x() - 12), area.height()),
       gfx::Rect(area.x(), anchor.bottom() + 12, area.width(), std::max(0, area.bottom() - anchor.bottom() - 12)),
       gfx::Rect(area.x(), area.y(), area.width(), std::max(0, anchor.y() - area.y() - 12))};
+    const bool document = IsDocumentThumbnailPath(hover_path_);
     double scale = 0;
     size_t side = 0;
     for (size_t index = 0; index < rooms.size(); ++index) {
       if (rooms[index].width() < 48 || rooms[index].height() < 48) continue;
-      const double fit = std::min(static_cast<double>(std::min(360, rooms[index].width() - 16)) / image.width(),
-          static_cast<double>(std::min(280, rooms[index].height() - 16)) / image.height());
+      const double fit = std::min(static_cast<double>(std::min(document ? 600 : 360, rooms[index].width() - 16)) / image.width(),
+          static_cast<double>(std::min(document ? 640 : 280, rooms[index].height() - 16)) / image.height());
       if (fit > scale) { scale = fit; side = index; }
     }
     if (scale <= 0) return;
+    if (document) scale = std::min(scale,2.0);
     const gfx::Size size(std::max(1, static_cast<int>(std::floor(image.width() * scale))),
                          std::max(1, static_cast<int>(std::floor(image.height() * scale))));
     const int w = size.width() + 16, h = size.height() + 16;
@@ -8261,7 +7945,7 @@ class FilesView : public views::View, public views::TextfieldController, public 
     return result;
   }
   void SaveWorkspace() {
-    if (root_ || restoring_workspace_ || tabs_.empty()) return;
+    if (root_ || restoring_workspace_ || tabs_.empty() || tab_model_->PreviewingOrder()) return;
     base::DictValue workspace; workspace.Set("version", 1); workspace.Set("active", static_cast<int>(active_));
     workspace.Set("sidebar", sidebar_visible_); workspace.Set("sidebar_width", sidebar_width_);
     base::ListValue shares;
@@ -8280,13 +7964,13 @@ class FilesView : public views::View, public views::TextfieldController, public 
         auto tree = tab.deferred_tree->Clone();
         ClearSavedShares(tree);
         base::DictValue item; item.Set("tree", std::move(tree));
-        item.Set("pinned", tab.pinned);
+        tab_model_->Save(tab, item);
         item.Set("active_pane", tab.deferred_active); tabs.Append(std::move(item)); continue;
       }
       if (!tab.pane_host || tab.pane_host->children().empty()) continue;
       base::DictValue item;
       item.Set("tree", SerializePane(tab.pane_host->children().front().get()));
-      item.Set("pinned", tab.pinned);
+      tab_model_->Save(tab, item);
       item.Set("active_pane", tab.active_pane->pane_id_); tabs.Append(std::move(item));
     }
     workspace.Set("tabs", std::move(tabs));
@@ -8466,11 +8150,11 @@ class FilesView : public views::View, public views::TextfieldController, public 
       auto* item = value.GetIfDict(); auto* tree = item ? item->FindDict("tree") : nullptr;
       if (!tree || !ValidateSavedTree(*tree, 0, leaves, ids)) continue;
       if (!IsSmbEnabledForSession()) RestoreNetworkPanesAsHome(*tree);
-      tabs_.push_back(Tab{.id = next_id_++}); active_ = tabs_.size() - 1;
+      tabs_.push_back(Tab{.id = next_id_++, .slot = tabs_.size()}); active_ = tabs_.size() - 1;
       auto* host = split_host_->AddChildView(std::make_unique<views::View>());
       host->SetLayoutManager(std::make_unique<views::FillLayout>()); host->SetVisible(false);
       auto& tab = Current(); tab.pane_host = host; tab.deferred_tree = tree->Clone();
-      tab.pinned = item->FindBool("pinned").value_or(false);
+      tab_model_->Restore(tab, *item);
       if (const auto* id = item->FindString("active_pane")) tab.deferred_active = *id;
       const auto* active = SavedActivePane(*tree, tab.deferred_active);
       if (!active) active = SavedActivePane(*tree, {});
@@ -8507,9 +8191,7 @@ class FilesView : public views::View, public views::TextfieldController, public 
         if (tab.deferred_tree) RestoreLegacyShares(*tab.deferred_tree);
     }
     active_ = std::clamp(workspace.FindInt("active").value_or(0), 0, static_cast<int>(tabs_.size()) - 1);
-    const int restored_active = Current().id;
-    std::stable_partition(tabs_.begin(), tabs_.end(), [](const Tab& tab) { return tab.pinned; });
-    for (size_t i = 0; i < tabs_.size(); ++i) if (tabs_[i].id == restored_active) active_ = i;
+    tab_model_->Normalize();
     sidebar_width_ = std::clamp(workspace.FindInt("sidebar_width").value_or(240), 220, 360);
     sidebar_visible_ = workspace.FindBool("sidebar").value_or(true);
     sidebar_display_width_ = sidebar_visible_ ? sidebar_width_ : 0;
@@ -8891,15 +8573,22 @@ class FilesView : public views::View, public views::TextfieldController, public 
     }));
   }
   void AddPaneTab(base::FilePath path, bool history_page = false, bool search_page = false,
-                  int64_t tag_id = -1, std::string tag_name = {}, SearchScope search_scope = {}, bool network_page = false) {
+                  int64_t tag_id = -1, std::string tag_name = {}, SearchScope search_scope = {}, bool network_page = false,
+                  std::optional<size_t> before = {}, int collection = 0) {
     SuspendPanePopups();
     for (auto& tab : tabs_) tab.pane_host->SetVisible(false);
-    tabs_.push_back(Tab{.id = next_id_++}); active_ = tabs_.size() - 1;
+    tabs_.push_back(Tab{.id = next_id_++, .slot = tabs_.size()}); active_ = tabs_.size() - 1;
     auto* host = split_host_->AddChildView(std::make_unique<views::View>());
     host->SetLayoutManager(std::make_unique<views::FillLayout>());
     Current().pane_host = host;
     auto pane = std::make_unique<FilesView>(this, path.empty() ? Home() : path, history_page, false, search_page, tag_id, std::move(tag_name), std::move(search_scope), network_page);
     Current().active_pane = host->AddChildView(std::move(pane));
+    Current().collection = collection;
+    tab_model_->Reveal(Current());
+    if (before && *before < active_) {
+      std::rotate(tabs_.begin() + *before, tabs_.end() - 1, tabs_.end());
+      active_ = *before;
+    }
     UpdatePaneControls(); SyncNavigation();
     if (GetWidget()) ActivePane()->DefaultFocusView()->RequestFocus();
     ScheduleWorkspaceSave();
@@ -8907,6 +8596,7 @@ class FilesView : public views::View, public views::TextfieldController, public 
   void SelectPaneTab(int id) {
     const auto target = std::ranges::find(tabs_, id, &Tab::id);
     if (target == tabs_.end()) return;
+    tab_model_->Reveal(*target);
     const bool first_activation = target->deferred_tree.has_value();
     const gfx::Rect previous_bounds = Current().pane_host->bounds();
     // Workspace restoration also selects a tab from the constructor, before
@@ -8963,26 +8653,56 @@ class FilesView : public views::View, public views::TextfieldController, public 
     SyncLiveDirectories();
   }
   void ClosePaneTab(int id) {
-    auto found = std::ranges::find(tabs_, id, &Tab::id);
-    if (found == tabs_.end()) return;
+    if (std::ranges::find(tabs_, id, &Tab::id) == tabs_.end()) return;
     if (tabs_.size() == 1) { GetWidget()->Close(); return; }
-    SuspendPanePopups();
-    base::DictValue saved;
-    saved.Set("tree", found->deferred_tree ? found->deferred_tree->Clone() :
-        SerializePane(found->pane_host->children().front().get()));
-    saved.Set("active_pane", found->deferred_tree ? found->deferred_active : found->active_pane->pane_id_);
-    saved.Set("pinned", found->pinned);
-    if (closed_tabs_.size() >= 20) closed_tabs_.erase(closed_tabs_.begin());
-    closed_tabs_.push_back(std::move(saved));
-    const int previous_id = Current().id;
-    auto* host = found->pane_host.get();
-    found->active_pane = nullptr; found->pane_host = nullptr;
-    tabs_.erase(found);
-    active_ = std::min(active_, tabs_.size() - 1);
-    for (size_t i = 0; i < tabs_.size(); ++i) if (tabs_[i].id == previous_id) active_ = i;
-    split_host_->RemoveChildViewT(host);
-    SyncSharedTargets(); ScheduleWorkspaceSave();
-    SelectPaneTab(Current().id);
+    ClosePaneTabs({id});
+  }
+  void ClosePaneTabs(const std::set<int>& ids) {
+    // Snapshot every pane tree before changing the active tab. In particular
+    // closing a group must not navigate through its deferred members.
+    tab_model_->FinishSwitch(false);
+    const bool closing_active = ids.contains(Current().id);
+    if (closing_active) SuspendPanePopups();
+    std::vector<raw_ptr<views::View>> hosts;
+    std::vector<size_t> slots(tabs_.size());
+    size_t before = 0;
+    for (size_t i = 0; i < tabs_.size(); ++i) {
+      auto& tab = tabs_[i];
+      if (!ids.contains(tab.id)) continue;
+      if (i < active_) ++before;
+      base::DictValue saved;
+      saved.Set("tree", tab.deferred_tree ? tab.deferred_tree->Clone() :
+          SerializePane(tab.pane_host->children().front().get()));
+      saved.Set("active_pane", tab.deferred_tree ? tab.deferred_active : tab.active_pane->pane_id_);
+      tab_model_->Save(tab, saved);
+      saved.Set("tab_id", tab.id);
+      saved.Set("tab_title", base::UTF16ToUTF8(tab_model_->Title(tab)));
+      saved.Set("tab_path", tab_model_->Path(tab).AsUTF8Unsafe());
+      if (closed_tabs_.size() >= 20) closed_tabs_.erase(closed_tabs_.begin());
+      closed_tabs_.push_back(std::move(saved));
+      hosts.push_back(tab.pane_host);
+      slots[tab.slot] = 1;
+    }
+    std::erase_if(tabs_, [&](const Tab& tab) { return ids.contains(tab.id); });
+    std::partial_sum(slots.begin(), slots.end(), slots.begin());
+    for (auto& tab : tabs_) tab.slot -= slots[tab.slot];
+    active_ = std::min(active_ - before, tabs_.size() - 1);
+    tab_model_->Reindex();
+    while (!hosts.empty()) {
+      auto* host = hosts.back().get();
+      hosts.pop_back();
+      split_host_->RemoveChildViewT(host);
+    }
+    tab_model_->Prune();
+    SyncSharedTargets();
+    ScheduleWorkspaceSave();
+    if (!closing_active) {
+      RenderTabs();
+      SyncLiveDirectories();
+      return;
+    }
+    if (const auto next = tab_model_->Neighbor(active_)) SelectPaneTab(*next);
+    else NewTab(Home());
   }
   void RequestSplit(int direction) {
     if (root_) root_->SplitPane(this, direction);
@@ -9411,19 +9131,8 @@ class FilesView : public views::View, public views::TextfieldController, public 
     if (!root_) { AddPaneTab(path); return; }
     CloseViewOptions();
     if (!tabs_.empty()) SaveScroll();
-    tabs_.push_back(Tab{.id = next_id_++}); active_ = tabs_.size() - 1;
+    tabs_.push_back(Tab{.id = next_id_++, .slot = tabs_.size()}); active_ = tabs_.size() - 1;
     Navigate(path.empty() ? Home() : path);
-  }
-  void SelectTab(int id) {
-    if (!root_) { SelectPaneTab(id); return; }
-    CloseNewFolder();
-    ResetDirectoryAnimation();
-    EndAddressEditing();
-    CloseViewOptions();
-    SaveScroll();
-    for (size_t i = 0; i < tabs_.size(); ++i) if (tabs_[i].id == id) active_ = i;
-    Render();
-    files_->RequestFocus();
   }
   void CloseTab(int id) {
     if (!root_) { ClosePaneTab(id); return; }
@@ -9931,12 +9640,22 @@ class FilesView : public views::View, public views::TextfieldController, public 
       return ui::ImageModel::FromVectorIcon(icon, ui::kColorSysOnSurfaceSecondary, kTabIconSize);
     };
     const auto network = [&] {
-      return network_tab_icon_.IsEmpty() ? vector(vector_icons::kDevicesIcon) : network_tab_icon_;
+      return network_location_icon_.IsEmpty() ? vector(vector_icons::kDevicesIcon) : network_location_icon_;
     };
     auto path = tab.path;
     if (const auto* pane = tab.active_pane.get()) {
       if (pane->network_page_) return network();
       if (pane->IsTagListing()) return vector(kTagsIcon);
+      if (pane->search_view_) {
+        switch (GetSearchPageState(pane->search_view_)) {
+          case SearchPageState::kPaused: return vector(vector_icons::kPauseIcon);
+          case SearchPageState::kComplete: return vector(kCheckSmallIcon);
+          case SearchPageState::kCanceled: return vector(kCloseIcon);
+          case SearchPageState::kFailed:
+            return ui::ImageModel::FromVectorIcon(vector_icons::kErrorFilledIcon, ui::kColorSysError, kTabIconSize);
+          default: break;
+        }
+      }
       if (pane->search_page_) return vector(vector_icons::kSearchIcon);
       if (pane->history_page_ && pane->tag_id_ < 0) return vector(vector_icons::kHistoryIcon);
       path = pane->Current().path;
@@ -9962,96 +9681,9 @@ class FilesView : public views::View, public views::TextfieldController, public 
     }
     return vector(vector_icons::kFolderOpenIcon);
   }
-  void UpdateTabStates() {
-    if (!tabs_view_) return;
-    for (size_t index = 0; index < tabs_.size() && index < tabs_view_->children().size(); ++index) {
-      auto* pane = tabs_[index].active_pane.get();
-      auto* button = views::AsViewClass<TabButton>(tabs_view_->children()[index].get());
-      if (!button) continue;
-      button->SetLocationIcon(TabLocationIcon(tabs_[index]));
-      if (pane && pane->search_view_) button->SetSearchState(GetSearchPageState(pane->search_view_));
-    }
-  }
-  void TabMenuAction(int id, int command) {
-    auto found = std::ranges::find(tabs_, id, &Tab::id);
-    if (found == tabs_.end()) return;
-    if (command == 0) { NewCurrentTab(); return; }
-    if (command == 2) { CloseTab(id); return; }
-    if (command == 1) {
-      const int selected = Current().id;
-      found->pinned = !found->pinned;
-      std::stable_partition(tabs_.begin(), tabs_.end(), [](const Tab& tab) { return tab.pinned; });
-      for (size_t i = 0; i < tabs_.size(); ++i) if (tabs_[i].id == selected) active_ = i;
-      rendered_tab_id_ = -1;
-      RenderTabs(); ScheduleWorkspaceSave();
-    } else if (command == 3) {
-      SelectTab(id);
-      std::vector<int> closing;
-      for (const auto& tab : tabs_) if (tab.id != id && !tab.pinned) closing.push_back(tab.id);
-      for (int tab_id : closing) CloseTab(tab_id);
-    }
-  }
-  void ReorderTabs(size_t from, size_t to) {
-    if (from >= tabs_.size() || to >= tabs_.size() || from == to) return;
-    const int selected = Current().id;
-    if (from < to) {
-      std::rotate(tabs_.begin() + from, tabs_.begin() + from + 1, tabs_.begin() + to + 1);
-      std::rotate(rendered_tab_titles_.begin() + from, rendered_tab_titles_.begin() + from + 1,
-                  rendered_tab_titles_.begin() + to + 1);
-    } else {
-      std::rotate(tabs_.begin() + to, tabs_.begin() + from, tabs_.begin() + from + 1);
-      std::rotate(rendered_tab_titles_.begin() + to, rendered_tab_titles_.begin() + from,
-                  rendered_tab_titles_.begin() + from + 1);
-    }
-    for (size_t i = 0; i < tabs_.size(); ++i) if (tabs_[i].id == selected) active_ = i;
-    ScheduleWorkspaceSave();
-  }
+  void UpdateTabStates() { RenderTabs(); }
   void RenderTabs() {
-    if (!tabs_view_) return;
-    std::vector<std::pair<int, std::u16string>> titles;
-    for (const auto& tab : tabs_) titles.emplace_back(tab.id,
-        tab.active_pane ? base::UTF8ToUTF16(tab.active_pane->PaneName()) :
-        (tab.deferred_title.empty() ? Text(IDS_CRFILES_NEW_TAB) : base::UTF8ToUTF16(tab.deferred_title)));
-    if (rendered_tab_id_ == Current().id && rendered_tab_titles_ == titles) { UpdateTabStates(); return; }
-    rendered_tab_id_ = Current().id; rendered_tab_titles_ = std::move(titles);
-    active_tab_ = nullptr;
-    static_cast<TabStrip*>(tabs_view_.get())->ResetDrag();
-    tabs_view_->RemoveAllChildViews();
-    for (const auto& tab : tabs_) {
-      auto title = tab.active_pane ? base::UTF8ToUTF16(tab.active_pane->PaneName()) :
-        (tab.deferred_title.empty() ? Text(IDS_CRFILES_NEW_TAB) : base::UTF8ToUTF16(tab.deferred_title));
-      auto* button = tabs_view_->AddChildView(std::make_unique<TabButton>(
-          Deferred(base::BindRepeating(&FilesView::SelectTab, weak_.GetWeakPtr(), tab.id)),
-          Deferred(base::BindRepeating(&FilesView::CloseTab, weak_.GetWeakPtr(), tab.id)), title, tab.id == Current().id));
-      button->SetPreferredSize(gfx::Size(kTabPreferredWidth, 36));
-      button->SetLocationIcon(TabLocationIcon(tab));
-      button->SetTabMenu(tab.pinned,
-          base::BindRepeating(&FilesView::TabMenuAction, weak_.GetWeakPtr(), tab.id));
-      button->SetPaintToLayer();
-      button->layer()->SetFillsBoundsOpaquely(false);
-      button->SetDragCallback(base::BindRepeating(&TabStrip::Drag,
-          base::Unretained(static_cast<TabStrip*>(tabs_view_.get())), base::Unretained(button)));
-      if (tab.active_pane && tab.active_pane->search_view_) button->SetSearchState(GetSearchPageState(tab.active_pane->search_view_));
-      if (tab.id == Current().id) active_tab_ = button;
-    }
-    tab_reveal_pending_ = true;
-    static_cast<TabStrip*>(tabs_view_.get())->TabsChanged();
-  }
-  void TabsLaidOut(views::ScrollView* viewport) {
-    if (!tabs_view_ || !active_tab_) return;
-    const auto visible = viewport->GetVisibleRect();
-    if (visible.width() <= 0 || active_tab_->bounds().IsEmpty()) return;
-    if (tab_viewport_width_ != visible.width()) {
-      tab_viewport_width_ = visible.width();
-      tab_reveal_pending_ = true;
-    }
-    if (!tab_reveal_pending_ || static_cast<TabStrip*>(tabs_view_.get())->IsDraggingTab()) return;
-    const auto target = active_tab_->bounds();
-    int offset = visible.x();
-    if (target.right() > visible.right()) offset = target.right() - visible.width();
-    if (target.x() < offset) offset = target.x();
-    viewport->ScrollToOffset(gfx::PointF(std::max(0, offset), 0));
-    tab_reveal_pending_ = !viewport->GetVisibleRect().Contains(target);
+    if (tab_model_) tab_model_->Refresh();
   }
   // Rebuilding controls is deferred until the originating button dispatch ends.
   base::RepeatingClosure Deferred(base::RepeatingClosure action) {
@@ -10378,6 +10010,7 @@ class FilesView : public views::View, public views::TextfieldController, public 
     files_->InvalidateLayout(); root_->ScheduleWorkspaceSave();
   }
   bool FileKeyPressed(const ui::KeyEvent& event) {
+    if (event.IsControlDown() && event.IsShiftDown() && event.key_code() == ui::VKEY_A) return false;
     if (network_view_ && !BrowsingArchive()) return NetworkPageKey(network_view_, event);
     if (!ShowsFileList() || Current().loading || order_pending_ || displayed_entries_.empty() || !files_->contents()) return false;
     auto* focused = GetFocusManager() ? GetFocusManager()->GetFocusedView() : nullptr;
@@ -11239,9 +10872,12 @@ class FilesView : public views::View, public views::TextfieldController, public 
       }
     }
     const bool video = IsVideoThumbnailPath(entry.path);
+    const bool document = IsDocumentThumbnailPath(entry.path);
     const bool pdf = entry.mime == "application/pdf" || entry.path.MatchesExtension(FILE_PATH_LITERAL(".pdf"));
-    const bool thumbnail = !entry.directory && !Current().failed_thumbnails.contains(entry.path) && !visuals.thumbnail_attempted &&
-        (text ? text_preview : (video || pdf || IsHeicThumbnailPath(entry.path) ||
+    const bool waiting = document && !visuals.thumbnail_attempted && visuals.document_retry_at > base::TimeTicks::Now();
+    if (waiting) ScheduleFileIconRetry(visuals.document_retry_at);
+    const bool thumbnail = !waiting && !entry.directory && !Current().failed_thumbnails.contains(entry.path) && !visuals.thumbnail_attempted &&
+        (text ? text_preview : (video || pdf || document || IsHeicThumbnailPath(entry.path) ||
             entry.mime.starts_with("image/") || entry.path.MatchesExtension(FILE_PATH_LITERAL(".svg"))));
     FileVisualRequest request{entry.path, entry.mime, entry.directory, options.icon_index, false, thumbnail};
     FileVisualLane lane;
@@ -11249,7 +10885,8 @@ class FilesView : public views::View, public views::TextfieldController, public 
       lane = FileVisualLane::kCache;
       request.probe = true;
     } else {
-      lane = thumbnail && video ? FileVisualLane::kVideo : thumbnail && pdf ? FileVisualLane::kPdf : FileVisualLane::kRaster;
+      lane = thumbnail && document ? FileVisualLane::kDocument : thumbnail && video ? FileVisualLane::kVideo :
+          thumbnail && pdf ? FileVisualLane::kPdf : FileVisualLane::kRaster;
       const bool retry_waiting = visuals.icon_retry_at[options.icon_index] > base::TimeTicks::Now();
       if (!visuals.icon_loaded[options.icon_index] && !has_thumbnail && retry_waiting)
         ScheduleFileIconRetry(visuals.icon_retry_at[options.icon_index]);
@@ -11259,7 +10896,7 @@ class FilesView : public views::View, public views::TextfieldController, public 
     }
     const bool prefetch = position < visual_queue_state_->visible.first || position >= visual_queue_state_->visible.second;
     visual_queued_.insert(entry.path);
-    visual_queues_[prefetch ? 1 : 0][request.large ? 4 : static_cast<size_t>(lane)].push_back(std::move(request));
+    visual_queues_[prefetch ? 1 : 0][request.large ? kLargeRasterQueue : static_cast<size_t>(lane)].push_back(std::move(request));
   }
   void QueueFileVisual(const base::FilePath& path) {
     auto position = materialized_positions_.find(path);
@@ -11341,7 +10978,7 @@ class FilesView : public views::View, public views::TextfieldController, public 
     while (true) {
       size_t index = static_cast<size_t>(lane);
       // Blocked large decodes never require rescanning the normal candidates.
-      if (lane == FileVisualLane::kRaster && queues[index].empty() && allow_large) index = 4;
+      if (lane == FileVisualLane::kRaster && queues[index].empty() && allow_large) index = kLargeRasterQueue;
       auto& queue = queues[index];
       if (queue.empty()) break;
       auto item = std::move(queue.front()); queue.pop_front();
@@ -11368,10 +11005,11 @@ class FilesView : public views::View, public views::TextfieldController, public 
     }, &panes));
     if (panes.empty()) return;
     for (auto* pane : panes) pane->PrepareFileVisualQueue();
-    // One memory/disk cache probe, up to four images/icons, one PDF and one video.
+    // One memory/disk cache probe, up to four images/icons, one PDF, one video and one document.
     // Large encoded images share one slot; the decoder also budgets pixel memory.
-    constexpr std::array limits = {1, 4, 1, 1};
-    for (auto lane : {FileVisualLane::kCache, FileVisualLane::kRaster, FileVisualLane::kPdf, FileVisualLane::kVideo}) {
+    constexpr std::array limits = {1, 4, 1, 1, 1};
+    static_assert(limits.size() == kVisualLaneCount);
+    for (auto lane : {FileVisualLane::kCache, FileVisualLane::kRaster, FileVisualLane::kPdf, FileVisualLane::kVideo, FileVisualLane::kDocument}) {
       const auto index = static_cast<size_t>(lane);
       while (visual_jobs_running_[index] < limits[index]) {
         FilesView* chosen = nullptr;
@@ -11540,14 +11178,24 @@ class FilesView : public views::View, public views::TextfieldController, public 
       bool fade_thumbnail = false;
       if (item.thumbnail) {
         auto& visuals = Current().visuals[entry->path];
-        if (result.thumbnail.isNull() && visuals.thumbnail.isNull() && !visuals.thumbnail_display_only)
+        const bool missing = result.thumbnail.isNull() && visuals.thumbnail.isNull() && !visuals.thumbnail_display_only;
+        const bool retry = missing && result.retry_document && visuals.document_retries < 2;
+        if (retry) {
+          visuals.document_retry_at = base::TimeTicks::Now() +
+              (visuals.document_retries++ == 0 ? base::Milliseconds(500) : base::Seconds(3));
+          ScheduleFileIconRetry(visuals.document_retry_at);
+        } else {
+          visuals.document_retries = 0;
+          visuals.document_retry_at = {};
+        }
+        if (missing && !result.retry_document)
           Current().failed_thumbnails.insert(entry->path);
         else Current().failed_thumbnails.erase(entry->path);
         fade_thumbnail = !item.probe && !result.thumbnail.isNull() &&
             visuals.thumbnail.isNull() && !visuals.thumbnail_display_only;
-        visuals.thumbnail_attempted = true;
+        visuals.thumbnail_attempted = !retry;
         // A late failed job must not replace an already available preview.
-        if (!result.thumbnail.isNull()) {
+        if (!result.thumbnail.isNull() && (visuals.thumbnail.isNull() || !IsDocumentThumbnailPath(entry->path))) {
           visuals.thumbnail = std::move(result.thumbnail);
           visuals.thumbnail_display = {};
           visuals.thumbnail_display_edge = 0;
@@ -12127,20 +11775,20 @@ class FilesView : public views::View, public views::TextfieldController, public 
     base::ThreadPool::PostTaskAndReplyWithResult(FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE},
         base::BindOnce([] {
           const bool full = TrashHasItems();
-          return std::array{LoadTrashIcon(full, 20), LoadTrashIcon(full, kTabIconSize)};
+          return LoadTrashIcon(full, kTabIconSize);
         }), base::BindOnce([](base::WeakPtr<FilesView> shell, uint64_t revision,
-                              std::array<gfx::ImageSkia, 2> icons) {
+                              gfx::ImageSkia icon) {
           if (!shell) return;
           shell->trash_icon_pending_ = false;
           if (!shell->trash_epoch_->Matches(revision)) return;
           shell->trash_icon_revision_ = revision;
-          if (!icons[0].isNull()) {
+          if (!icon.isNull()) {
+            shell->trash_tab_icon_ = ui::ImageModel::FromImageSkia(icon);
             auto* button = shell->sidebar_buttons_.at(IDS_CRFILES_TRASH).get();
             for (auto state : {views::Button::STATE_NORMAL, views::Button::STATE_HOVERED,
                                views::Button::STATE_PRESSED, views::Button::STATE_DISABLED})
-              button->SetImageModel(state, ui::ImageModel::FromImageSkia(icons[0]));
+              button->SetImageModel(state, shell->trash_tab_icon_);
           }
-          if (!icons[1].isNull()) shell->trash_tab_icon_ = ui::ImageModel::FromImageSkia(icons[1]);
           shell->UpdateTabStates();
         }, weak_.GetWeakPtr(), revision));
   }
@@ -12320,10 +11968,7 @@ class FilesView : public views::View, public views::TextfieldController, public 
   std::vector<base::DictValue> closed_tabs_;
   size_t active_ = 0;
   int next_id_ = 1;
-  raw_ptr<views::View> tabs_view_ = nullptr;
-  raw_ptr<views::View> active_tab_ = nullptr;
-  bool tab_reveal_pending_ = false;
-  int tab_viewport_width_ = -1;
+  std::unique_ptr<FilesTabModel> tab_model_;
   raw_ptr<BookmarksView> bookmarks_ = nullptr;
   std::map<int, raw_ptr<SidebarButton>> sidebar_buttons_;
 #if BUILDFLAG(IS_WIN)
@@ -12448,15 +12093,15 @@ class FilesView : public views::View, public views::TextfieldController, public 
   std::optional<FileVisualQueueState> visual_queue_state_;
   std::set<base::FilePath> visual_new_rows_;
   std::set<base::FilePath> visual_queued_;
-  // Visible/prefetch queues, with a separate fifth queue for large rasters.
-  std::array<std::array<std::deque<FileVisualRequest>, 5>, 2> visual_queues_;
+  // Visible/prefetch queues, with a separate queue for large rasters.
+  std::array<std::array<std::deque<FileVisualRequest>, kVisualLaneCount + 1>, 2> visual_queues_;
   base::CallbackListSubscription file_scroll_subscription_;
   bool visual_pump_pending_ = false;
-  std::array<int, 4> visual_jobs_running_ = {};
+  std::array<int, kVisualLaneCount> visual_jobs_running_ = {};
 #if BUILDFLAG(IS_WIN)
   scoped_refptr<base::SingleThreadTaskRunner> visual_drive_runner_;
-  std::array<scoped_refptr<base::SingleThreadTaskRunner>, 6> visual_com_runners_ = {};
-  std::array<bool, 6> visual_com_busy_ = {};
+  std::array<scoped_refptr<base::SingleThreadTaskRunner>, 7> visual_com_runners_ = {};
+  std::array<bool, 7> visual_com_busy_ = {};
 #endif
   bool large_visual_running_ = false, visual_stopped_ = false;
   std::set<base::FilePath> visual_cache_checked_;
@@ -12464,13 +12109,11 @@ class FilesView : public views::View, public views::TextfieldController, public 
   base::OneShotTimer visual_flush_timer_;
   base::OneShotTimer visual_icon_retry_timer_;
   size_t next_visual_pane_ = 0;
-  int rendered_tab_id_ = -1;
   std::shared_ptr<FileCacheEpoch> trash_epoch_;
   std::optional<uint64_t> trash_icon_revision_;
   bool trash_icon_pending_ = false;
-  ui::ImageModel trash_tab_icon_, network_tab_icon_;
+  ui::ImageModel trash_tab_icon_;
   ui::ImageModel network_location_icon_;
-  std::vector<std::pair<int, std::u16string>> rendered_tab_titles_;
   std::string rendered_crumb_pane_;
   std::string rendered_network_url_;
   std::vector<std::pair<base::FilePath, base::WeakPtr<views::View>>> rendered_crumb_buttons_;
@@ -12484,6 +12127,8 @@ class FilesView : public views::View, public views::TextfieldController, public 
 };
 BEGIN_METADATA(FilesView)
 END_METADATA
+#include "crFiles/crfiles_tab_model.inc"
+
 class FilesDelegate : public views::WidgetDelegate {
  public:
   explicit FilesDelegate(base::OnceClosure quit) : quit_(std::move(quit)) {
@@ -12701,7 +12346,9 @@ void SetNetworkDevicesImage(views::View* contents, const gfx::ImageSkia& image) 
       static_cast<FileButton*>(row->children().front().get())->SetFileImage(ui::ImageModel::FromImageSkia(image));
   }
 }
-std::unique_ptr<views::View> CreateCrFilesTabStrip(views::Widget*) { return g_contents ? g_contents->CreateTabs() : nullptr; }
+std::unique_ptr<views::View> CreateCrFilesTabStrip(views::Widget* widget, libcr::TabStripMenu& menu) {
+  return g_contents->CreateTabs(widget, menu);
+}
 void ShowCrFilesTrustedDevices() { if (g_contents) g_contents->ShowTrustedDevices(); }
 void ShowCrFilesSyncing() { if (g_contents) g_contents->ShowSyncing(); }
 void ShowCrFilesSharingFolders() { if (g_contents) g_contents->ShowSharingFolders(); }

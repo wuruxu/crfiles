@@ -12,6 +12,7 @@ namespace crfiles {
 gfx::ImageSkia ReadDiskThumbnail(const base::FilePath& path, const base::File::Info& info,
     int edge, const std::shared_ptr<std::atomic_bool>& canceled);
 void WriteDiskThumbnail(const base::FilePath& path, const base::File::Info& info,
-    int edge, const gfx::ImageSkia& image, const std::shared_ptr<std::atomic_bool>& canceled);
+    int edge, const gfx::ImageSkia& image, const std::shared_ptr<std::atomic_bool>& canceled,
+    bool upgrade = false);
 }
 #endif

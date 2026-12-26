@@ -6,6 +6,7 @@ import("//build/config/ui.gni")
 import("//build/util/process_version.gni")
 import("//crpdf/crpdf_sources.gni")
 import("//libcr/locales.gni")
+import("//libcr/tab_strip/sources.gni")
 import("//mojo/public/tools/bindings/mojom.gni")
 import("//testing/test.gni")
 import("//tools/grit/grit_rule.gni")
@@ -210,6 +211,9 @@ crfiles_sources = [
   "crfiles_image_viewer.cc",
   "crfiles_image_viewer.h",
   "crfiles_main.cc",
+  "crfiles_office_thumbnail.cc",
+  "crfiles_office_thumbnail.h",
+  "crfiles_office_thumbnail_service.cc",
   "crfiles_pdf_reader.cc",
   "crfiles_pdf_reader.h",
   "crfiles_process_singleton.cc",
@@ -247,6 +251,7 @@ crfiles_sources = [
   "crfiles_video_thumbnail_service.cc",
   "crfiles_video_thumbnail.h",
   "crfiles_video_thumbnail_client.cc",
+  "crfiles_tab_model.inc",
   "crfiles_window.cc",
   "crfiles_window.h",
   "sharing/connect_client.cc",
@@ -287,6 +292,11 @@ mojom("crfiles_network_mojom") {
   public_deps = [ "//mojo/public/mojom/base" ]
 }
 
+mojom("crfiles_office_thumbnail_mojom") {
+  sources = [ "crfiles_office_thumbnail.mojom" ]
+  public_deps = [ "//mojo/public/mojom/base" ]
+}
+
 mojom("crfiles_search_mojom") {
   sources = [ "crfiles_search.mojom" ]
 }
@@ -304,6 +314,7 @@ action("crfiles_buildtime") {
              "//libcr/third_party/libde265/de265.h",
              "crfiles_archive.mojom",
              "crfiles_network.mojom",
+             "crfiles_office_thumbnail.mojom",
              "crfiles_search.mojom",
              "crfiles_video_thumbnail.mojom",
              "VERSION",
@@ -376,6 +387,9 @@ executable("crFiles") {
   }
   include_dirs = [ "//third_party/pdfium" ]
   if (enable_libcr_shared) {
+    # Keep the strip alongside the generated Chrome icons in the executable.
+    # The regular source_set would transitively link static engine deps here.
+    sources += libcr_tab_strip_sources
     sources += [
       "$root_gen_dir/chrome/app/vector_icons/vector_icons.cc",
       "$root_gen_dir/chrome/app/vector_icons/vector_icons.h",
@@ -396,6 +410,7 @@ executable("crFiles") {
             [
               "crfiles_archive",
               "crfiles_network",
+              "crfiles_office_thumbnail",
               "crfiles_search",
               "crfiles_video_thumbnail",
             ]) {
@@ -418,6 +433,8 @@ executable("crFiles") {
       ":crfiles_archive_mojom",
       ":crfiles_buildtime",
       ":crfiles_network_mojom",
+      ":crfiles_office_thumbnail_mojom",
+      "//crOffice:office_preview",
       ":crfiles_search_mojom",
       ":crfiles_strings",
       ":crfiles_version",
@@ -431,6 +448,7 @@ executable("crFiles") {
       "//components/vector_icons",
       "//crypto",
       "//libcr",
+      "//libcr:tab_strip",
       "//libcr:svg",
       "//libcr:video_thumbnail_frame",
       "//libcr:viz",
@@ -508,6 +526,11 @@ executable("crFiles") {
     ":file_icons",
     ":smb_license",
     "//crpdf:resources",
+  ]
+  # Keep the editor executable and its resources out of crFiles packages.
+  assert_no_deps = [
+    "//crOffice:crOffice",
+    "//crOffice:editor_engine",
   ]
   foreach(locale, crfiles_locales) {
     data_deps += [ ":crfiles_resources_${locale}_pak" ]

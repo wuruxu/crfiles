@@ -299,7 +299,7 @@
       <message name="IDS_CRFILES_SEARCH_SKIPPED" desc="Directory search page and background search status.">skipped or partially searched</message>
       <message name="IDS_CRFILES_SEARCH_OPEN_FOLDER" desc="Directory search page and background search status.">Open containing folder</message>
       <message name="IDS_CRFILES_SEARCH_HIDDEN" desc="Checkbox in the search filter menu to include hidden files and folders.">Hidden File</message>
-      <message name="IDS_CRFILES_HOVER_IMAGE_PREVIEW" desc="General settings checkbox to enlarge an image while hovering over its file entry.">Preview images on hover</message>
+      <message name="IDS_CRFILES_HOVER_IMAGE_PREVIEW" desc="General settings checkbox for image and Office document previews when hovering over file entries.">Preview images and documents on hover</message>
       <message name="IDS_CRFILES_INTERFACE" desc="Interface settings for breadcrumb navigation appearance.">Interface</message>
       <message name="IDS_CRFILES_ENABLE_SYSTEM_TRAY" desc="Checkbox enabling the native system tray on macOS and Windows.">Enable system tray</message>
       <message name="IDS_CRFILES_WINDOWS_TITLEBAR_STYLE" desc="macOS setting to use the custom Windows-style titlebar instead of the native titlebar.">Enable windows titlebar style</message>
@@ -509,6 +509,36 @@
       <message name="IDS_CRFILES_EXPERIMENTAL" desc="Settings navigation page for experimental features.">Experimental</message>
       <message name="IDS_CRFILES_ENABLE_SMB" desc="Checkbox for SMB network browsing and file operations.">Enable Samba (SMB) support</message>
       <message name="IDS_CRFILES_SMB_RESTART" desc="Shown when the saved SMB preference differs from the running session.">Restart crFiles to apply this change.</message>
+      <message name="IDS_CRFILES_HISTORY_PINNED" meaning="crFiles tab strip HISTORY_PINNED" desc="File manager tab strip">Pinned</message>
+      <message name="IDS_CRFILES_TAB_GROUP" meaning="crFiles tab strip TAB_GROUP" desc="File manager tab strip">Group</message>
+      <message name="IDS_CRFILES_GROUP_NAME" meaning="crFiles tab strip GROUP_NAME" desc="File manager tab strip">Group name</message>
+      <message name="IDS_CRFILES_TAB_SCROLL_BACK" meaning="crFiles tab strip TAB_SCROLL_BACK" desc="File manager tab strip">Scroll tabs backward</message>
+      <message name="IDS_CRFILES_TAB_SCROLL_FORWARD" meaning="crFiles tab strip TAB_SCROLL_FORWARD" desc="File manager tab strip">Scroll tabs forward</message>
+      <message name="IDS_CRFILES_TAB_SEARCH" meaning="crFiles tab strip TAB_SEARCH" desc="File manager tab strip">Search tabs</message>
+      <message name="IDS_CRFILES_UX_CLEAR" meaning="crFiles tab strip UX_CLEAR" desc="File manager tab strip">Clear search</message>
+      <message name="IDS_CRFILES_TAB_OPEN_LIST" meaning="crFiles tab strip TAB_OPEN_LIST" desc="File manager tab strip">Open tabs</message>
+      <message name="IDS_CRFILES_TAB_RECENT_LIST" meaning="crFiles tab strip TAB_RECENT_LIST" desc="File manager tab strip">Recently closed</message>
+      <message name="IDS_CRFILES_TAB_NO_MATCHES" meaning="crFiles tab strip TAB_NO_MATCHES" desc="File manager tab strip">No matching tabs</message>
+      <message name="IDS_CRFILES_TAB_GROUP_NEW_TAB" meaning="crFiles tab strip TAB_GROUP_NEW_TAB" desc="File manager tab strip">New tab in group</message>
+      <message name="IDS_CRFILES_TAB_GROUP_DISSOLVE" meaning="crFiles tab strip TAB_GROUP_DISSOLVE" desc="File manager tab strip">Ungroup</message>
+      <message name="IDS_CRFILES_TAB_GROUP_CLOSE" meaning="crFiles tab strip TAB_GROUP_CLOSE" desc="File manager tab strip">Close group</message>
+      <message name="IDS_CRFILES_TAB_GROUP_GREY" meaning="crFiles tab strip TAB_GROUP_GREY" desc="File manager tab strip">Grey</message>
+      <message name="IDS_CRFILES_TAB_GROUP_BLUE" meaning="crFiles tab strip TAB_GROUP_BLUE" desc="File manager tab strip">Blue</message>
+      <message name="IDS_CRFILES_TAB_GROUP_RED" meaning="crFiles tab strip TAB_GROUP_RED" desc="File manager tab strip">Red</message>
+      <message name="IDS_CRFILES_TAB_GROUP_YELLOW" meaning="crFiles tab strip TAB_GROUP_YELLOW" desc="File manager tab strip">Yellow</message>
+      <message name="IDS_CRFILES_TAB_GROUP_GREEN" meaning="crFiles tab strip TAB_GROUP_GREEN" desc="File manager tab strip">Green</message>
+      <message name="IDS_CRFILES_TAB_GROUP_PINK" meaning="crFiles tab strip TAB_GROUP_PINK" desc="File manager tab strip">Pink</message>
+      <message name="IDS_CRFILES_TAB_GROUP_PURPLE" meaning="crFiles tab strip TAB_GROUP_PURPLE" desc="File manager tab strip">Purple</message>
+      <message name="IDS_CRFILES_TAB_GROUP_CYAN" meaning="crFiles tab strip TAB_GROUP_CYAN" desc="File manager tab strip">Cyan</message>
+      <message name="IDS_CRFILES_TAB_GROUP_ORANGE" meaning="crFiles tab strip TAB_GROUP_ORANGE" desc="File manager tab strip">Orange</message>
+      <message name="IDS_CRFILES_TAB_ADD_GROUP" meaning="crFiles tab strip TAB_ADD_GROUP" desc="File manager tab strip">Add tab to group</message>
+      <message name="IDS_CRFILES_TAB_REMOVE_GROUP" meaning="crFiles tab strip TAB_REMOVE_GROUP" desc="File manager tab strip">Remove from group</message>
+      <message name="IDS_CRFILES_TAB_GROUP_CREATE" meaning="crFiles tab strip TAB_GROUP_CREATE" desc="File manager tab strip">Add tab to new group</message>
+      <message name="IDS_CRFILES_NEW_GROUP" meaning="crFiles tab strip NEW_GROUP" desc="File manager tab strip">New group</message>
+      <message name="IDS_CRFILES_TAB_NEW_RIGHT" meaning="crFiles tab strip TAB_NEW_RIGHT" desc="File manager tab strip">New tab to the right</message>
+      <message name="IDS_CRFILES_TAB_NEW_LEFT" meaning="crFiles tab strip TAB_NEW_LEFT" desc="File manager tab strip">New tab to the left</message>
+      <message name="IDS_CRFILES_TAB_CLOSE_RIGHT" meaning="crFiles tab strip TAB_CLOSE_RIGHT" desc="File manager tab strip">Close tabs to the right</message>
+      <message name="IDS_CRFILES_INFO_OPEN_FOLDER" meaning="crFiles tab strip INFO_OPEN_FOLDER" desc="File manager tab strip">Open containing folder</message>
 </messages>
   </release>
 </grit>

@@ -6,9 +6,12 @@
 #include "base/containers/span.h"
 #include "base/files/file.h"
 #include "crFiles/crfiles_heic_thumbnail.h"
+#include "crFiles/crfiles_file_icons.h"
+#include "skia/ext/image_operations.h"
 #include "crFiles/crfiles_thumbnail_cache.h"
 #include "crFiles/crfiles_text_thumbnail.h"
 #include "crFiles/crfiles_video_thumbnail.h"
+#include "crFiles/crfiles_office_thumbnail.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -125,14 +128,37 @@ ThumbnailCache& Thumbnails() {
 }
 }
 namespace {
+void StoreThumbnail(ThumbnailCache& cache, const ThumbnailKey& key, const gfx::ImageSkia& image,
+                    std::shared_ptr<FileCacheEpoch> epoch, uint64_t revision) {
+  const auto& path = std::get<0>(key);
+  const int maximum_edge = std::get<4>(key);
+  const size_t bytes = sizeof(ThumbnailItem) + sizeof(ThumbnailKey) + 8 * sizeof(void*) +
+      2 * path.value().capacity() * sizeof(base::FilePath::CharType) +
+      image.GetRepresentation(1.f).GetBitmap().computeByteSize();
+  constexpr size_t kMaxBytes = 64 * 1024 * 1024;
+  if (bytes > kMaxBytes) return;
+  // Replace obsolete versions of this path instead of retaining every edit.
+  auto item = cache.index.lower_bound(ThumbnailKey{path, std::numeric_limits<int64_t>::min(),
+      base::Time(), base::Time(), 0});
+  while (item != cache.index.end() && std::get<0>(item->first) == path) {
+    auto old = item++;
+    if (std::get<4>(old->first) == maximum_edge) cache.Erase(old->second);
+  }
+  while (!cache.recent.empty() && (cache.recent.size() >= 1024 || cache.bytes + bytes > kMaxBytes))
+    cache.Erase(std::prev(cache.recent.end()));
+  cache.recent.push_front({key, image, bytes, std::move(epoch), revision});
+  cache.index.emplace(key, cache.recent.begin()); cache.bytes += bytes;
+}
 gfx::ImageSkia LoadThumbnailImpl(const base::FilePath& path, int maximum_edge,
-    const std::shared_ptr<std::atomic_bool>& canceled, bool decode) {
+    const std::shared_ptr<std::atomic_bool>& canceled, bool decode, bool* retry_document = nullptr) {
+  if (retry_document) *retry_document = false;
   auto stopped = [&] { return canceled && canceled->load(std::memory_order_relaxed); };
   if (stopped() || maximum_edge <= 0 || maximum_edge > 720) return {};
   auto epoch = ObserveFileCachePath(path, false);
   const auto revision = epoch->revision.load();
   base::File::Info before;
   if (!base::GetFileInfo(path, &before) || before.is_directory || stopped()) return {};
+  if (IsDocumentThumbnailPath(path) && before.size <= 0) return {};
   const ThumbnailKey key{path, before.size, before.last_modified, before.creation_time, maximum_edge};
   auto& cache = Thumbnails();
   {
@@ -149,38 +175,60 @@ gfx::ImageSkia LoadThumbnailImpl(const base::FilePath& path, int maximum_edge,
   if (!epoch->Matches(revision)) return {};
   // Disk hits share the cache-probe lane and bypass decoder slots entirely.
   // Neither filesystem IO nor image decoding holds the shared memory lock.
-  const bool text = IsTextThumbnailPath(path);
-  auto image = text ? gfx::ImageSkia() : ReadDiskThumbnail(path, before, maximum_edge, canceled);
+  // Keep text documents, including formatted Markdown, out of the disk cache.
+  const bool memory_only = IsTextThumbnailPath(path) || croffice::preview::IsMarkdownPath(path);
+  auto image = memory_only ? gfx::ImageSkia() : ReadDiskThumbnail(path, before, maximum_edge, canceled);
   const bool disk_hit = !image.isNull();
+  bool upgrade = false;
   if (!disk_hit) {
     if (!decode || stopped()) return {};
-    image = LoadImagePreviewCancelable(path, maximum_edge, canceled);
+    if (IsDocumentThumbnailPath(path)) {
+      auto result = LoadDocumentThumbnail(path, maximum_edge, canceled);
+      if (retry_document) *retry_document = result.retry;
+      upgrade = result.upgrade;
+      image = std::move(result.image);
+    } else {
+      image = LoadImagePreviewCancelable(path, maximum_edge, canceled);
+    }
   }
   if (stopped() || image.isNull()) return {};
   base::File::Info after;
   if (!base::GetFileInfo(path, &after) || after.is_directory || before.size != after.size ||
       before.last_modified != after.last_modified || before.creation_time != after.creation_time) return {};
   if (!epoch->Matches(revision) || stopped()) return {};
-  if (!disk_hit && !text) WriteDiskThumbnail(path, after, maximum_edge, image, canceled);
-  const size_t bytes = sizeof(ThumbnailItem) + sizeof(ThumbnailKey) + 8 * sizeof(void*) +
-      2 * path.value().capacity() * sizeof(base::FilePath::CharType) +
-      image.GetRepresentation(1.f).GetBitmap().computeByteSize();
-  constexpr size_t kMaxBytes = 64 * 1024 * 1024;
-  base::AutoLock guard(cache.lock);
-  if (stopped()) return {};
-  if (!epoch->Matches(revision)) return {};
-  if (bytes > kMaxBytes) return image;
-  // Replace obsolete versions of this path instead of retaining every edit.
-  auto item = cache.index.lower_bound(ThumbnailKey{path, std::numeric_limits<int64_t>::min(),
-      base::Time(), base::Time(), 0});
-  while (item != cache.index.end() && std::get<0>(item->first) == path) {
-    auto old = item++;
-    if (std::get<4>(old->first) == maximum_edge) cache.Erase(old->second);
+  if (!disk_hit && !memory_only) WriteDiskThumbnail(path, after, maximum_edge, image, canceled);
+  // Reuse the rendered hover page for the row, including when the initial
+  // icon job was canceled. Keep only a small, independent bitmap in the row.
+  gfx::ImageSkia row;
+  const int edge = kFileIconSizes.back();
+  if (maximum_edge > edge && upgrade) {
+    SkBitmap bitmap = image.GetRepresentation(1.f).GetBitmap();
+    int longest = std::max(bitmap.width(),bitmap.height());
+    if (longest > edge) {
+      bitmap = skia::ImageOperations::Resize(bitmap,skia::ImageOperations::RESIZE_BEST,
+          std::max(1,bitmap.width()*edge/longest),std::max(1,bitmap.height()*edge/longest));
+    }
+    if (!bitmap.drawsNothing() && epoch->Matches(revision) && !stopped()) {
+      bitmap.setImmutable();
+      row = gfx::ImageSkia::CreateFrom1xBitmap(bitmap);
+      row.MakeThreadSafe();
+      if (!memory_only) WriteDiskThumbnail(path,after,edge,row,canceled,true);
+    }
   }
-  while (!cache.recent.empty() && (cache.recent.size() >= 1024 || cache.bytes + bytes > kMaxBytes))
-    cache.Erase(std::prev(cache.recent.end()));
-  cache.recent.push_front({key, image, bytes, std::move(epoch), revision});
-  cache.index.emplace(key, cache.recent.begin()); cache.bytes += bytes;
+  base::AutoLock guard(cache.lock);
+  if (stopped() || !epoch->Matches(revision)) return {};
+  if (!row.isNull()) {
+    auto row_key = key;
+    std::get<4>(row_key) = edge;
+    StoreThumbnail(cache,row_key,row,epoch,revision);
+  } else if (maximum_edge == edge && IsDocumentThumbnailPath(path)) {
+    // A slower disk probe or an icon already queued before the hover may
+    // finish last. Keep the newer rendered row for this file version.
+    auto existing = cache.index.find(key);
+    if (existing != cache.index.end() && existing->second->epoch->Matches(existing->second->revision))
+      return existing->second->image;
+  }
+  StoreThumbnail(cache,key,image,std::move(epoch),revision);
   return image;
 }
 }
@@ -206,8 +254,8 @@ gfx::ImageSkia FindCachedThumbnail(const base::FilePath& path, int maximum_edge,
   return LoadThumbnailImpl(path, maximum_edge, canceled, false);
 }
 gfx::ImageSkia LoadCachedThumbnail(const base::FilePath& path, int maximum_edge,
-    const std::shared_ptr<std::atomic_bool>& canceled) {
-  return LoadThumbnailImpl(path, maximum_edge, canceled, true);
+    const std::shared_ptr<std::atomic_bool>& canceled, bool* retry_document) {
+  return LoadThumbnailImpl(path, maximum_edge, canceled, true, retry_document);
 }
 gfx::ImageSkia LoadImagePreview(const base::FilePath& path, int maximum_edge) {
   return LoadImagePreviewCancelable(path, maximum_edge, {});
@@ -226,6 +274,7 @@ gfx::ImageSkia LoadImagePreviewWithAnimation(const base::FilePath& path, int max
   if (maximum_edge <= 0 || maximum_edge > 2048) return {};
   if (IsTextThumbnailPath(path)) return LoadTextThumbnail(path, maximum_edge, canceled);
   if (IsVideoThumbnailPath(path)) return LoadVideoThumbnail(path, maximum_edge, canceled);
+  if (IsDocumentThumbnailPath(path)) return LoadDocumentThumbnail(path, maximum_edge, canceled).image;
   base::File file(path, base::File::FLAG_OPEN | base::File::FLAG_READ);
   if (!file.IsValid()) return {};
   const int64_t length = file.GetLength();

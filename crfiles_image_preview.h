@@ -31,7 +31,7 @@ gfx::ImageSkia FindCachedThumbnail(const base::FilePath& path, int maximum_edge,
 // thumbnails/hover previews up to 720 px are bounded by 64 MiB and 1024 entries;
 // larger previews bypass it.
 gfx::ImageSkia LoadCachedThumbnail(const base::FilePath& path, int maximum_edge,
-    const std::shared_ptr<std::atomic_bool>& canceled);
+    const std::shared_ptr<std::atomic_bool>& canceled, bool* retry_document = nullptr);
 // Cooperative cancellation around IO and decode stages; an executing codec call
 // finishes before cancellation can be observed. PDF progressive rendering also
 // checks cancellation and a time budget; PDF loading/parsing cannot be interrupted.

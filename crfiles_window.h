@@ -7,13 +7,14 @@
 #include "base/functional/callback.h"
 namespace base { class FilePath; }
 namespace views { class View; class Widget; }
+namespace libcr { struct TabStripMenu; }
 namespace crfiles {
 void ShowCrFilesWindow(base::OnceClosure quit);
 void DestroyCrFilesWindow();
 void RestoreCrFilesWindow();
 void HideCrFilesWindow();
 void QuitCrFiles();
-std::unique_ptr<views::View> CreateCrFilesTabStrip(views::Widget* widget);
+std::unique_ptr<views::View> CreateCrFilesTabStrip(views::Widget* widget, libcr::TabStripMenu& menu);
 void ApplyCrFilesSharingSettings();
 void ApplyCrFilesViewSettings();
 void ToggleCrFilesSidebar();

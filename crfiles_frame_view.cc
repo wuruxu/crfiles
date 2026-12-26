@@ -34,6 +34,7 @@
 #include "cc/paint/paint_flags.h"
 #include "crFiles/grit/crfiles_strings.h"
 #include "libcr/titlebar_controls.h"
+#include "libcr/tab_strip/tab_strip.h"
 #include "ui/base/hit_test.h"
 #include "ui/base/accelerators/accelerator.h"
 #include "ui/events/keycodes/keyboard_codes.h"
@@ -318,7 +319,9 @@ class FilesFrameView : public views::FrameView, public views::WidgetObserver,
     separator_ = AddChildView(std::make_unique<views::Separator>());
     separator_->SetOrientation(views::Separator::Orientation::kVertical);
     separator_->SetColorId(ui::kColorSysOnHeaderDivider);
-    tabs_ = AddChildView(CreateCrFilesTabStrip(widget_));
+    strip_menu_.close = base::BindRepeating(&FilesFrameView::HideOptionsMenu, weak_factory_.GetWeakPtr());
+    strip_menu_.is_open = base::BindRepeating(&FilesFrameView::OptionsOpen, base::Unretained(this));
+    tabs_ = AddChildView(CreateCrFilesTabStrip(widget_, strip_menu_));
     tabs_->set_context_menu_controller(this);
     title_ = AddChildView(std::make_unique<views::Label>());
     // The frame paints rounded corners and shadows onto a translucent layer.
@@ -437,24 +440,18 @@ class FilesFrameView : public views::FrameView, public views::WidgetObserver,
     auto surface = GetLocalBounds(); surface.Inset(ShadowMargin());
     if (!surface.Contains(point)) return HTNOWHERE;
     if (widget_->IsFullscreen()) return HTCLIENT;
-    if (options_menu_overlay_ || options_button_->bounds().Contains(point)) return HTCLIENT;
-    if (icon_->GetVisible() && icon_->bounds().Contains(point)) return HTCLIENT;
+    if (options_menu_overlay_ || options_button_->GetMirroredBounds().Contains(point)) return HTCLIENT;
+    if (icon_->GetVisible() && icon_->GetMirroredBounds().Contains(point)) return HTCLIENT;
     for (auto* button : {minimize_.get(), maximize_.get(), restore_.get(), close_.get()})
-      if (button->GetVisible() && button->bounds().Contains(point)) return HTCLIENT;
-    if (windows_titlebar_style_ && !widget_->IsMaximized()) {
+      if (button->GetVisible() && button->GetMirroredBounds().Contains(point)) return HTCLIENT;
+    const bool resize = windows_titlebar_style_ && !widget_->IsMaximized();
+    if (libcr::HitTestTabStrip(tabs_, point, resize ? kResizeBorder : 0)) return HTCLIENT;
+    if (resize) {
       const int hit = GetHTComponentForFrame(point, gfx::Insets(ShadowMargin() + kResizeBorder),
           ShadowMargin() + kResizeBorder, ShadowMargin() + kResizeBorder, widget_->widget_delegate()->CanResize());
       if (hit != HTNOWHERE) return hit;
     }
-    if (tabs_->bounds().Contains(point)) {
-      gfx::Point local = point;
-      views::View::ConvertPointToTarget(this, tabs_, &local);
-      for (auto* target = tabs_->GetEventHandlerForPoint(local);
-           target && target != tabs_; target = target->parent()) {
-        if (views::AsViewClass<views::Button>(target)) return HTCLIENT;
-      }
-      return HTCAPTION;
-    }
+    if (tabs_->GetMirroredBounds().Contains(point)) return HTCAPTION;
     auto client_point = point;
     views::View::ConvertPointToWidget(this, &client_point);
     // Path-bar blank areas opt into native caption dragging and double-clicks.
@@ -487,7 +484,10 @@ class FilesFrameView : public views::FrameView, public views::WidgetObserver,
     client->SetPaintToLayer(); client->layer()->SetFillsBoundsOpaquely(false);
     client->layer()->SetRoundedCornerRadius(gfx::RoundedCornersF());
     const bool show = !widget_->IsFullscreen();
-    if (!show) HideOptionsMenu();
+    if (!show) {
+      HideOptionsMenu();
+      strip_menu_.dismiss_popups.Run();
+    }
     options_button_->SetVisible(show);
     icon_->SetVisible(show && windows_titlebar_style_);
     const bool show_caption = show && windows_titlebar_style_;
@@ -502,7 +502,7 @@ class FilesFrameView : public views::FrameView, public views::WidgetObserver,
     if (!windows_titlebar_style_ && show)
       tabs_left = WindowControlsRightEdgeMac(widget_);
 #endif
-    const int tabs_right = options_button_->x() - 8;
+    const int tabs_right = options_button_->x();
     tabs_->SetBounds(tabs_left, 0, std::max(0, tabs_right - tabs_left), kTitlebarHeight);
     minimize_->SetVisible(show_caption);
     close_->SetVisible(show_caption);
@@ -517,6 +517,7 @@ class FilesFrameView : public views::FrameView, public views::WidgetObserver,
          separator_.get(), tabs_.get(), title_.get(), minimize_.get(), maximize_.get(), restore_.get(), close_.get()}) {
       auto bounds = child->bounds(); bounds.Offset(margin, margin); child->SetBoundsRect(bounds);
     }
+    tabs_->DeprecatedLayoutImmediately();
     close_->SetPaintToLayer(); close_->layer()->SetFillsBoundsOpaquely(false);
     close_->layer()->SetRoundedCornerRadius(gfx::RoundedCornersF(0, CornerRadius(), 0, 0));
     LayoutOptionsMenu();
@@ -540,7 +541,9 @@ class FilesFrameView : public views::FrameView, public views::WidgetObserver,
   void OnWidgetShowStateChanged(views::Widget*) override { InvalidateLayout(); SchedulePaint(); }
   void OnWidgetDestroyed(views::Widget*) override { observation_.Reset(); }
  private:
+bool OptionsOpen() const { return options_menu_overlay_ != nullptr; }
 void ShowOptionsMenu() {
+  strip_menu_.dismiss_popups.Run();
   if (options_menu_overlay_) {
     HideOptionsMenu();
     return;
@@ -658,6 +661,7 @@ void ShowInstallResult(bool success) {
 #else
   const bool windows_titlebar_style_ = true;
 #endif
+  libcr::TabStripMenu strip_menu_;
   raw_ptr<views::View> tabs_ = nullptr;
   raw_ptr<views::Label> title_ = nullptr;
   raw_ptr<views::Button> minimize_ = nullptr, maximize_ = nullptr;

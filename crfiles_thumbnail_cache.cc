@@ -22,6 +22,7 @@
 #include "crFiles/crfiles_cache_state.h"
 #include "base/files/file_util.h"
 #include "base/files/important_file_writer.h"
+#include "base/i18n/rtl.h"
 #include "base/no_destructor.h"
 #include "base/path_service.h"
 #include "base/pickle.h"
@@ -71,6 +72,12 @@ std::string CacheKey(const base::FilePath& path, const base::File::Info& info, i
   key.WriteInt64(info.creation_time.ToDeltaSinceWindowsEpoch().InMicroseconds());
   key.WriteInt(edge); key.WriteInt(static_cast<int>(kN32_SkColorType));
   if (path.MatchesFinalExtension(FILE_PATH_LITERAL(".svg"))) key.WriteString("svg-v3");
+  if (path.MatchesExtension(FILE_PATH_LITERAL(".docx"))) key.WriteString("docx-preview-v2");
+  if (path.MatchesExtension(FILE_PATH_LITERAL(".xlsx"))) {
+    key.WriteString("xlsx-preview-v2");
+    key.WriteString(base::i18n::GetConfiguredLocale());
+  }
+  if (path.MatchesExtension(FILE_PATH_LITERAL(".pptx"))) key.WriteString("pptx-preview-v2");
   return base::HexEncode(crypto::hash::Sha256(key.AsBytes())) + ".thumb";
 }
 struct DiskItem { std::string name; size_t bytes; base::Time touched; };
@@ -207,7 +214,8 @@ scoped_refptr<base::SequencedTaskRunner> DiskWriter() {
   return *runner;
 }
 void StoreDiskThumbnail(const base::FilePath& path, const base::File::Info& info,
-    int edge, const gfx::ImageSkia& image, const std::shared_ptr<std::atomic_bool>& canceled) {
+    int edge, const gfx::ImageSkia& image, const std::shared_ptr<std::atomic_bool>& canceled,
+    bool upgrade) {
   if (edge <= 0 || edge > 128 || image.isNull() || Stopped(canceled)) return;
   const auto& bitmap = image.GetRepresentation(1.f).GetBitmap();
   const int width = bitmap.width(), height = bitmap.height();
@@ -223,26 +231,38 @@ void StoreDiskThumbnail(const base::FilePath& path, const base::File::Info& info
   {
     base::AutoLock guard(cache.lock);
     if (Stopped(canceled) || !cache.Initialize()) return;
-    if (cache.index.contains(name)) return;
-    // All stores run on DiskWriter's sequence, so another writer cannot
-    // consume this capacity while the lock is released for the file write.
-    if (!cache.Trim(encoded.AsBytes().size())) return;
+    auto old = cache.index.find(name);
+    if (old != cache.index.end()) {
+      if (!upgrade) return;
+      // Keep the current file readable until the atomic replacement commits.
+      cache.recent.splice(cache.recent.begin(), cache.recent, old->second);
+      while (cache.bytes - old->second->bytes + encoded.AsBytes().size() > kMaximumBytes)
+        if (cache.recent.size() <= 1 || !cache.Erase(std::prev(cache.recent.end()))) return;
+    } else if (!cache.Trim(encoded.AsBytes().size())) return;
     target_file = cache.directory.AppendASCII(name);
   }
   if (!base::ImportantFileWriter::WriteFileAtomically(target_file, encoded.AsStringView())) return;
   base::AutoLock guard(cache.lock);
-  if (cache.index.contains(name)) return;
+  // Stores are sequenced. A concurrent read may have discarded a corrupt entry.
+  if (auto old = cache.index.find(name); old != cache.index.end()) {
+    cache.bytes -= old->second->bytes;
+    cache.recent.erase(old->second);
+    cache.index.erase(old);
+  }
   // A canceled write must not leave an unindexed file. If deletion fails,
   // register it so subsequent eviction can still account for and retry it.
-  if (Stopped(canceled) && base::DeleteFile(target_file)) return;
+  if (!upgrade && Stopped(canceled) && base::DeleteFile(target_file)) return;
   cache.recent.push_front({name, encoded.AsBytes().size(), base::Time::Now()});
   cache.index.emplace(name, cache.recent.begin()); cache.bytes += encoded.AsBytes().size();
 }
 }
 void WriteDiskThumbnail(const base::FilePath& path, const base::File::Info& info,
-    int edge, const gfx::ImageSkia& image, const std::shared_ptr<std::atomic_bool>& canceled) {
+    int edge, const gfx::ImageSkia& image, const std::shared_ptr<std::atomic_bool>& canceled,
+    bool upgrade) {
   if (edge <= 0 || edge > 128 || image.isNull() || Stopped(canceled)) return;
-  const auto key = CacheKey(path, info, edge);
+  // Permit an upgrade behind a pending icon write. A later ordinary write
+  // cannot displace the upgraded entry on the writer sequence.
+  const auto key = CacheKey(path, info, edge) + (upgrade ? ":upgrade" : "");
   auto& writes = Writes();
   {
     base::AutoLock guard(writes.lock);
@@ -254,13 +274,13 @@ void WriteDiskThumbnail(const base::FilePath& path, const base::File::Info& info
   const auto revision = epoch->revision.load();
   DiskWriter()->PostTask(FROM_HERE, base::BindOnce([](std::unique_ptr<WritePermit>,
       base::FilePath file, base::File::Info before, int size, gfx::ImageSkia thumbnail,
-      std::shared_ptr<std::atomic_bool> token, std::shared_ptr<FileCacheEpoch> observed, uint64_t version) {
+      std::shared_ptr<std::atomic_bool> token, std::shared_ptr<FileCacheEpoch> observed, uint64_t version, bool replace) {
     if (Stopped(token) || !observed->Matches(version)) return;
     base::File::Info current;
     if (!base::GetFileInfo(file, &current) || current.is_directory || before.size != current.size ||
         before.last_modified != current.last_modified || before.creation_time != current.creation_time) return;
     if (!observed->Matches(version) || Stopped(token)) return;
-    StoreDiskThumbnail(file, before, size, thumbnail, token);
-  }, std::make_unique<WritePermit>(key), path, info, edge, image, canceled, std::move(epoch), revision));
+    StoreDiskThumbnail(file, before, size, thumbnail, token, replace);
+  }, std::make_unique<WritePermit>(key), path, info, edge, image, canceled, std::move(epoch), revision, upgrade));
 }
 }
