@@ -6,8 +6,8 @@
 namespace crfiles {
 // Blocking; requires MayBlock and WithBaseSyncPrimitives task traits.
 // All SMB work remains in a child process.
-mojom::SmbError CheckNetworkShareWritable(SmbCredentials credentials, base::FilePath cache_directory,
+mojom::RemoteError CheckNetworkShareWritable(RemoteCredentials credentials, base::FilePath cache_directory,
     base::RepeatingCallback<bool()> canceled);
-std::shared_ptr<ShareService::RemoteReceiveTarget> CreateNetworkReceiveTarget(SmbCredentials credentials);
+std::shared_ptr<ShareService::RemoteReceiveTarget> CreateNetworkReceiveTarget(RemoteCredentials credentials);
 }
 #endif

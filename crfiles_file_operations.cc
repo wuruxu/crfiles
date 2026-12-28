@@ -1,11 +1,14 @@
 // Copyright 2026 The Chromium Authors
 #include "crFiles/crfiles_tags.h"
+#include "crFiles/operations/file_operation_progress.h"
 #include "crFiles/crfiles_cache_state.h"
 #include "crFiles/crfiles_file_operations.h"
 #include "crFiles/crfiles_archive.h"
 #include "crFiles/crfiles_context_actions.h"
 #include <set>
 #include <limits>
+#include <optional>
+#include <utility>
 #include "crFiles/crfiles_history.h"
 #include "base/files/file_enumerator.h"
 #include "base/files/file_util.h"
@@ -60,6 +63,26 @@ bool RegularEntry(const base::FilePath& path) {
   return lstat(path.value().c_str(), &info) == 0 && (S_ISREG(info.st_mode) || S_ISDIR(info.st_mode));
 #endif
 }
+// Moving the destination into the rollback directory changes POSIX ctime.
+// Compare the filesystem identity across that rename instead.
+using FileIdentity = std::pair<uint64_t, uint64_t>;
+std::optional<FileIdentity> ReadIdentity(const base::FilePath& path) {
+#if BUILDFLAG(IS_WIN)
+  base::win::ScopedHandle handle(CreateFileW(path.value().c_str(), FILE_READ_ATTRIBUTES,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+      FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+  BY_HANDLE_FILE_INFORMATION data{};
+  if (!handle.is_valid() || !GetFileInformationByHandle(handle.get(), &data) ||
+      (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) return std::nullopt;
+  return FileIdentity(data.dwVolumeSerialNumber,
+      (uint64_t{data.nFileIndexHigh} << 32) | data.nFileIndexLow);
+#else
+  struct stat data;
+  if (lstat(path.value().c_str(), &data) != 0 ||
+      !(S_ISREG(data.st_mode) || S_ISDIR(data.st_mode))) return std::nullopt;
+  return FileIdentity(data.st_dev, data.st_ino);
+#endif
+}
 bool ArchiveSymbolicLink(const base::FilePath& path) {
 #if BUILDFLAG(IS_WIN)
   WIN32_FIND_DATAW data;
@@ -71,11 +94,22 @@ bool ArchiveSymbolicLink(const base::FilePath& path) {
   return base::IsLink(path);
 #endif
 }
+struct TransferPlan {
+  uint64_t bytes = 0;
+  size_t entries = 0;
+  bool valid = false;
+};
 bool SafeTree(const base::FilePath& path, const std::atomic_bool* canceled = nullptr, ArchiveProgress* progress = nullptr,
-    bool allow_archive_links = false) {
+    bool allow_archive_links = false, FileOperationProgress* transfer = nullptr, TransferPlan* plan = nullptr) {
+  if (transfer && !transfer->Checkpoint()) return false;
   if (canceled && canceled->load()) return false;
   if (!RegularEntry(path)) return false;
   auto count_entry = [&](const base::FilePath& entry, bool directory, int64_t size) {
+    if (plan) ++plan->entries;
+    if (plan && !directory && size > 0) {
+      if (static_cast<uint64_t>(size) > std::numeric_limits<uint64_t>::max() - plan->bytes) return false;
+      plan->bytes += size;
+    }
     if (!progress) return true;
     progress->SetCurrentPath(entry);
     if (++progress->total_entries > 100000) return false;
@@ -86,7 +120,7 @@ bool SafeTree(const base::FilePath& path, const std::atomic_bool* canceled = nul
     }
     return true;
   };
-  if (progress) {
+  if (progress || plan) {
     base::File::Info info;
     if (!base::GetFileInfo(path, &info) || !count_entry(path, info.is_directory, info.size)) return false;
   }
@@ -95,6 +129,7 @@ bool SafeTree(const base::FilePath& path, const std::atomic_bool* canceled = nul
   std::vector<base::FilePath> pending{path};
   size_t count = 0;
   while (!pending.empty()) {
+    if (transfer && !transfer->Checkpoint()) return false;
     if (canceled && canceled->load()) return false;
     auto folder = pending.back(); pending.pop_back();
     int types = base::FileEnumerator::FILES | base::FileEnumerator::DIRECTORIES;
@@ -106,8 +141,12 @@ bool SafeTree(const base::FilePath& path, const std::atomic_bool* canceled = nul
         base::FileEnumerator::ErrorPolicy::STOP_ENUMERATION);
     for (auto child = entries.Next(); !child.empty(); child = entries.Next()) {
       if (canceled && canceled->load()) return false;
+      if (transfer && !transfer->Checkpoint()) return false;
       if (++count > 100000) return false;
-      if (allow_archive_links && ArchiveSymbolicLink(child)) continue;
+      if (allow_archive_links && ArchiveSymbolicLink(child)) {
+        if (plan) ++plan->entries;
+        continue;
+      }
       if (!RegularEntry(child)) return false;
       const auto& info = entries.GetInfo();
       if (!count_entry(child, info.IsDirectory(), info.GetSize())) return false;
@@ -131,11 +170,15 @@ bool Publish(const base::FilePath& from, const base::FilePath& to) {
 }
 // Ordinary transfers preserve links. Archive validation deliberately retains
 // its own policy, including rejecting link inputs for compression.
-bool TransferTreeIsSafe(const base::FilePath& path) {
+bool TransferTreeIsSafe(const base::FilePath& path, FileOperationProgress* progress, TransferPlan* plan) {
 #if BUILDFLAG(IS_MAC)
-  return base::IsLink(path) || SafeTree(path, nullptr, nullptr, true);
+  if (base::IsLink(path)) {
+    if (plan) ++plan->entries;
+    return true;
+  }
+  return SafeTree(path, nullptr, nullptr, true, progress, plan);
 #else
-  return SafeTree(path);
+  return SafeTree(path, nullptr, nullptr, false, progress, plan);
 #endif
 }
 bool CopyTransferTree(const base::FilePath& source, const base::FilePath& target) {
@@ -152,7 +195,7 @@ bool CopyTransferTree(const base::FilePath& source, const base::FilePath& target
 }
 }
 FileOperationResult TransferLocalFiles(std::vector<base::FilePath> sources,
-                                      base::FilePath destination, bool move, std::string trigger) {
+                                      base::FilePath destination, bool move, std::string trigger, FileOperationProgress* progress) {
   std::vector<base::FilePath> affected;
   for (const auto& source : sources) {
     if (move) affected.push_back(source);
@@ -162,10 +205,28 @@ FileOperationResult TransferLocalFiles(std::vector<base::FilePath> sources,
   FileOperationResult result;
   const auto canonical_destination = base::MakeAbsoluteFilePath(destination);
 
+  // Validate once and measure the whole selection before showing a percentage.
+  // Staged output is validated separately immediately before publication.
+  std::vector<TransferPlan> plans(sources.size());
+  if (progress) {
+    for (size_t i = 0; i < sources.size(); ++i) {
+      // A rename only touches the root. Measure the tree lazily if the
+      // filesystem refuses the atomic operation (for example EXDEV).
+      if (move) { ++progress->total_entries; plans[i].entries = 1; continue; }
+      if (!progress->Checkpoint()) return result;
+      auto& plan = plans[i];
+      const auto& source = sources[i];
+      plan.valid = !canonical_destination.empty() && IsValidEntryName(source.BaseName().AsUTF16Unsafe()) &&
+          TransferTreeIsSafe(source, progress, &plan) &&
+          plan.bytes <= std::numeric_limits<uint64_t>::max() - progress->total_bytes.load();
+      if (plan.valid) progress->total_bytes += plan.bytes;
+      progress->total_entries += plan.valid ? plan.entries : 1;
+    }
+    progress->preparing = false;
+  }
   std::set<base::FilePath> seen;
-  for (const auto& source : sources) {
-    FileOperationLog log(move ? "move" : "copy", trigger, source.AsUTF8Unsafe(), destination.Append(source.BaseName()).AsUTF8Unsafe());
-    if (!log.valid() || !IsValidEntryName(source.BaseName().AsUTF16Unsafe()) || canonical_destination.empty() || !base::DirectoryExists(canonical_destination)) { ++result.failed; continue; }
+  auto transfer = [&](const base::FilePath& source, TransferPlan& plan, FileOperationLog& log) {
+    if (!log.valid() || !IsValidEntryName(source.BaseName().AsUTF16Unsafe()) || canonical_destination.empty() || !base::DirectoryExists(canonical_destination)) return false;
     auto canonical = base::MakeAbsoluteFilePath(source);
 #if BUILDFLAG(IS_MAC)
     // Resolve the parent, not the link target: a dangling link is still a valid
@@ -175,34 +236,128 @@ FileOperationResult TransferLocalFiles(std::vector<base::FilePath> sources,
       canonical = parent.empty() ? base::FilePath() : parent.Append(source.BaseName());
     }
 #endif
-    if (canonical.empty() || !seen.insert(canonical).second) { ++result.failed; continue; }
+    if (canonical.empty() || !seen.insert(canonical).second) return false;
 #if BUILDFLAG(IS_WIN)
     const auto resolved_source = ResolvedWindowsPath(source);
     const auto resolved_destination = ResolvedWindowsPath(canonical_destination);
     if (resolved_source.empty() || resolved_destination.empty() ||
-        WindowsContainsPath(resolved_source, resolved_destination)) { ++result.failed; continue; }
+        WindowsContainsPath(resolved_source, resolved_destination)) return false;
 #endif
-    const auto target = canonical_destination.Append(source.BaseName());
-    if (canonical == target || canonical == canonical_destination || canonical.IsParent(canonical_destination) ||
-        source.BaseName().empty() || base::PathExists(target) || base::IsLink(target) || !TransferTreeIsSafe(source)) {
-      ++result.failed; continue;
+    auto target = canonical_destination.Append(source.BaseName());
+    if (canonical == canonical_destination || canonical.IsParent(canonical_destination) ||
+        source.BaseName().empty() || (move && canonical == target)) return false;
+    bool regular = RegularEntry(source);
+#if BUILDFLAG(IS_MAC)
+    regular |= base::IsLink(source);
+#endif
+    if (!regular) return false;
+    if (!move && progress && !plan.valid) return false;
+    std::optional<FileIdentity> destination_id;
+    bool replace = false;
+    base::File::Info old;
+    if (base::PathExists(target) || base::IsLink(target)) {
+      if (!progress || !progress->ask) {
+        if (result.conflict_path.empty()) result.conflict_path = target;
+        return false;
+      }
+      base::File::Info incoming;
+      if (!base::GetFileInfo(source, &incoming)) return false;
+      const auto input_id = ReadIdentity(source);
+      destination_id = ReadIdentity(target);
+      const bool known = destination_id && base::GetFileInfo(target, &old);
+      const bool replaceable = known && !old.is_directory && !incoming.is_directory &&
+          canonical != target && input_id && input_id != destination_id;
+      auto decision = progress->Resolve({target.AsUTF16Unsafe(), incoming.is_directory ? -1 : incoming.size,
+          known && !old.is_directory ? old.size : -1, incoming.last_modified, old.last_modified, replaceable});
+      if (decision == ConflictChoice::kCancel) return false;
+      if (decision == ConflictChoice::kSkip) { log.Cancel(); ++result.skipped; return true; }
+      if (!input_id || input_id != ReadIdentity(source)) return false;
+      if (decision == ConflictChoice::kKeepBoth) {
+        target = base::GetUniquePath(target);
+        if (target.empty() || base::IsLink(target)) return false;
+        log.SetDestination(target.AsUTF8Unsafe());
+      } else {
+        if (!replaceable) return false;
+        replace = true;
+      }
     }
-    // A same-filesystem move is an atomic, no-replace rename. If that fails,
-    // copying cannot establish exclusive ownership of the source: another
-    // process can still modify files or add children while we copy it.
-    if (move && Publish(source, target)) { result.changed.push_back(target); result.removed.push_back(source); RemoveFileTagsUnderPath(source); log.Succeed(); continue; }
+    ScopedFileCacheMutation output({target});
+    auto publish = [&](const base::FilePath& from) {
+      if (progress && !progress->Checkpoint()) return false;
+      if (!replace) return Publish(from, target);
+      // Capture the existing file without replacement. Verify the captured
+      // version, then publish exclusively. Never discard a failed rollback.
+      base::ScopedTempDir backup;
+      if (!backup.CreateUniqueTempDirUnderPath(canonical_destination)) return false;
+      const auto original = backup.GetPath().AppendASCII("original");
+      if (!Publish(target, original)) return false;
+      base::File::Info captured;
+      if (RegularEntry(original) && base::GetFileInfo(original, &captured) && !captured.is_directory &&
+          old.size == captured.size && old.last_modified == captured.last_modified &&
+          destination_id == ReadIdentity(original) && Publish(from, target)) return true;
+      if (!Publish(original, target)) result.recovery_path = backup.Take();
+      return false;
+    };
+    if (move && publish(source)) {
+      result.changed.push_back(target);
+      result.removed.push_back(source);
+      if (!RelocateFileTags(source, destination.Append(target.BaseName()))) result.tags_failed = true;
+      log.Succeed();
+      return true;
+    }
+    if (!result.recovery_path.empty()) return false;
+    if (move && progress) {
+      plan.entries = 0;
+      plan.valid = TransferTreeIsSafe(source, progress, &plan) &&
+          plan.bytes <= std::numeric_limits<uint64_t>::max() - progress->total_bytes.load();
+      if (plan.valid) {
+        progress->total_bytes += plan.bytes;
+        if (plan.entries) progress->total_entries += plan.entries - 1;
+      }
+    }
+    if (!(progress ? plan.valid : TransferTreeIsSafe(source, nullptr, nullptr))) return false;
     base::ScopedTempDir staging;
-    if (!staging.CreateUniqueTempDirUnderPath(canonical_destination)) { ++result.failed; continue; }
+    if (!staging.CreateUniqueTempDirUnderPath(canonical_destination)) return false;
     const auto staged = staging.GetPath().Append(source.BaseName());
-    const bool copied = CopyTransferTree(source, staged);
-    if (!copied || !TransferTreeIsSafe(staged) || !Publish(staged, target)) { ++result.failed; continue; }
+    const bool copied = progress ? CopyWithProgress(source, staged, *progress) : CopyTransferTree(source, staged);
+    if (!copied || !TransferTreeIsSafe(staged, progress, nullptr) || !publish(staged)) return false;
     result.changed.push_back(target);
-    // Never recursively delete a live source tree after a non-atomic copy.
-    // Report partial completion so the UI keeps the source selection and the
-    // history records that the source was retained. This also protects files
-    // held open for writing by another application.
-    if (move) { ++result.failed; ++result.sources_retained; log.SourceRetained(); }
-    else { log.Succeed(); }
+    // Never recursively delete a live tree after a non-atomic copy. Published
+    // copies are not retryable, and the source keeps all its tags.
+    if (move) {
+      ++result.failed;
+      ++result.sources_retained;
+      result.retained_paths.push_back(source);
+      log.SourceRetained();
+    } else {
+      log.Succeed();
+    }
+    return true;
+  };
+  for (size_t i = 0; i < sources.size(); ++i) {
+    if (progress && !progress->Checkpoint()) break;
+    if (progress) progress->current_source = i;
+    const auto& source = sources[i];
+    FileOperationLog log(move ? "move" : "copy", trigger, source.AsUTF8Unsafe(),
+                         destination.Append(source.BaseName()).AsUTF8Unsafe());
+    const uint64_t before = progress ? progress->bytes.load() : 0;
+    const size_t previous_entries = progress ? progress->entries.load() : 0;
+    if (transfer(source, plans[i], log)) {
+      if (progress) {
+        progress->bytes = before + plans[i].bytes;
+        progress->entries = previous_entries + plans[i].entries;
+        ++progress->completed;
+      }
+    } else {
+      if (progress) {
+        progress->bytes = before;
+        progress->entries = previous_entries;
+        if (progress->canceled()) { log.Cancel(); break; }
+      }
+      result.failed_paths.push_back(source);
+      ++result.failed;
+      if (!result.recovery_path.empty()) break;
+    }
   }
   return result;
 }
@@ -211,7 +366,7 @@ FileOperationResult RenameLocalFile(base::FilePath source, base::FilePath target
   FileOperationLog log("rename", "menu", source.AsUTF8Unsafe(), target.AsUTF8Unsafe());
   ScopedFileCacheMutation mutation({source, target});
   if (!log.valid() || !IsValidEntryName(target.BaseName().AsUTF16Unsafe()) || source.DirName() != target.DirName() || source == target || !RegularEntry(source) || !Publish(source, target)) { result.failed = 1; return result; }
-  log.Succeed(); result.changed.push_back(target); result.removed.push_back(source); RemoveFileTagsUnderPath(source); return result;
+  log.Succeed(); result.changed.push_back(target); result.removed.push_back(source); result.tags_failed = !RelocateFileTags(source, target); return result;
 }
 FileOperationResult CompressLocalFiles(std::vector<base::FilePath> sources, base::FilePath target,
     std::shared_ptr<ArchiveProgress> progress) {

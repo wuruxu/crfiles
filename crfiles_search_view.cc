@@ -1,4 +1,23 @@
 // Copyright 2026 The Chromium Authors
+#include "crFiles/crfiles_icons.h"
+#include "crFiles/search/match_view.h"
+#include "crFiles/search/ui/search_preview_panel.h"
+#include "ui/views/controls/resize_area.h"
+#include "ui/views/controls/resize_area_delegate.h"
+#include "crFiles/search/ui/search_result_row.h"
+#include "crFiles/search/ui/search_status_view.h"
+#include "crFiles/search/ui/search_toolbar.h"
+#include "base/task/bind_post_task.h"
+#include "crFiles/crfiles_pdf_reader.h"
+#include "crFiles/browser/file_navigation.h"
+#include "ui/views/context_menu_controller.h"
+#include "ui/views/drag_controller.h"
+#include "ui/base/dragdrop/os_exchange_data.h"
+#include "ui/base/clipboard/file_info.h"
+#include "ui/base/dragdrop/drag_drop_types.h"
+#include "libcr/tab_strip/tab_search_match_label.h"
+#include "crFiles/browser/file_state.h"
+#include "crFiles/crfiles_tab_preview.h"
 #include "crFiles/crfiles_search_view.h"
 #include "crFiles/crfiles_search.h"
 #include "crFiles/crfiles_tags.h"
@@ -14,14 +33,12 @@
 #include "base/i18n/case_conversion.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
-#include "base/strings/string_number_conversions.h"
 #include "base/strings/string_util.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/task/single_thread_task_runner.h"
 #include "base/timer/timer.h"
 #include "build/build_config.h"
 #include "components/vector_icons/vector_icons.h"
-#include "chrome/app/vector_icons/vector_icons.h"
 #include "crFiles/grit/crfiles_strings.h"
 #include "ui/accessibility/ax_enums.mojom.h"
 #include "ui/base/l10n/l10n_util.h"
@@ -34,25 +51,14 @@
 #include "ui/color/color_provider.h"
 #include "ui/events/event.h"
 #include "ui/gfx/range/range.h"
-#include "ui/gfx/font_list.h"
-#include "ui/gfx/render_text.h"
-#include "ui/gfx/geometry/rounded_corners_f.h"
-#include "ui/views/animation/ink_drop.h"
-#include "ui/views/animation/ink_drop_host.h"
 #include "ui/views/background.h"
 #include "ui/views/accessibility/view_accessibility.h"
 #include "ui/views/focus/focus_manager.h"
-#include "ui/views/controls/focus_ring.h"
-#include "ui/views/controls/highlight_path_generator.h"
-#include "ui/views/border.h"
-#include "ui/views/controls/button/label_button.h"
-#include "ui/views/controls/button/button.h"
 #include "ui/views/controls/label.h"
 #include "ui/views/controls/menu/menu_runner.h"
 #include "ui/views/controls/scroll_view.h"
-#include "libcr/overlay_scroll_bar.h"
-#include "ui/views/controls/separator.h"
-#include "ui/views/controls/image_view.h"
+#include "crFiles/ui/scroll/animated_scroll_view.h"
+#include "crFiles/search/ui/search_edge_indicator.h"
 #include "ui/views/controls/textfield/textfield.h"
 #include "ui/views/controls/textfield/textfield_controller.h"
 #include "ui/views/layout/box_layout.h"
@@ -62,117 +68,14 @@
 namespace crfiles {
 namespace {
 std::u16string Text(int id) { return l10n_util::GetStringUTF16(id); }
-views::LabelButton* Button(views::View* parent, std::u16string text, base::RepeatingClosure action) {
-  auto* button = parent->AddChildView(std::make_unique<views::LabelButton>(std::move(action), text));
-  button->SetBorder(views::CreateEmptyBorder(gfx::Insets::VH(6, 10)));
-  button->SetAnimateOnStateChange(true);
-  button->SetHasInkDropActionOnClick(true);
-  auto* ink = views::InkDrop::Get(button);
-  ink->SetMode(views::InkDropHost::InkDropMode::ON);
-  ink->SetBaseColor(ui::kColorSysPrimary); ink->SetHighlightOpacity(0.18f); ink->SetVisibleOpacity(0.28f);
-  return button;
-}
-class SearchField : public views::Textfield {
-  METADATA_HEADER(SearchField, views::Textfield)
- public:
-  explicit SearchField(base::RepeatingCallback<void(bool)> focus) : focus_(std::move(focus)) {
-    RemoveHoverEffect(); views::FocusRing::Remove(this);
-  }
-  void OnFocus() override { views::Textfield::OnFocus(); focus_.Run(true); }
-  void OnBlur() override { views::Textfield::OnBlur(); focus_.Run(false); }
- private:
-  base::RepeatingCallback<void(bool)> focus_;
-};
-BEGIN_METADATA(SearchField)
-END_METADATA
-class SearchMatchLabel : public views::Label {
-  METADATA_HEADER(SearchMatchLabel, views::Label)
- public:
-  SearchMatchLabel(std::u16string text, const std::u16string& query) : views::Label(text) {
-    SetFontList(font_list().DeriveWithWeight(gfx::Font::Weight::NORMAL));
-    SetHorizontalAlignment(gfx::ALIGN_LEFT);
-    SetMultiLine(false); SetElideBehavior(gfx::ELIDE_TAIL);
-    SetSubpixelRenderingEnabled(false);
-    SetTooltipText(text);
-    const auto folded = base::i18n::ToLower(text);
-    const auto needle = base::i18n::ToLower(query);
-    if (!needle.empty()) for (size_t position = folded.find(needle); position != std::u16string::npos;
-        position = folded.find(needle, position + needle.size())) {
-      if (position + needle.size() <= text.size()) matches_.emplace_back(position, position + needle.size());
-    }
-  }
- protected:
-  void OnPaint(gfx::Canvas* canvas) override {
-    views::View::OnPaint(canvas);
-    if (!cached_text_ || cached_bounds_ != GetContentsBounds()) {
-      cached_bounds_ = GetContentsBounds();
-      cached_text_ = CreateRenderText();
-      cached_text_->SetDisplayRect(cached_bounds_);
-      cached_text_->SetWeight(gfx::Font::Weight::NORMAL);
-      cached_text_->set_subpixel_rendering_suppressed(true);
-      cached_text_->SetColor(GetColorProvider()->GetColor(ui::kColorSysOnSurface));
-      for (const auto& range : matches_)
-        cached_text_->ApplyColor(GetColorProvider()->GetColor(ui::kColorSysPrimary), range);
-    }
-    cached_text_->Draw(canvas);
-  }
-  void OnThemeChanged() override { cached_text_.reset(); views::Label::OnThemeChanged(); }
-  void OnDeviceScaleFactorChanged(float old_scale, float new_scale) override {
-    cached_text_.reset(); views::Label::OnDeviceScaleFactorChanged(old_scale, new_scale);
-  }
- public:
-  void SetFontList(const gfx::FontList& fonts) override { cached_text_.reset(); views::Label::SetFontList(fonts); }
- private:
-  std::unique_ptr<gfx::RenderText> cached_text_;
-  gfx::Rect cached_bounds_;
-  std::vector<gfx::Range> matches_;
-};
-BEGIN_METADATA(SearchMatchLabel)
-END_METADATA
-class SearchResultButton : public views::Button {
-  METADATA_HEADER(SearchResultButton, views::Button)
- public:
-  SearchResultButton(base::RepeatingClosure open, const std::u16string& title,
-                     const std::u16string& detail, const std::u16string& query, bool content, bool directory)
-      : views::Button(std::move(open)), directory_(directory) {
-    SetFocusBehavior(FocusBehavior::ALWAYS);
-    SetAccessibleName(content ? title + u" " + detail : title);
-    auto* layout = SetLayoutManager(std::make_unique<views::BoxLayout>(views::BoxLayout::Orientation::kHorizontal, gfx::Insets::VH(8, 10), 10));
-    layout->set_cross_axis_alignment(views::BoxLayout::CrossAxisAlignment::kCenter);
-    auto* image = AddChildView(std::make_unique<views::ImageView>());
-    image->SetImage(ui::ImageModel::FromVectorIcon(directory ? vector_icons::kFolderOpenIcon : vector_icons::kDescriptionIcon, ui::kColorSysOnSurface, 20));
-    image->SetCanProcessEventsWithinSubtree(false);
-    auto* lines = AddChildView(std::make_unique<views::View>());
-    lines->SetCanProcessEventsWithinSubtree(false);
-    lines->SetLayoutManager(std::make_unique<views::BoxLayout>(views::BoxLayout::Orientation::kVertical, gfx::Insets(), 4));
-    layout->SetFlexForView(lines, 1);
-    lines->AddChildView(std::make_unique<SearchMatchLabel>(title, content ? std::u16string() : query));
-    if (content) lines->AddChildView(std::make_unique<SearchMatchLabel>(detail, query));
-  }
- protected:
-  void StateChanged(ButtonState old_state) override {
-    views::Button::StateChanged(old_state);
-    SetBackground(GetState() == STATE_PRESSED ? views::CreateRoundedRectBackground(ui::kColorSysPrimaryContainer, 6) :
-        GetState() == STATE_HOVERED ? views::CreateRoundedRectBackground(ui::kColorSysBaseContainerElevated, 6) : nullptr);
-  }
-  void NotifyClick(const ui::Event& event) override {
-    if (event.IsMouseEvent() && event.AsMouseEvent()->GetClickCount() != 2) {
-      if (!directory_ || !GetFileViewPreferences().single_click_folders ||
-          !event.AsMouseEvent()->IsOnlyLeftMouseButton() ||
-          event.AsMouseEvent()->GetClickCount() != 1 || event.IsShiftDown() ||
-          event.IsControlDown() || event.IsCommandDown() || event.IsAltDown()) return;
-    }
-    views::Button::NotifyClick(event);
-  }
- private:
-  const bool directory_;
-};
-BEGIN_METADATA(SearchResultButton)
-END_METADATA
 // Logical height covers every result; child Views exist only around the viewport.
 class SearchResults : public views::View {
   METADATA_HEADER(SearchResults, views::View)
  public:
+  explicit SearchResults(base::RepeatingCallback<bool(const ui::KeyEvent&)> key) : key_(std::move(key)) {}
+  bool OnKeyPressed(const ui::KeyEvent& event) override {
+    return HasFocus() && key_.Run(event);
+  }
   void SetModel(size_t count, int row_height) {
     if (count_ == count && row_height_ == row_height) return;
     count_ = count; row_height_ = row_height; PreferredSizeChanged();
@@ -186,22 +89,36 @@ class SearchResults : public views::View {
       row->SetBounds(0, static_cast<int>(index) * row_height_, width(), row_height_);
     LayoutSuperclass<views::View>(this);
   }
+  // Hold keyboard focus while virtual rows are replaced. Focusing the content
+  // root does not scroll a previously focused (now off-screen) row into view.
+  void HoldFocus() {
+    SetFocusBehavior(FocusBehavior::ALWAYS);
+    RequestFocus();
+  }
+  void OnBlur() override {
+    views::View::OnBlur();
+    SetFocusBehavior(FocusBehavior::NEVER);
+  }
   void Clear() { rows_.clear(); RemoveAllChildViews(); }
-  std::map<size_t, raw_ptr<views::View>>& rows() { return rows_; }
+  std::map<size_t, raw_ptr<SearchResultRow>>& rows() { return rows_; }
   int row_height() const { return row_height_; }
  private:
+  base::RepeatingCallback<bool(const ui::KeyEvent&)> key_;
   size_t count_ = 0;
   int row_height_ = 40;
-  std::map<size_t, raw_ptr<views::View>> rows_;
+  std::map<size_t, raw_ptr<SearchResultRow>> rows_;
 };
 BEGIN_METADATA(SearchResults)
 END_METADATA
-class SearchPage : public views::View, public views::TextfieldController, public ui::SimpleMenuModel::Delegate {
+class SearchPage : public views::View, public views::TextfieldController, public ui::SimpleMenuModel::Delegate,
+                   public views::ContextMenuController, public views::DragController, public views::ResizeAreaDelegate {
   METADATA_HEADER(SearchPage, views::View)
  public:
   SearchPage(base::FilePath root, base::RepeatingCallback<void(base::FilePath, bool)> open,
-             base::RepeatingCallback<void(base::FilePath)> reveal, base::RepeatingClosure state_changed, SearchScope scope)
-      : root_(std::move(root)), scope_(std::move(scope)), open_(std::move(open)), reveal_(std::move(reveal)), state_changed_(std::move(state_changed)) {
+             base::RepeatingCallback<void(base::FilePath)> reveal, base::RepeatingClosure state_changed,
+             base::RepeatingClosure conditions_changed, SearchCommand command, SearchScope scope)
+      : root_(std::move(root)), scope_(std::move(scope)), command_(std::move(command)), open_(std::move(open)), reveal_(std::move(reveal)),
+        state_changed_(std::move(state_changed)), conditions_changed_(std::move(conditions_changed)) {
     // The pane receives focus before OnFocus forwards it to the search field.
     // It must expose valid accessibility semantics even during that transition.
     GetViewAccessibility().SetRole(ax::mojom::Role::kPane);
@@ -209,84 +126,82 @@ class SearchPage : public views::View, public views::TextfieldController, public
     SetFocusBehavior(FocusBehavior::ALWAYS);
     SetBackground(views::CreateSolidBackground(ui::kColorSysBase));
     auto* layout = SetLayoutManager(std::make_unique<views::BoxLayout>(views::BoxLayout::Orientation::kVertical, gfx::Insets(16), 10));
-    header_ = AddChildView(std::make_unique<views::View>());
-    header_->SetPreferredSize(gfx::Size(0, 48));
-    title_ = header_->AddChildView(std::make_unique<views::Label>(Text(IDS_CRFILES_SEARCH)));
-    capsule_ = header_->AddChildView(std::make_unique<views::View>());
-    filter_ = Button(capsule_, {}, base::BindRepeating(&SearchPage::ShowFilter, weak_.GetWeakPtr()));
-    filter_->SetAccessibleName(Text(IDS_CRFILES_HISTORY_FILTER));
-    filter_->SetBorder(views::CreateEmptyBorder(8));
-    filter_->SetInstallFocusRingOnFocus(false);
-    views::InkDrop::Get(filter_)->SetMode(views::InkDropHost::InkDropMode::OFF);
-    filter_->SetImageModel(views::Button::STATE_NORMAL, ui::ImageModel::FromVectorIcon(vector_icons::kFilterOldIcon, ui::kColorSysOnSurface, 20));
-    for (auto state : {views::Button::STATE_HOVERED, views::Button::STATE_PRESSED})
-      filter_->SetImageModel(state, ui::ImageModel::FromVectorIcon(vector_icons::kFilterOldIcon, ui::kColorSysPrimary, 20));
-    chip_scroll_ = capsule_->AddChildView(std::make_unique<views::ScrollView>(views::ScrollView::ScrollWithLayers::kEnabled));
-    chip_scroll_->SetUseContentsPreferredSize(true); chip_scroll_->SetBackgroundColor(std::nullopt);
-    chip_scroll_->SetVerticalScrollBarMode(views::ScrollView::ScrollBarMode::kDisabled);
-    chip_scroll_->SetHorizontalScrollBarMode(views::ScrollView::ScrollBarMode::kHiddenButEnabled);
-    chips_ = chip_scroll_->SetContents(std::make_unique<views::View>());
-    chips_->SetLayoutManager(std::make_unique<views::BoxLayout>(views::BoxLayout::Orientation::kHorizontal, gfx::Insets(), 4));
-    separator_ = capsule_->AddChildView(std::make_unique<views::Separator>());
-    separator_->SetOrientation(views::Separator::Orientation::kVertical);
-    input_ = capsule_->AddChildView(std::make_unique<SearchField>(base::BindRepeating(&SearchPage::FocusChanged, weak_.GetWeakPtr())));
-    input_->set_controller(this);
-    input_->SetBorder(views::CreateEmptyBorder(gfx::Insets::VH(9, 12)));
-    input_->SetBackgroundColor(ui::kColorSysBaseContainer);
-    input_->SetPlaceholderText(Text(IDS_CRFILES_SEARCH_PLACEHOLDER));
-    input_->SetAccessibleName(Text(IDS_CRFILES_SEARCH_PLACEHOLDER));
-    FocusChanged(false);
-    path_row_ = AddChildView(std::make_unique<views::View>());
-    path_row_->SetPreferredSize(gfx::Size(0, 40));
-    path_group_ = path_row_->AddChildView(std::make_unique<views::View>());
-    path_group_->SetBackground(views::CreateRoundedRectBackground(ui::kColorSysBaseContainer, 20));
-    auto* path_layout = path_group_->SetLayoutManager(std::make_unique<views::BoxLayout>(views::BoxLayout::Orientation::kHorizontal, gfx::Insets(), 0));
-    path_layout->set_cross_axis_alignment(views::BoxLayout::CrossAxisAlignment::kCenter);
-    pause_ = Button(path_group_, {}, base::BindRepeating(&SearchPage::TogglePause, weak_.GetWeakPtr()));
-    pause_->SetBorder(views::CreateEmptyBorder(2));
-    pause_->SetHorizontalAlignment(gfx::ALIGN_CENTER);
-    // Fill the full leading segment, flush with the surrounding path capsule.
-    views::InstallRoundRectHighlightPathGenerator(pause_, gfx::Insets(), gfx::RoundedCornersF(20, 0, 0, 20));
-    auto* pause_ink = views::InkDrop::Get(pause_);
-    pause_ink->SetHighlightOpacity(0.24f); pause_ink->SetVisibleOpacity(0.36f);
-    pause_ink->GetInkDrop()->SetShowHighlightOnHover(true);
-    path_separator_ = path_group_->AddChildView(std::make_unique<views::Separator>());
-    path_separator_->SetOrientation(views::Separator::Orientation::kVertical);
-    path_separator_->SetPreferredSize(gfx::Size(1, 18));
-    const auto scope_title = scope_.title.empty() ? root_.AsUTF16Unsafe() : scope_.title;
-    auto* path = path_group_->AddChildView(std::make_unique<views::Label>(scope_title));
-    // The 1px divider plus 7px label inset leaves 8px after the button.
-    path->SetBorder(views::CreateEmptyBorder(gfx::Insets::TLBR(0, 7, 0, 12)));
-    path->SetHorizontalAlignment(gfx::ALIGN_LEFT); path->SetElideBehavior(gfx::ELIDE_MIDDLE); path->SetTooltipText(scope_title);
-    path_layout->SetFlexForView(path, 1);
-    status_ = AddChildView(std::make_unique<views::Label>(Text(IDS_CRFILES_SEARCH_READY)));
-    status_->SetHorizontalAlignment(gfx::ALIGN_LEFT); status_->SetMultiLine(true);
+    initial_root_ = root_;
+    initial_scope_ = scope_;
+    toolbar_ = AddChildView(std::make_unique<SearchToolbar>(this,
+        base::BindRepeating(&SearchPage::ShowFilter, weak_.GetWeakPtr()),
+        base::BindRepeating(&SearchPage::TogglePause, weak_.GetWeakPtr()),
+        base::BindRepeating(&SearchPage::ShowScope, weak_.GetWeakPtr())));
+    input_ = toolbar_->input();
+    UpdateScope();
+    status_ = AddChildView(std::make_unique<SearchStatusView>());
     // Preferred-size contents are assigned bounds by the layered scrolling path.
     // The platform default is disabled on Linux/Windows, leaving plain Views at
     // their initial zero size even when they already contain matching rows.
-    scroll_ = AddChildView(std::make_unique<views::ScrollView>(views::ScrollView::ScrollWithLayers::kEnabled));
-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX)
-    auto scrollbar = std::make_unique<libcr::OverlayScrollBar>(views::ScrollBar::Orientation::kVertical);
-    scrollbar->SetRoundedThumb(true);
-    scroll_->SetVerticalScrollBar(std::move(scrollbar));
-#endif
+    empty_state_ = AddChildView(CreateFileState());
+    layout->SetFlexForView(empty_state_, 1);
+    body_ = AddChildView(std::make_unique<views::View>());
+    layout->SetFlexForView(body_, 1);
+    scroll_ = body_->AddChildView(std::make_unique<AnimatedScrollView>(ui::kColorSysBase));
+    edge_ = body_->AddChildView(std::make_unique<SearchEdgeIndicator>());
     scroll_->SetUseContentsPreferredSize(true); scroll_->SetBackgroundColor(std::nullopt);
     scroll_->SetHorizontalScrollBarMode(views::ScrollView::ScrollBarMode::kDisabled);
-    layout->SetFlexForView(scroll_, 1);
-    results_ = scroll_->SetContents(std::make_unique<SearchResults>());
-    scroll_subscription_ = scroll_->AddContentsScrolledCallback(base::BindRepeating(&SearchPage::ScheduleVisibleRows, weak_.GetWeakPtr()));
-    scroll_->RegisterPostLayoutCallback(base::BindRepeating([](base::WeakPtr<SearchPage> page, views::ScrollView*) {
-      if (page) page->ScheduleVisibleRows();
-    }, weak_.GetWeakPtr()));
+    divider_ = body_->AddChildView(std::make_unique<views::ResizeArea>(this));
+    divider_->SetVisible(false);
+    divider_line_ = divider_->AddChildView(std::make_unique<views::View>());
+    divider_line_->SetCanProcessEventsWithinSubtree(false);
+    divider_line_->SetBackground(views::CreateRoundedRectBackground(ui::kColorSysNeutralOutline, 2));
+    preview_ = body_->AddChildView(std::make_unique<SearchPreviewPanel>(
+        base::BindRepeating(&SearchPage::ClosePreview, weak_.GetWeakPtr()),
+        base::BindRepeating(&SearchPage::OpenPreview, weak_.GetWeakPtr())));
+    preview_->SetVisible(false);
+    results_ = scroll_->SetContents(std::make_unique<SearchResults>(ResultKeyHandler()));
+    results_->GetViewAccessibility().SetRole(ax::mojom::Role::kList);
+    results_->SetAccessibleName(Text(IDS_CRFILES_SEARCH));
+    results_->GetViewAccessibility().SetIsMultiselectable(true);
+    scroll_subscription_ = scroll_->AddContentsScrolledCallback(
+        base::BindRepeating(&SearchPage::ViewportChanged, weak_.GetWeakPtr()));
+    scroll_->RegisterPostLayoutCallback(base::BindRepeating(&SearchPage::AfterLayout, weak_.GetWeakPtr()));
     UpdateMode(); RenderResults(); UpdateControls();
   }
-  ~SearchPage() override { Stop(); }
+  ~SearchPage() override { Stop(); input_->set_controller(nullptr); }
   void Stop() {
     pump_.Stop(); results_timer_.Stop(); status_timer_.Stop();
     if (connection_ && job_) connection_->Cancel(job_);
     job_ = 0; pending_ = false; scope_pending_ = false; paused_ = false; ++generation_;
   }
-  void Restart() { Start(); }
+  void Restart() { Start(true); }
+  SearchConditions Conditions() const {
+    const bool committed = !committed_query_.empty();
+    return {.query = committed ? committed_query_ : base::UTF16ToUTF8(input_->GetText()),
+            .extensions = extensions_, .committed = committed, .content = content_, .hidden = hidden_,
+            .preview = preview_enabled_, .preview_width = preview_width_};
+  }
+  void RestoreConditions(SearchConditions conditions) {
+    // Only called on a newly materialized pane. A restored keyword stays a
+    // chip, while unfinished input remains editable until the user presses Enter.
+    content_ = conditions.content;
+    hidden_ = conditions.hidden;
+    preview_enabled_ = conditions.preview;
+    preview_width_ = conditions.preview_width;
+    extensions_ = std::move(conditions.extensions);
+    updating_ = true;
+    if (conditions.committed) committed_query_ = std::move(conditions.query);
+    else input_->SetText(base::UTF8ToUTF16(conditions.query));
+    updating_ = false;
+    UpdateMode();
+    RebuildChips();
+  }
+  void Preview(TabPreviewPane& preview) const {
+    preview.summary = Text(status_id_) + u" · " + SearchResultCount(visible_hits_.size());
+    const size_t first = std::max(0, scroll_->GetVisibleRect().y() / results_->row_height());
+    for (size_t i = first; i < visible_hits_.size() && preview.items.size() < preview.Capacity(); ++i) {
+      const auto& hit = hits_[visible_hits_[i]];
+      const auto& icon = hit->directory ? vector_icons::kFolderOpenIcon : vector_icons::kInsertDriveFileOutlineOldIcon;
+      preview.items.push_back({base::FilePath::FromUTF8Unsafe(hit->path).BaseName().AsUTF16Unsafe(),
+          FilesIconImage(icon, ui::kColorSysOnSurface, 18), false});
+    }
+  }
   SearchPageState state() const {
     switch (status_id_) {
       case IDS_CRFILES_SEARCH_RUNNING: return SearchPageState::kRunning;
@@ -298,59 +213,537 @@ class SearchPage : public views::View, public views::TextfieldController, public
     }
   }
   void OnFocus() override { views::View::OnFocus(); input_->RequestFocus(); }
+  void VisibilityChanged(views::View* starting_from, bool visible) override {
+    views::View::VisibilityChanged(starting_from, visible);
+    if (visible && IsDrawn()) {
+      if (pending_y_) scroll_->InvalidateLayout();
+      ViewportChanged();
+    } else {
+      rows_timer_.Stop();
+    }
+  }
   void Layout(PassKey) override {
     LayoutSuperclass<views::View>(this);
-    const int title_width = title_->GetPreferredSize({}).width();
-    title_->SetBounds(0, 4, title_width, 40);
-    const int field_width = std::min(660, std::max(0, header_->width() - 2 * (title_width + 16)));
-    capsule_->SetBounds((header_->width() - field_width) / 2, 4, field_width, 40);
-    filter_->SetBounds(4, 2, 36, 36);
-    const int chip_width = (extensions_.empty() && committed_query_.empty()) ? 0 : std::min(chips_->GetPreferredSize({}).width(), std::max(0, field_width / 2 - 48));
-    chip_scroll_->SetBounds(44, 6, chip_width, 28);
-    separator_->SetBounds(44 + chip_width, 10, 1, 20);
-    input_->SetBounds(45 + chip_width, 1, std::max(0, field_width - chip_width - 57), 38);
-    const int group_width = std::min({660, path_row_->width(), path_group_->GetPreferredSize({}).width()});
-    path_group_->SetBounds(std::max(0, (path_row_->width() - group_width) / 2), 0, std::max(0, group_width), 40);
+    const int w = body_->width(), h = body_->height();
+    const bool side = w >= 740;
+    const bool visible = preview_->GetVisible();
+    const int preferred = preview_width_ ? preview_width_ : std::min(500, w * 2 / 5);
+    const int panel = !visible ? 0 : side ? std::clamp(preferred, 280, w - 380) : h / 2;
+    const int gap = visible ? 12 : 0;
+    scroll_->SetBounds(0, 0, side ? std::max(0, w - panel - gap) : w, side ? h : std::max(0, h - panel - gap));
+    const int edge_width = std::min(176, scroll_->width() / 2);
+    edge_->SetBounds((scroll_->width() - edge_width) / 2, std::max(0, scroll_->height() - 3), edge_width, 3);
+    divider_->SetVisible(visible && side);
+    if (visible && side) {
+      divider_->SetBounds(w - panel - gap, 0, gap, h);
+      divider_line_->SetBounds(4, std::max(0, (h - 44) / 2), 3, std::min(44, h));
+    }
+    preview_->SetBounds(side ? w - panel : 0, side ? 0 : h - panel, side ? panel : w, side ? h : panel);
+  }
+  void OnResize(int resize_amount, bool done_resizing) override {
+    if (body_->width() >= 740 && preview_->GetVisible()) {
+      if (!resize_start_) resize_start_ = preview_->width();
+      preview_width_ = std::clamp(*resize_start_ - resize_amount, 280, std::min(4096, body_->width() - 380));
+      InvalidateLayout();
+    }
+    if (done_resizing && resize_start_) {
+      resize_start_.reset();
+      conditions_changed_.Run();
+    }
   }
   void ContentsChanged(views::Textfield*, const std::u16string&) override {
-    if (updating_) return;
+    if (updating_ || input_->IsIMEComposing()) return;
     ParseTypes(false);
     // A newly typed query replaces the previous query chip. File-type chips
     // remain available, including when typing an extension followed by Space.
-    if (!committed_query_.empty() &&
-        std::u16string(input_->GetText()).find_first_not_of(u" \t\n") != std::u16string::npos) {
+    const auto token = base::ToLowerASCII(base::UTF16ToUTF8(input_->GetText()));
+    if (!committed_query_.empty() && token != "." && !SearchConditions::ValidExtension(token) &&
+        token.find_first_not_of(" \t\n") != std::string::npos) {
       committed_query_.clear(); RebuildChips();
     }
     ConditionsChanged();
   }
   bool HandleKeyEvent(views::Textfield*, const ui::KeyEvent& event) override {
-    if (event.type() != ui::EventType::kKeyPressed) return false;
-    if (event.key_code() == ui::VKEY_RETURN) { Start(); return true; }
+    if (event.type() != ui::EventType::kKeyPressed || input_->IsIMEComposing()) return false;
+    if (event.key_code() == ui::VKEY_BACK && input_->GetText().empty() &&
+        !event.IsShiftDown() && !event.IsControlDown() && !event.IsAltDown() && !event.IsCommandDown()) {
+      if (!extensions_.empty()) RemoveType(*extensions_.rbegin());
+      else if (!committed_query_.empty()) RemoveQuery();
+      else return false;
+      return true;
+    }
+    if (event.key_code() == ui::VKEY_F3 && !visible_hits_.empty()) return NavigateMatch(event);
+    if (event.key_code() == ui::VKEY_ESCAPE && preview_->GetVisible()) { ClosePreview(); return true; }
+    if (event.key_code() == ui::VKEY_DOWN && !visible_hits_.empty()) { FocusRow(0, 0); return true; }
+    if (event.key_code() == ui::VKEY_RETURN) {
+      if ((event.IsControlDown() || event.IsCommandDown()) && !event.IsAltDown() && !event.IsShiftDown() &&
+          selected_.size() == 1) {
+        if (!event.is_repeat()) Dispatch(IDS_CRFILES_SEARCH_OPEN_FOLDER);
+      } else Start();
+      return true;
+    }
     if (event.key_code() == ui::VKEY_ESCAPE) { Cancel(); return true; }
     return false;
   }
-  bool IsCommandIdChecked(int id) const override { return id == 3 ? hidden_ : id == (content_ ? 2 : 1); }
+  bool IsCommandIdChecked(int id) const override {
+    if (id == 30) return scope_.multiple && initial_scope_.multiple;
+    if (id >= 31 && id < 100) return !scope_.multiple && static_cast<size_t>(id - 31) < scope_paths_.size() &&
+        scope_paths_[id - 31] == root_;
+    if (id == 4) return UsesContentIndex(root_.AsUTF8Unsafe());
+    if (id >= 10 && id <= 22) return id == sort_ || id == group_;
+    return id == 3 ? hidden_ : id == (content_ ? 2 : 1);
+  }
   void ExecuteCommand(int id, int) override {
+    if (id >= 30 && id < 100) {
+      if (!IsCommandIdChecked(id)) ChangeScope(id);
+      return;
+    }
+    if (id >= 100) {
+      base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(FROM_HERE,
+          base::BindOnce(&SearchPage::Dispatch, weak_.GetWeakPtr(), id));
+      return;
+    }
+    if (id >= 10 && id <= 22) {
+      if (id >= 20) group_ = id;
+      else sort_ = id;
+      Order();
+      return;
+    }
+    if (id == 4 || id == 5) {
+      HidePreview();
+      const auto path = root_.AsUTF8Unsafe();
+      const bool enable = id == 4 && !UsesContentIndex(path);
+      if (!SetContentIndex(path, enable)) { SetStatus(IDS_CRFILES_SEARCH_FAILED); return; }
+      if (!enable) {
+        Stop();
+        ResetResults();
+        SetStatus(IDS_CRFILES_SEARCH_READY); UpdateControls();
+        connection_ = SearchConnection::Get();
+        connection_->ClearIndex(path, base::BindOnce([](base::WeakPtr<SearchPage> page, uint64_t generation, bool ok) {
+          if (page && generation == page->generation_ && !ok) page->SetStatus(IDS_CRFILES_SEARCH_FAILED);
+        }, weak_.GetWeakPtr(), generation_));
+      } else {
+        content_ = true;
+        UpdateMode();
+        if (HasSearchString()) Start();
+      }
+      return;
+    }
     if (id == 3) { ToggleHidden(); return; }
     if (id != 1 && id != 2) return;
     if (content_ == (id == 2)) return;
     content_ = id == 2; UpdateMode(); ConditionsChanged();
     if (HasSearchString()) RunSearch();
   }
+  bool Copy() {
+    if (!GetFocusManager() || !GetFocusManager()->GetFocusedView() ||
+        !results_->Contains(GetFocusManager()->GetFocusedView())) return false;
+    Dispatch(IDS_CRFILES_HISTORY_COPY);
+    return true;
+  }
+  bool Selected(const base::FilePath& path) const {
+    return selected_.size() == 1 && hits_[*selected_.begin()]->path == path.AsUTF8Unsafe();
+  }
+  void Removed(const std::vector<base::FilePath>& paths) {
+    if (paths.empty()) return;
+    deleted_paths_.insert(paths.begin(), paths.end());
+    for (size_t id = 0; id < hits_.size(); ++id) {
+      if (!removed_.contains(id) && Deleted(hits_[id]->path)) {
+        removed_.insert(id);
+        selected_.erase(id);
+      }
+    }
+    if (std::ranges::any_of(visible_hits_, [&](size_t id) { return removed_.contains(id); })) {
+      Order(true);
+      SyncPreview();
+    }
+  }
+  base::RepeatingCallback<bool(const ui::KeyEvent&)> ResultKeyHandler() {
+    return base::BindRepeating([](base::WeakPtr<SearchPage> page, const ui::KeyEvent& event) {
+      return page && page->OnKeyPressed(event);
+    }, weak_.GetWeakPtr());
+  }
+  bool OnKeyPressed(const ui::KeyEvent& event) override {
+    auto* focused = GetFocusManager() ? GetFocusManager()->GetFocusedView() : nullptr;
+    const auto key = event.key_code();
+    if (!focused || visible_hits_.empty() || input_->IsIMEComposing()) return false;
+    if (key == ui::VKEY_F3) return NavigateMatch(event);
+    if (key == ui::VKEY_ESCAPE && preview_->GetVisible()) { ClosePreview(); return true; }
+    if (!results_->Contains(focused)) return false;
+    const bool primary = event.IsCommandDown() || event.IsControlDown();
+    if ((key == ui::VKEY_SPACE || key == ui::VKEY_RETURN) && !event.IsAltDown() && !event.IsShiftDown() &&
+        (key == ui::VKEY_RETURN || !primary)) {
+      auto row = focused == results_ ? cursor_ : RowFor(focused);
+      if (!row || *row >= visible_hits_.size() ||
+          (focused != results_ && focused != results_->rows().at(*row).get())) return false;
+      if (event.is_repeat()) return true;
+      const auto id = visible_hits_[*row];
+      if (key == ui::VKEY_SPACE) TogglePreview(*row);
+      else if (primary) reveal_.Run(base::FilePath::FromUTF8Unsafe(hits_[id]->path));
+      else Activate(id);
+      return true;
+    }
+    if (key == ui::VKEY_DOWN || key == ui::VKEY_UP || key == ui::VKEY_HOME || key == ui::VKEY_END) {
+      auto index = RowFor(focused).value_or(cursor_.value_or(0));
+      if (key == ui::VKEY_DOWN) ++index;
+      if (key == ui::VKEY_UP && index) --index;
+      if (key == ui::VKEY_HOME) index = 0;
+      if (key == ui::VKEY_END) index = visible_hits_.size() - 1;
+      FocusRow(std::min(index, visible_hits_.size() - 1), event.flags());
+      return true;
+    }
+    const auto command = FileCommandForKey(event);
+    if (event.is_repeat() && command != FileCommand::kNone) return true;
+    switch (command) {
+      case FileCommand::kRename: Dispatch(IDS_CRFILES_RENAME); return true;
+      case FileCommand::kProperties: Dispatch(IDS_CRFILES_PROPERTIES); return true;
+      case FileCommand::kSelectAll: Dispatch(IDS_CRFILES_SELECT_ALL); return true;
+      case FileCommand::kCopyPath: Dispatch(IDS_CRFILES_COPY_PATH); return true;
+      case FileCommand::kPreview: Dispatch(IDS_CRFILES_NETWORK_PREVIEW); return true;
+      case FileCommand::kClear: selected_.clear(); anchor_.reset(); PaintSelection(); return true;
+      default: break;
+    }
+    bool trash = key == ui::VKEY_DELETE && !event.IsCommandDown();
+#if BUILDFLAG(IS_MAC)
+    trash |= key == ui::VKEY_BACK && event.IsCommandDown();
+#endif
+    if (trash && !event.is_repeat() && !event.IsShiftDown() && !event.IsControlDown() && !event.IsAltDown()) {
+      Dispatch(IDS_CRFILES_MOVE_TRASH); return true;
+    }
+    if (key == ui::VKEY_C && (event.IsControlDown() || event.IsCommandDown())) return Copy();
+    return false;
+  }
+  int GetDragOperationsForView(views::View*, const gfx::Point&) override {
+    return ui::DragDropTypes::DRAG_COPY | ui::DragDropTypes::DRAG_LINK;
+  }
+  bool CanStartDragForView(views::View*, const gfx::Point& start, const gfx::Point& point) override {
+    return views::View::ExceededDragThreshold(point - start);
+  }
+  void WriteDragDataForView(views::View* sender, const gfx::Point&, ui::OSExchangeData* data) override {
+    auto index = RowFor(sender);
+    if (!index) return;
+    if (!selected_.contains(visible_hits_[*index])) SelectRow(*index, 0);
+    std::vector<ui::FileInfo> files;
+    for (const auto& path : Paths()) files.emplace_back(path, path.BaseName());
+    data->SetFilenames(files);
+    if (files.size() == 1 && hits_[visible_hits_[*index]]->directory)
+      command_.Run(IDS_CRFILES_HISTORY_DRAG, {files.front().path});
+  }
+  void ShowContextMenuForViewImpl(views::View* source, const gfx::Point& point, ui::mojom::MenuSourceType type) override {
+    auto index = RowFor(source);
+    if (!index || (menu_runner_ && menu_runner_->IsRunning())) return;
+    if (!selected_.contains(visible_hits_[*index])) SelectRow(*index, 0);
+    menu_runner_.reset();
+    menu_ = std::make_unique<ui::SimpleMenuModel>(this);
+    auto add = [&](int id) { menu_->AddItem(id, Text(id)); };
+    if (selected_.size() == 1) {
+      add(IDS_CRFILES_OPEN);
+      add(IDS_CRFILES_SEARCH_OPEN_FOLDER);
+      if (!hits_[visible_hits_[*index]]->directory) add(IDS_CRFILES_NETWORK_PREVIEW);
+      add(IDS_CRFILES_RENAME);
+    }
+    add(IDS_CRFILES_HISTORY_COPY);
+    add(IDS_CRFILES_COPY_PATH);
+    add(IDS_CRFILES_MOVE_TRASH);
+    add(IDS_CRFILES_PROPERTIES);
+    add(IDS_CRFILES_SELECT_ALL);
+    menu_runner_ = std::make_unique<views::MenuRunner>(menu_.get(), views::MenuRunner::CONTEXT_MENU);
+    menu_runner_->RunMenuAt(GetWidget(), nullptr, gfx::Rect(point, gfx::Size()),
+        views::MenuAnchorPosition::kTopLeft, type);
+  }
  private:
+  bool Deleted(const std::string& file) const {
+    if (deleted_paths_.empty()) return false;
+    for (auto path = base::FilePath::FromUTF8Unsafe(file); !path.empty(); path = path.DirName()) {
+      if (deleted_paths_.contains(path)) return true;
+      if (path == path.DirName()) break;
+    }
+    return false;
+  }
+  std::optional<size_t> RowFor(views::View* source) const {
+    for (const auto& [index, row] : results_->rows())
+      if (index < visible_hits_.size() && row->Contains(source)) return index;
+    return std::nullopt;
+  }
+  std::vector<base::FilePath> Paths() const {
+    std::vector<base::FilePath> paths;
+    for (size_t id : visible_hits_)
+      if (selected_.contains(id)) paths.push_back(base::FilePath::FromUTF8Unsafe(hits_[id]->path));
+    return paths;
+  }
+  void Dispatch(int id) {
+    if (id == IDS_CRFILES_SELECT_ALL) {
+      selected_.insert(visible_hits_.begin(), visible_hits_.end());
+      PaintSelection();
+      return;
+    }
+    if (selected_.empty()) return;
+    if ((id == IDS_CRFILES_RENAME || id == IDS_CRFILES_NETWORK_PREVIEW) && selected_.size() != 1) return;
+    if (id == IDS_CRFILES_NETWORK_PREVIEW && display_content_ && hits_[*selected_.begin()]->occurrences) {
+      auto index = std::ranges::find(visible_hits_, *selected_.begin());
+      if (index != visible_hits_.end()) TogglePreview(index - visible_hits_.begin());
+      return;
+    }
+    if (id == IDS_CRFILES_OPEN) { Activate(*selected_.begin()); return; }
+    if (id == IDS_CRFILES_SEARCH_OPEN_FOLDER) { reveal_.Run(Paths().front()); return; }
+    command_.Run(id, Paths());
+  }
+  void ClosePreview() {
+    preview_enabled_ = false;
+    HidePreview();
+    conditions_changed_.Run();
+  }
+  void HidePreview() {
+    if (!preview_->GetVisible()) return;
+    preview_id_.reset();
+    resize_start_.reset();
+    const bool restore = GetFocusManager() && preview_->Contains(GetFocusManager()->GetFocusedView());
+    preview_->SetVisible(false);
+    preview_->Reset();
+    InvalidateLayout();
+    if (restore) {
+      if (cursor_ && *cursor_ < visible_hits_.size()) FocusResult(*cursor_);
+      else input_->RequestFocus();
+    }
+  }
+  void OpenPreview(uint32_t page_number) {
+    if (!preview_id_ || !selected_.contains(*preview_id_)) return;
+    const auto path = base::FilePath::FromUTF8Unsafe(hits_[*preview_id_]->path);
+    if (!page_number) { open_.Run(path, false); return; }
+    OpenCrFilesPdf(path, base::BindOnce([](base::WeakPtr<SearchPage> page) {
+      if (page) page->status_->SetText(Text(IDS_CRFILES_OPEN_ERROR));
+    }, weak_.GetWeakPtr()), page_number, query_);
+  }
+  void TogglePreview(size_t index) {
+    if (index >= visible_hits_.size()) return;
+    const auto id = visible_hits_[index];
+    if (preview_id_ == id) { ClosePreview(); return; }
+    if (hits_[id]->directory) return;
+    FocusRow(index, 0);
+    if (!display_content_ || !hits_[id]->occurrences) {
+      Dispatch(IDS_CRFILES_NETWORK_PREVIEW);
+      return;
+    }
+    preview_enabled_ = true;
+    SyncPreview();
+    conditions_changed_.Run();
+  }
+  bool NavigateMatch(const ui::KeyEvent& event) {
+    if (event.IsAltDown() || event.IsCommandDown() || event.IsControlDown()) return false;
+    const int step = event.IsShiftDown() ? -1 : 1;
+    const size_t count = visible_hits_.size();
+    if (preview_id_) {
+      if (count == 1 || preview_->CanStep(step)) {
+        preview_->Step(step);
+        return true;
+      }
+    }
+    const bool current = cursor_ && *cursor_ < count;
+    size_t index = current ? *cursor_ : step > 0 ? 0 : count - 1;
+    if (current && (preview_id_ || !display_content_ || !hits_[visible_hits_[index]]->occurrences))
+      index = step > 0 ? (index + 1) % count : (index ? index - 1 : count - 1);
+    const auto id = visible_hits_[index];
+    const bool enable = display_content_ && hits_[id]->occurrences && !preview_enabled_;
+    if (enable) preview_enabled_ = true;
+    start_at_end_ = step < 0;
+    FocusRow(index, 0);
+    start_at_end_ = false;
+    if (enable) conditions_changed_.Run();
+    return true;
+  }
+  void SyncPreview() {
+    if (!preview_enabled_ || selected_.size() != 1 || !display_content_ ||
+        !hits_[*selected_.begin()]->occurrences || !connection_) {
+      HidePreview();
+      return;
+    }
+    const size_t id = *selected_.begin();
+    if (preview_id_ == id) return;
+    preview_id_ = id;
+    preview_->SetVisible(true);
+    preview_->ShowFile(connection_, *hits_[id], query_, start_at_end_);
+    InvalidateLayout();
+  }
+  void Activate(size_t id) {
+    if (id >= hits_.size() || removed_.contains(id)) return;
+    const auto& hit = *hits_[id];
+    const auto path = base::FilePath::FromUTF8Unsafe(hit.path);
+    if (!display_content_ || hit.directory) { open_.Run(path, hit.directory); return; }
+    if (hit.page) {
+      OpenCrFilesPdf(path, base::BindOnce([](base::WeakPtr<SearchPage> page) {
+        if (page) page->status_->SetText(Text(IDS_CRFILES_OPEN_ERROR));
+      }, weak_.GetWeakPtr()), hit.page, query_);
+      return;
+    }
+    if (!hit.occurrences || hit.metadata) {
+      open_.Run(path, false);
+      return;
+    }
+    ShowSearchMatches(GetWidget(), path, connection_, hit, query_, base::BindOnce(open_, path, false));
+  }
+  void PaintSelection() {
+    for (const auto& [index, row] : results_->rows())
+      row->Select(
+          index < visible_hits_.size() && selected_.contains(visible_hits_[index]));
+    PaintStatus();
+    SyncPreview();
+  }
+  void SelectRow(size_t index, int flags) {
+    if (index >= visible_hits_.size()) return;
+    const bool toggle = flags & (ui::EF_CONTROL_DOWN | ui::EF_COMMAND_DOWN);
+    if (!toggle) selected_.clear();
+    if ((flags & ui::EF_SHIFT_DOWN) && anchor_) {
+      for (size_t i = std::min(*anchor_, index); i <= std::max(*anchor_, index); ++i) selected_.insert(visible_hits_[i]);
+    } else {
+      anchor_ = index;
+      if (!toggle || !selected_.erase(visible_hits_[index])) selected_.insert(visible_hits_[index]);
+    }
+    cursor_ = index;
+    PaintSelection();
+  }
+  void FocusRow(size_t index, int flags) {
+    SelectRow(index, flags);
+    FocusResult(index);
+  }
+  void FocusResult(size_t index) {
+    CancelRestore();
+    const int height = results_->row_height();
+    results_->ScrollRectToVisible(gfx::Rect(0, static_cast<int>(index) * height, 1, height));
+    UpdateVisibleRows();
+    auto it = results_->rows().find(index);
+    if (it != results_->rows().end()) it->second->RequestFocus();
+  }
+  std::u16string Group(size_t id) const {
+    if (group_ == 20) return {};
+    const auto path = base::FilePath::FromUTF8Unsafe(hits_[id]->path);
+    if (group_ == 22) return path.DirName().AsUTF16Unsafe();
+    return hits_[id]->directory ? Text(IDS_CRFILES_FOLDER) :
+        base::i18n::ToLower(base::FilePath(path.Extension()).AsUTF16Unsafe());
+  }
+  bool Included(size_t id) const {
+    return !removed_.contains(id) && (hidden_ || !hits_[id]->hidden);
+  }
+  void CancelRestore() {
+    ++restore_ticket_;
+    pending_y_.reset();
+    restore_focus_ = false;
+    scroll_->StopMotion();
+  }
+  // IDs are positions in hits_, which is append-only during one query. Keep
+  // the top of the sorted list at zero until the user actually scrolls.
+  std::optional<size_t> ReadingAnchor(float offset, int height) const {
+    if (offset <= 0 || visible_hits_.empty()) return std::nullopt;
+    const size_t first = std::min(static_cast<size_t>(offset / height), visible_hits_.size() - 1);
+    for (size_t i = first; i < visible_hits_.size(); ++i)
+      if (Included(visible_hits_[i])) return visible_hits_[i];
+    for (size_t i = first; i > 0; --i)
+      if (Included(visible_hits_[i - 1])) return visible_hits_[i - 1];
+    return std::nullopt;
+  }
+  void Order(bool rebuild = false) {
+    const int height = results_->row_height();
+    const float offset = std::max(0.f, pending_y_.value_or(scroll_->CurrentOffset().y()));
+    const auto first_id = ReadingAnchor(offset, height);
+    const float within_row = offset - static_cast<int>(offset / height) * height;
+    auto* focus = GetFocusManager() ? GetFocusManager()->GetFocusedView() : nullptr;
+    const bool focused = focus && results_->Contains(focus);
+    const auto previous = cursor_ && *cursor_ < visible_hits_.size() ? visible_hits_[*cursor_] : hits_.size();
+    CancelRestore();
+    anchor_.reset(); cursor_.reset();
+    if (rebuild) {
+      visible_hits_.clear();
+      for (size_t id = 0; id < hits_.size(); ++id)
+        if (Included(id)) visible_hits_.push_back(id);
+    }
+    std::vector<std::u16string> names(hits_.size()), groups(hits_.size());
+    for (size_t id : visible_hits_) {
+      names[id] = base::i18n::ToLower(base::FilePath::FromUTF8Unsafe(hits_[id]->path).BaseName().AsUTF16Unsafe());
+      groups[id] = Group(id);
+    }
+    std::ranges::sort(visible_hits_, [&](size_t a, size_t b) {
+      if (groups[a] != groups[b]) return groups[a] < groups[b];
+      const auto& x = *hits_[a];
+      const auto& y = *hits_[b];
+      if (sort_ == 10 && x.rank != y.rank) return x.rank < y.rank;
+      if (sort_ == 12 && x.size != y.size) return x.size > y.size;
+      if (sort_ == 13 && x.modified_us != y.modified_us) return x.modified_us > y.modified_us;
+      return names[a] == names[b] ? x.path < y.path : names[a] < names[b];
+    });
+    if (focused) {
+      if (visible_hits_.empty()) input_->RequestFocus();
+      else results_->HoldFocus();
+    }
+    results_->Clear();
+    RenderResults();
+    if (!visible_hits_.empty()) {
+      const auto it = std::ranges::find(visible_hits_, previous);
+      if (it != visible_hits_.end()) cursor_ = static_cast<size_t>(it - visible_hits_.begin());
+      anchor_ = cursor_;
+      restore_focus_ = focused;
+      if (first_id) {
+        const auto first = std::ranges::find(visible_hits_, *first_id);
+        if (first != visible_hits_.end())
+          pending_y_ = static_cast<float>(first - visible_hits_.begin()) * height + within_row;
+      }
+      if (pending_y_ || focused) scroll_->InvalidateLayout();
+    }
+    PaintStatus();
+  }
   bool HasSearchString() const {
     std::string text = base::UTF16ToUTF8(input_->GetText());
     base::TrimWhitespaceASCII(text, base::TRIM_ALL, &text);
     return !text.empty() || !committed_query_.empty();
   }
-  void FocusChanged(bool focused) {
-    input_->SetBackgroundColor(focused ? ui::kColorSysBaseContainerElevated : ui::kColorSysBaseContainer);
-    capsule_->SetBackground(views::CreateRoundedRectBackground(focused ? ui::kColorSysBaseContainerElevated : ui::kColorSysBaseContainer, 20));
-    capsule_->SetBorder(focused ? views::CreateRoundedRectBorder(1, 20, ui::kColorSysPrimary) : nullptr);
+  void UpdateScope() {
+    auto name = root_.BaseName().AsUTF16Unsafe();
+    if (name.empty()) name = root_.AsUTF16Unsafe();
+    toolbar_->SetScope(scope_.title.empty() ? name : scope_.title,
+                       scope_.title.empty() ? root_.AsUTF16Unsafe() : scope_.title);
   }
-  void UpdateMode() {
-    filter_->SetTooltipText(Text(content_ ? IDS_CRFILES_SEARCH_CONTENT : IDS_CRFILES_SEARCH_PATH));
+  void ShowScope() {
+    if (input_->IsIMEComposing() || (menu_runner_ && menu_runner_->IsRunning())) return;
+    menu_runner_.reset();
+    menu_ = std::make_unique<ui::SimpleMenuModel>(this);
+    scope_paths_.clear();
+    auto add = [&](const base::FilePath& folder) {
+      if (!folder.IsAbsolute() || scope_paths_.size() >= 60 || std::ranges::contains(scope_paths_, folder)) return;
+      menu_->AddRadioItem(31 + static_cast<int>(scope_paths_.size()), folder.AsUTF16Unsafe(), 3);
+      scope_paths_.push_back(folder);
+    };
+    if (initial_scope_.multiple) menu_->AddRadioItem(30, initial_scope_.title, 3);
+    else add(initial_root_);
+    if (!scope_.multiple) add(root_);
+    if (selected_.size() == 1) {
+      const auto& hit = hits_[*selected_.begin()];
+      const auto path = base::FilePath::FromUTF8Unsafe(hit->path);
+      add(hit->directory ? path : path.DirName());
+    }
+    for (const auto& folder : initial_scope_.quick_folders) add(folder);
+    if (!scope_.multiple) {
+      for (auto folder = root_.DirName(); folder != root_; folder = folder.DirName()) {
+        add(folder);
+        if (folder == folder.DirName()) break;
+      }
+    }
+    menu_runner_ = std::make_unique<views::MenuRunner>(menu_.get(), 0);
+    menu_runner_->RunMenuAt(GetWidget(), nullptr, toolbar_->ScopeBounds(),
+        views::MenuAnchorPosition::kTopLeft, ui::mojom::MenuSourceType::kMouse);
   }
+  void ChangeScope(int id) {
+    if (input_->IsIMEComposing()) return;
+    if (id == 30) {
+      root_ = initial_root_;
+      scope_ = initial_scope_;
+    } else {
+      if (static_cast<size_t>(id - 31) >= scope_paths_.size()) return;
+      root_ = scope_paths_[id - 31];
+      scope_ = {};
+    }
+    UpdateScope();
+    if (initial_scope_.changed) initial_scope_.changed.Run(root_, scope_.tag_id, scope_.title);
+    Start();
+  }
+  void UpdateMode() { toolbar_->SetMode(content_); }
   void ShowFilter() {
     if (menu_runner_ && menu_runner_->IsRunning()) return;
     menu_runner_.reset(); menu_ = std::make_unique<ui::SimpleMenuModel>(this);
@@ -358,8 +751,21 @@ class SearchPage : public views::View, public views::TextfieldController, public
     menu_->AddRadioItem(2, Text(IDS_CRFILES_SEARCH_CONTENT), 1);
     menu_->AddSeparator(ui::NORMAL_SEPARATOR);
     menu_->AddCheckItem(3, Text(IDS_CRFILES_SEARCH_HIDDEN));
+    if (!scope_.multiple && scope_.paths.empty() && !scope_.tag_id) {
+      menu_->AddCheckItem(4, Text(IDS_CRFILES_INDEX_FOLDER));
+      menu_->AddItem(5, Text(IDS_CRFILES_CLEAR_INDEX));
+    }
+    menu_->AddSeparator(ui::NORMAL_SEPARATOR);
+    menu_->AddRadioItem(10, Text(IDS_CRFILES_RELEVANCE), 2);
+    menu_->AddRadioItem(11, Text(IDS_CRFILES_SORT_A_Z), 2);
+    menu_->AddRadioItem(12, Text(IDS_CRFILES_SIZE), 2);
+    menu_->AddRadioItem(13, Text(IDS_CRFILES_LAST_MODIFIED), 2);
+    menu_->AddSeparator(ui::NORMAL_SEPARATOR);
+    menu_->AddRadioItem(20, Text(IDS_CRFILES_UNGROUPED), 3);
+    menu_->AddRadioItem(21, Text(IDS_CRFILES_GROUP_TYPE), 3);
+    menu_->AddRadioItem(22, Text(IDS_CRFILES_GROUP_FOLDER), 3);
     menu_runner_ = std::make_unique<views::MenuRunner>(menu_.get(), views::MenuRunner::CONTEXT_MENU);
-    menu_runner_->RunMenuAt(GetWidget(), nullptr, filter_->GetBoundsInScreen(), views::MenuAnchorPosition::kTopLeft, ui::mojom::MenuSourceType::kMouse);
+    menu_runner_->RunMenuAt(GetWidget(), nullptr, toolbar_->FilterBounds(), views::MenuAnchorPosition::kTopLeft, ui::mojom::MenuSourceType::kMouse);
   }
   void ParseTypes(bool final) {
     std::u16string text(input_->GetText()), remaining;
@@ -369,9 +775,8 @@ class SearchPage : public views::View, public views::TextfieldController, public
       const auto finish = end == std::u16string::npos ? text.size() : end;
       const auto token = base::ToLowerASCII(base::UTF16ToUTF8(std::u16string_view(text).substr(start, finish - start)));
       const bool complete = end != std::u16string::npos || final;
-      const bool extension = complete && token.size() >= 2 && token.size() <= 32 && token.front() == '.' &&
-          token.find_first_not_of(".abcdefghijklmnopqrstuvwxyz0123456789_-") == std::string::npos;
-      if (extension && (extensions_.contains(token) || extensions_.size() < 32)) { extensions_.insert(token); changed = true; }
+      const bool extension = complete && SearchConditions::ValidExtension(token);
+      if (extension && (extensions_.contains(token) || extensions_.size() < SearchConditions::kMaxExtensions)) { extensions_.insert(token); changed = true; }
       else { remaining.append(text, start, finish - start); if (end != std::u16string::npos) remaining += u' '; }
       if (end == std::u16string::npos) break;
       start = end + 1;
@@ -381,65 +786,77 @@ class SearchPage : public views::View, public views::TextfieldController, public
     RebuildChips();
   }
   void RebuildChips() {
-    chips_->RemoveAllChildViews();
-    if (!committed_query_.empty()) {
-      auto* keyword = Button(chips_, base::UTF8ToUTF16(committed_query_) + u" ×",
-          base::BindRepeating([](base::WeakPtr<SearchPage> page) {
-            if (page) base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(FROM_HERE,
-                base::BindOnce(&SearchPage::RemoveQuery, page));
-          }, weak_.GetWeakPtr()));
-      keyword->SetBorder(views::CreateEmptyBorder(gfx::Insets::VH(3, 8)));
-      keyword->SetBackground(views::CreateRoundedRectBackground(ui::kColorSysPrimaryContainer, 14));
-      keyword->SetEnabledTextColors(ui::kColorSysOnPrimaryContainer);
-      keyword->SetTooltipText(base::UTF8ToUTF16(committed_query_));
-      keyword->SetAccessibleName(Text(IDS_CRFILES_CLOSE) + u" " + base::UTF8ToUTF16(committed_query_));
-      views::InstallRoundRectHighlightPathGenerator(keyword, gfx::Insets(), 14);
-    }
-    for (const auto& extension : extensions_) {
-      auto* chip = Button(chips_, base::UTF8ToUTF16(extension) + u" ×",
-          base::BindRepeating([](base::WeakPtr<SearchPage> page, std::string value) {
-            if (!page) return;
-            base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(FROM_HERE,
-                base::BindOnce(&SearchPage::RemoveType, page, value));
-          }, weak_.GetWeakPtr(), extension));
-      chip->SetBorder(views::CreateEmptyBorder(gfx::Insets::VH(3, 8)));
-      chip->SetBackground(views::CreateRoundedRectBackground(ui::kColorSysPrimaryContainer, 14));
-      chip->SetEnabledTextColors(ui::kColorSysOnPrimaryContainer);
-      chip->SetAccessibleName(Text(IDS_CRFILES_CLOSE) + u" " + base::UTF8ToUTF16(extension));
-    }
-    InvalidateLayout();
+    // The originating chip must survive through its click dispatch.
+    toolbar_->SetChips(committed_query_, extensions_,
+        base::BindPostTaskToCurrentDefault(base::BindRepeating(&SearchPage::EditQuery, weak_.GetWeakPtr())),
+        base::BindPostTaskToCurrentDefault(base::BindRepeating(&SearchPage::RemoveQuery, weak_.GetWeakPtr())),
+        base::BindPostTaskToCurrentDefault(base::BindRepeating(&SearchPage::RemoveType, weak_.GetWeakPtr())));
+  }
+  void EditQuery() {
+    if (input_->IsIMEComposing() || committed_query_.empty()) return;
+    updating_ = true;
+    input_->SetText(base::UTF8ToUTF16(committed_query_));
+    committed_query_.clear();
+    updating_ = false;
+    RebuildChips();
+    input_->RequestFocus();
+    input_->SelectAll(false);
+    conditions_changed_.Run();
   }
   void RemoveQuery() {
-    Cancel(); committed_query_.clear(); normal_complete_ = false;
+    committed_query_.clear();
     updating_ = true; input_->SetText(u""); updating_ = false;
-    RebuildChips(); input_->RequestFocus();
+    RebuildChips(); ConditionsChanged(); input_->RequestFocus();
   }
   void RemoveType(std::string type) { extensions_.erase(type); RebuildChips(); ConditionsChanged(); }
   void ConditionsChanged() {
     Stop();
     normal_complete_ = false; hidden_started_ = false;
-    rows_timer_.Stop(); results_->Clear();
-    hits_.clear(); visible_hits_.clear(); scanned_ = 0; skipped_ = 0; limited_ = false;
-    SetStatus(IDS_CRFILES_SEARCH_READY); UpdateControls();
+    // Keep valid drafts separate from the previous submitted query. Once
+    // the last keyword is removed, no result or preview may outlive it.
+    if (!HasSearchString() && (content_ || extensions_.empty() || !query_.empty())) ResetResults();
+    SetStatus(visible_hits_.empty() ? IDS_CRFILES_SEARCH_READY : IDS_CRFILES_SEARCH_PREVIOUS_RESULTS);
+    UpdateControls();
+    conditions_changed_.Run();
   }
-  void Start() {
+  void Start(bool refresh = false) {
+    if (input_->IsIMEComposing()) return;
     ParseTypes(true);
-    RunSearch();
+    RunSearch(refresh);
     if ((job_ || scope_pending_) && !query_.empty()) {
       committed_query_ = query_;
       updating_ = true; input_->SetText(u""); updating_ = false;
       RebuildChips();
     }
+    conditions_changed_.Run();
   }
-  void RunSearch() {
+  void ResetResults() {
+    HidePreview();
+    CancelRestore();
+    edge_->Update(false, false);
+    if (scroll_->CurrentOffset().y() != 0) scroll_->ScrollToOffset(gfx::PointF());
+    status_->CloseDetails();
+    rows_timer_.Stop();
+    results_->Clear();
+    selected_.clear(); removed_.clear(); deleted_paths_.clear(); cursor_.reset(); anchor_.reset();
+    hits_.clear(); visible_hits_.clear(); query_.clear();
+    indexed_ = unreadable_ = scanned_ = skipped_ = 0;
+    index_counts_ = {};
+    index_fallback_ = limited_ = false;
+    normal_complete_ = hidden_started_ = false;
+    elapsed_ = base::TimeDelta();
+  }
+  void RunSearch(bool refresh = false) {
     Stop();
+    ResetResults();
+    started_ = base::TimeTicks::Now();
+    refresh_index_ = refresh;
+    display_content_ = content_;
     query_ = base::UTF16ToUTF8(input_->GetText()); base::TrimWhitespaceASCII(query_, base::TRIM_ALL, &query_);
     if (query_.empty()) query_ = committed_query_;
-    normal_complete_ = false; hidden_started_ = false; display_content_ = content_;
-    rows_timer_.Stop(); results_->Clear();
-    hits_.clear(); visible_hits_.clear(); scanned_ = 0; skipped_ = 0; limited_ = false; RenderResults();
+    RenderResults();
     if ((query_.empty() && extensions_.empty()) || (content_ && query_.empty())) { SetStatus(IDS_CRFILES_SEARCH_READY); UpdateControls(); return; }
-    if (query_.size() > 4096) { SetStatus(IDS_CRFILES_SEARCH_FAILED); UpdateControls(); return; }
+    if (query_.size() > SearchConditions::kMaxQueryBytes) { SetStatus(IDS_CRFILES_SEARCH_FAILED); UpdateControls(); return; }
     if (scope_.tag_id > 0) {
       scope_pending_ = true;
       SetStatus(IDS_CRFILES_SEARCH_RUNNING); UpdateControls();
@@ -462,6 +879,9 @@ class SearchPage : public views::View, public views::TextfieldController, public
     } else StartPass(false);
   }
   void StartPass(bool hidden_only) {
+    if (hidden_only) started_ = base::TimeTicks::Now() - elapsed_;
+    indexed_base_ = indexed_; unreadable_base_ = unreadable_;
+    index_base_ = index_counts_;
     scanned_base_ = scanned_; skipped_base_ = skipped_;
     hidden_pass_ = hidden_only;
     if (hidden_only) hidden_started_ = true;
@@ -474,6 +894,10 @@ class SearchPage : public views::View, public views::TextfieldController, public
     }
     options->show_hidden = hidden_only; options->hidden_only = hidden_only;
     options->extensions.assign(extensions_.begin(), extensions_.end());
+    options->use_index = content_ && !options->scoped && UsesContentIndex(options->root);
+    // A normal Enter reuses the index. Explicit Refresh verifies source
+    // files even if a third-party writer preserved their version metadata.
+    options->refresh_index = options->use_index && refresh_index_;
     options->mode = content_ ? mojom::SearchMode::kContent : mojom::SearchMode::kPath;
     job_ = connection_->Start(std::move(options), base::BindRepeating(&SearchPage::Disconnected, weak_.GetWeakPtr()));
     if (!job_) { SetStatus(IDS_CRFILES_SEARCH_FAILED); UpdateControls(); return; }
@@ -487,14 +911,27 @@ class SearchPage : public views::View, public views::TextfieldController, public
   void Batch(uint64_t generation, mojom::SearchBatchPtr batch) {
     if (generation != generation_) return;
     pending_ = false; scanned_ = scanned_base_ + batch->scanned; skipped_ = skipped_base_ + batch->skipped; limited_ |= batch->limited;
+    indexed_ = indexed_base_ + batch->indexed;
+    index_counts_.folders = index_base_.folders + batch->reused_folders;
+    index_counts_.documents = index_base_.documents + batch->reused_documents;
+    index_counts_.updates = index_base_.updates + batch->updated_documents;
+    index_counts_.inaccessible = index_base_.inaccessible + batch->inaccessible;
+    index_counts_.unsupported = index_base_.unsupported + batch->unsupported;
+    index_counts_.oversized = index_base_.oversized + batch->oversized;
+    index_counts_.read_errors = index_base_.read_errors + batch->read_errors;
+    elapsed_ = base::TimeTicks::Now() - started_;
+    index_fallback_ |= batch->index_fallback;
+    unreadable_ = unreadable_base_ + batch->unreadable;
     bool added_visible = false;
     for (auto& hit : batch->hits) {
+      if (Deleted(hit->path)) continue;
       if (hits_.size() < 10000) {
         if (hidden_ || !hit->hidden) { visible_hits_.push_back(hits_.size()); added_visible = true; }
         hits_.push_back(std::move(hit));
       }
       else limited_ = true;
     }
+    if (added_visible && edge_->GetVisible()) UpdateEdge();
     if (added_visible && !results_timer_.IsRunning())
       results_timer_.Start(FROM_HERE, base::Milliseconds(100), this, &SearchPage::RenderResults);
     if (batch->done || batch->failed) {
@@ -503,22 +940,25 @@ class SearchPage : public views::View, public views::TextfieldController, public
         if (!hidden_pass_) normal_complete_ = true;
         if (hidden_ && normal_complete_ && !hidden_started_ && hits_.size() < 10000) { StartPass(true); return; }
       }
+      Order();
       SetStatus(batch->failed ? IDS_CRFILES_SEARCH_FAILED : limited_ ? IDS_CRFILES_SEARCH_LIMIT : IDS_CRFILES_SEARCH_COMPLETE);
     } else if (paused_) SetStatus(IDS_CRFILES_SEARCH_PAUSED, false);
     else {
       SetStatus(IDS_CRFILES_SEARCH_RUNNING, false);
-      pump_.Start(FROM_HERE, base::Milliseconds(25), this, &SearchPage::Pull);
+      const int delay = !IsDrawn() ? 60 : batch->hits.empty() ? 0 :
+          batch->hits.size() >= 32 && results_timer_.IsRunning() ? 12 : 2;
+      if (delay) pump_.Start(FROM_HERE, base::Milliseconds(delay), this, &SearchPage::Pull);
+      else Pull();
     }
     UpdateControls();
   }
   void ToggleHidden() {
     hidden_ = !hidden_;
+    conditions_changed_.Run();
     if (!job_ && !normal_complete_ && HasSearchString()) { RunSearch(); return; }
-    visible_hits_.clear();
-    for (size_t index = 0; index < hits_.size(); ++index)
-      if (hidden_ || !hits_[index]->hidden) visible_hits_.push_back(index);
-    // Ordinary hits precede the supplemental hidden pass; their row IDs stay stable.
-    RenderResults();
+    std::erase_if(selected_, [&](size_t i) { return !hidden_ && hits_[i]->hidden; });
+    Order(true);
+    SyncPreview();
     if (hidden_ && normal_complete_ && !hidden_started_ && !job_ && hits_.size() < 10000) {
       StartPass(true); return;
     }
@@ -527,6 +967,7 @@ class SearchPage : public views::View, public views::TextfieldController, public
   void TogglePause() {
     if (!job_) return;
     paused_ = !paused_; connection_->Pause(job_, paused_);
+    if (!paused_) started_ = base::TimeTicks::Now() - elapsed_;
     if (!paused_) Pull();
     SetStatus(paused_ ? IDS_CRFILES_SEARCH_PAUSED : IDS_CRFILES_SEARCH_RUNNING); UpdateControls();
   }
@@ -535,6 +976,10 @@ class SearchPage : public views::View, public views::TextfieldController, public
   void SetStatus(int text, bool immediate = true) {
     const bool changed = status_id_ != text;
     status_id_ = text;
+    if (changed) {
+      scroll_->SetBottomReboundEnabled(text != IDS_CRFILES_SEARCH_RUNNING && text != IDS_CRFILES_SEARCH_PAUSED);
+      UpdateEdge();
+    }
     if (changed && state_changed_) state_changed_.Run();
     if (immediate || changed) {
       status_timer_.Stop(); RenderResults(); PaintStatus();
@@ -543,31 +988,73 @@ class SearchPage : public views::View, public views::TextfieldController, public
     }
   }
   void PaintStatus() {
-    status_->SetText(Text(status_id_) + u" · " + base::NumberToString16(visible_hits_.size()) + u" " + Text(IDS_CRFILES_SEARCH_MATCHES) +
-        u" · " + base::NumberToString16(scanned_) + u" " + Text(IDS_CRFILES_SEARCH_SCANNED) +
-        u" · " + base::NumberToString16(skipped_) + u" " + Text(IDS_CRFILES_SEARCH_SKIPPED));
+    status_->Update(status_id_, visible_hits_.size(), selected_.size(), scanned_, skipped_, unreadable_,
+        indexed_, index_counts_, index_fallback_, elapsed_);
   }
   void UpdateControls() {
     const bool has_task = job_ != 0;
-    if (!has_task && pause_->HasFocus()) input_->RequestFocus();
-    pause_->SetVisible(has_task); path_separator_->SetVisible(has_task);
-    pause_->SetEnabled(has_task);
-    const auto caption = Text(paused_ ? IDS_CRFILES_SEARCH_RESUME : IDS_CRFILES_SEARCH_PAUSE);
-    pause_->SetTooltipText(caption); pause_->SetAccessibleName(caption);
-    const auto& icon = paused_ ? vector_icons::kPlayArrowIcon : vector_icons::kPauseIcon;
-    pause_->SetImageModel(views::Button::STATE_NORMAL, ui::ImageModel::FromVectorIcon(icon, ui::kColorSysOnSurface, 26));
-    for (auto state : {views::Button::STATE_HOVERED, views::Button::STATE_PRESSED})
-      pause_->SetImageModel(state, ui::ImageModel::FromVectorIcon(icon, ui::kColorSysPrimary, 26));
-    pause_->SetPreferredSize(gfx::Size(40, 40));
+    const int control = !has_task ? 0 : paused_ ? 2 : 1;
+    if (control_state_ == control) return;
+    control_state_ = control;
+    toolbar_->SetTask(has_task, paused_);
   }
   void RenderResults() {
     results_timer_.Stop();
-    const int line_height = std::max(20, gfx::FontList().GetHeight());
-    results_->SetModel(visible_hits_.size(), display_content_ ? line_height * 2 + 20 : line_height + 16);
+    const bool empty = visible_hits_.empty();
+    body_->SetVisible(!empty);
+    UpdateFileState(empty_state_, !empty ? std::u16string() :
+        status_id_ == IDS_CRFILES_SEARCH_COMPLETE ? Text(IDS_CRFILES_SEARCH_NO_MATCHES) : Text(status_id_),
+        status_id_ == IDS_CRFILES_SEARCH_FAILED);
+    status_->SetVisible(!empty || status_id_ == IDS_CRFILES_SEARCH_RUNNING ||
+        status_id_ == IDS_CRFILES_SEARCH_COMPLETE || status_id_ == IDS_CRFILES_SEARCH_LIMIT);
+    results_->SetModel(visible_hits_.size(), SearchResultRow::Height(display_content_));
+    ScheduleVisibleRows();
+  }
+  void AfterLayout(views::ScrollView*) {
+    if (pending_y_ && IsDrawn() && !scroll_->GetVisibleRect().IsEmpty()) {
+      const int limit = std::max(0, results_->height() - scroll_->GetVisibleRect().height());
+      const float target = std::clamp(*pending_y_, 0.f, static_cast<float>(limit));
+      pending_y_.reset();
+      if (scroll_->CurrentOffset().y() != target) {
+        scroll_->StopMotion();
+        scroll_->ScrollToOffset(gfx::PointF(0, target));
+        // The compositor may still have the pre-batch scroll range. Retry
+        // once after presentation, unless the user or a newer search moved it.
+        const float actual = scroll_->CurrentOffset().y();
+        if (actual != target && GetWidget() && GetWidget()->GetCompositor()) {
+          scroll_->RegisterNextSuccessfulFramePostLayoutCallback(base::BindOnce(
+              &SearchPage::RetryRestore, weak_.GetWeakPtr(), restore_ticket_, actual, target));
+        }
+      }
+    }
+    ViewportChanged();
+  }
+  void RetryRestore(uint64_t ticket, float previous, float target) {
+    if (ticket != restore_ticket_ || scroll_->CurrentOffset().y() != previous || !IsDrawn()) return;
+    const int limit = std::max(0, results_->height() - scroll_->GetVisibleRect().height());
+    scroll_->StopMotion();
+    scroll_->ScrollToOffset(gfx::PointF(0, std::min(target, static_cast<float>(limit))));
+  }
+  void UpdateEdge() {
+    const bool paused = status_id_ == IDS_CRFILES_SEARCH_PAUSED;
+    if (!paused && status_id_ != IDS_CRFILES_SEARCH_RUNNING) {
+      edge_->Update(false, false);
+      return;
+    }
+    // Appending a batch can move the end without moving the scroll offset.
+    // A pending batch must not flash an end indicator before layout catches up.
+    const int height = scroll_->GetVisibleRect().height();
+    const int length = static_cast<int>(visible_hits_.size()) * results_->row_height();
+    const bool bottom = height > 0 && length > height && results_->height() == length &&
+        scroll_->CurrentOffset().y() >= length - height - 0.5f;
+    edge_->Update(bottom, paused);
+  }
+  void ViewportChanged() {
+    UpdateEdge();
     ScheduleVisibleRows();
   }
   void ScheduleVisibleRows() {
-    if (!rows_timer_.IsRunning()) rows_timer_.Start(FROM_HERE, base::Milliseconds(16), this, &SearchPage::UpdateVisibleRows);
+    if (IsDrawn() && !rows_timer_.IsRunning()) rows_timer_.Start(FROM_HERE, base::Milliseconds(16), this, &SearchPage::UpdateVisibleRows);
   }
   void UpdateVisibleRows() {
     if (!IsDrawn() || !results_->width()) return;
@@ -587,58 +1074,83 @@ class SearchPage : public views::View, public views::TextfieldController, public
         it = materialized.erase(it); results_->RemoveChildViewT(obsolete);
       } else ++it;
     }
-    const auto query = base::UTF8ToUTF16(query_);
+    std::optional<libcr::TabSearchPattern> pattern;
     bool added = false;
     for (size_t i = first; i < last; ++i) {
       if (materialized.contains(i)) continue;
+      if (!pattern && !query_.empty()) pattern.emplace(base::UTF8ToUTF16(query_));
       const auto& hit = hits_[visible_hits_[i]];
       const auto path = base::FilePath::FromUTF8Unsafe(hit->path);
-      auto* row = results_->AddChildView(std::make_unique<views::View>());
-      // Overlay scrollbars paint above the viewport without reducing its width.
-      // Keep the reveal button clear even while the macOS thumb is expanded.
-      auto* layout = row->SetLayoutManager(std::make_unique<views::BoxLayout>(
-          views::BoxLayout::Orientation::kHorizontal,
-          gfx::Insets::TLBR(0, 0, 0, 24), 4));
-      layout->set_cross_axis_alignment(views::BoxLayout::CrossAxisAlignment::kCenter);
-      auto* result = row->AddChildView(std::make_unique<SearchResultButton>(base::BindRepeating(open_, path, hit->directory),
-          display_content_ ? path.BaseName().AsUTF16Unsafe() : path.AsUTF16Unsafe(), base::UTF8ToUTF16(hit->detail), query, display_content_, hit->directory));
+      const auto group = group_ != 20 && (!i || Group(visible_hits_[i - 1]) != Group(visible_hits_[i])) ?
+          Group(visible_hits_[i]) : std::u16string();
+      auto* result = results_->AddChildView(std::make_unique<SearchResultRow>(
+          *hit, scope_.multiple ? base::FilePath() : root_, group, display_content_, pattern ? &*pattern : nullptr,
+          base::BindRepeating(&SearchPage::Activate, weak_.GetWeakPtr(), visible_hits_[i]),
+          base::BindRepeating(reveal_, path),
+          base::BindRepeating(&SearchPage::TogglePreview, weak_.GetWeakPtr(), i),
+          base::BindRepeating(&SearchPage::SelectRow, weak_.GetWeakPtr(), i),
+          ResultKeyHandler()));
+      result->set_context_menu_controller(this);
+      result->set_drag_controller(this);
+      result->Select(selected_.contains(visible_hits_[i]));
       result->GetViewAccessibility().SetPosInSet(static_cast<int>(i + 1));
       result->GetViewAccessibility().SetSetSize(static_cast<int>(visible_hits_.size()));
-      result->SetTooltipText(display_content_ ? path.AsUTF16Unsafe() + u"\n" + base::UTF8ToUTF16(hit->detail) : path.AsUTF16Unsafe());
-      layout->SetFlexForView(result, 1);
-      auto* folder = Button(row, {}, base::BindRepeating(reveal_, path));
-      folder->SetBackground(views::CreateRoundedRectBackground(ui::kColorSysBaseContainer, 10));
-      views::InstallRoundRectHighlightPathGenerator(folder, gfx::Insets(), 10);
-      auto* ink = views::InkDrop::Get(folder);
-      ink->SetHighlightOpacity(0.24f); ink->SetVisibleOpacity(0.36f);
-      ink->GetInkDrop()->SetShowHighlightOnHover(true);
-      folder->SetTooltipText(Text(IDS_CRFILES_SEARCH_OPEN_FOLDER));
-      folder->SetAccessibleName(Text(IDS_CRFILES_SEARCH_OPEN_FOLDER));
-      folder->SetImageModel(views::Button::STATE_NORMAL, ui::ImageModel::FromVectorIcon(vector_icons::kFolderOpenIcon, ui::kColorSysOnSurface, 18));
-      for (auto state : {views::Button::STATE_HOVERED, views::Button::STATE_PRESSED})
-        folder->SetImageModel(state, ui::ImageModel::FromVectorIcon(vector_icons::kFolderOpenIcon, ui::kColorSysPrimary, 18));
-      materialized.emplace(i, row); added = true;
-      row->SetBounds(0, static_cast<int>(i) * row_height, results_->width(), row_height);
+      materialized.emplace(i, result); added = true;
+      result->SetBounds(0, static_cast<int>(i) * row_height, results_->width(), row_height);
     }
     if (added) {
       size_t order = 0;
       for (const auto& [index, row] : materialized) results_->ReorderChildView(row.get(), order++);
       results_->InvalidateLayout();
     }
+    if (restore_focus_ && !pending_y_) {
+      restore_focus_ = false;
+      if (results_->HasFocus() && !visible_hits_.empty()) {
+        // Focus() reveals the whole row. Do not let it displace a partially
+        // visible reading anchor or bring a distant selection back on screen.
+        const size_t index = cursor_.value_or(static_cast<size_t>(viewport.y() / row_height));
+        const auto it = materialized.find(index);
+        const float y = scroll_->CurrentOffset().y();
+        if (it != materialized.end() && it->second->y() >= y &&
+            it->second->bounds().bottom() <= y + viewport.height())
+          it->second->RequestFocus();
+      }
+    }
   }
-  base::FilePath root_;
-  SearchScope scope_;
+  base::FilePath root_, initial_root_;
+  SearchScope scope_, initial_scope_;
+  std::vector<base::FilePath> scope_paths_;
+  std::optional<size_t> preview_id_;
+  bool preview_enabled_ = false, start_at_end_ = false;
+  int preview_width_ = 0;
+  std::optional<int> resize_start_;
+  base::TimeTicks started_;
+  base::TimeDelta elapsed_;
+  SearchCommand command_;
+  std::set<size_t> selected_, removed_;
+  std::set<base::FilePath> deleted_paths_;
+  std::optional<size_t> anchor_, cursor_;
+  std::optional<float> pending_y_;
+  uint64_t restore_ticket_ = 0;
+  bool restore_focus_ = false;
+  int sort_ = 10, group_ = 20;
+  SearchCounts index_counts_, index_base_;
+  bool refresh_index_ = false, index_fallback_ = false;
+  uint64_t indexed_ = 0, indexed_base_ = 0, unreadable_ = 0, unreadable_base_ = 0;
   bool scope_pending_ = false;
   base::RepeatingCallback<void(base::FilePath, bool)> open_;
   base::RepeatingCallback<void(base::FilePath)> reveal_;
   base::RepeatingClosure state_changed_;
+  base::RepeatingClosure conditions_changed_;
   std::shared_ptr<SearchConnection> connection_;
   uint64_t job_ = 0, generation_ = 0, scanned_ = 0, skipped_ = 0;
   uint64_t scanned_base_ = 0, skipped_base_ = 0;
+  int control_state_ = -1;
   int status_id_ = IDS_CRFILES_SEARCH_READY;
   bool normal_complete_ = false, hidden_started_ = false, hidden_pass_ = false;
   std::vector<size_t> visible_hits_;
   base::CallbackListSubscription scroll_subscription_;
+  raw_ptr<views::Label> empty_state_ = nullptr;
   raw_ptr<SearchResults> results_ = nullptr;
   bool hidden_ = false;
   bool display_content_ = false;
@@ -646,11 +1158,14 @@ class SearchPage : public views::View, public views::TextfieldController, public
   std::string query_, committed_query_;
   std::set<std::string> extensions_;
   std::vector<mojom::SearchHitPtr> hits_;
-  raw_ptr<views::View> header_, capsule_, chips_, path_row_, path_group_;
-  raw_ptr<views::Label> title_, status_;
-  raw_ptr<views::LabelButton> filter_, pause_;
-  raw_ptr<views::ScrollView> chip_scroll_, scroll_;
-  raw_ptr<views::Separator> separator_, path_separator_;
+  raw_ptr<SearchToolbar> toolbar_;
+  raw_ptr<SearchStatusView> status_;
+  raw_ptr<views::View> body_;
+  raw_ptr<views::ResizeArea> divider_;
+  raw_ptr<views::View> divider_line_;
+  raw_ptr<SearchPreviewPanel> preview_;
+  raw_ptr<AnimatedScrollView> scroll_;
+  raw_ptr<SearchEdgeIndicator> edge_;
   raw_ptr<views::Textfield> input_;
   base::OneShotTimer pump_, results_timer_, status_timer_, rows_timer_;
   std::unique_ptr<ui::SimpleMenuModel> menu_;
@@ -661,8 +1176,27 @@ BEGIN_METADATA(SearchPage)
 END_METADATA
 }
 std::unique_ptr<views::View> CreateSearchPage(const base::FilePath& root, base::RepeatingCallback<void(base::FilePath, bool)> open,
-    base::RepeatingCallback<void(base::FilePath)> reveal, base::RepeatingClosure state_changed, SearchScope scope) {
-  return std::make_unique<SearchPage>(root, std::move(open), std::move(reveal), std::move(state_changed), std::move(scope));
+    base::RepeatingCallback<void(base::FilePath)> reveal, base::RepeatingClosure state_changed,
+    base::RepeatingClosure conditions_changed, SearchCommand command, SearchScope scope) {
+  return std::make_unique<SearchPage>(root, std::move(open), std::move(reveal), std::move(state_changed),
+                                      std::move(conditions_changed), std::move(command), std::move(scope));
+}
+bool CopySearchSelection(views::View* page) { return static_cast<SearchPage*>(page)->Copy(); }
+bool SearchSelectionContains(views::View* page, const base::FilePath& path) {
+  return static_cast<SearchPage*>(page)->Selected(path);
+}
+void SearchFilesRemoved(views::View* page, const std::vector<base::FilePath>& paths) {
+  static_cast<SearchPage*>(page)->Removed(paths);
+}
+void SearchTabPreview(views::View* page, TabPreviewPane& preview) {
+  static_cast<SearchPage*>(page)->Preview(preview);
+}
+SearchConditions GetSearchPageConditions(views::View* page) {
+  if (auto* search = views::AsViewClass<SearchPage>(page)) return search->Conditions();
+  return {};
+}
+void RestoreSearchPageConditions(views::View* page, SearchConditions conditions) {
+  if (auto* search = views::AsViewClass<SearchPage>(page)) search->RestoreConditions(std::move(conditions));
 }
 SearchPageState GetSearchPageState(views::View* page) {
   if (auto* search = views::AsViewClass<SearchPage>(page)) return search->state();

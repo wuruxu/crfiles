@@ -2,6 +2,8 @@
 #ifndef CRFILES_NETWORK_H_
 #define CRFILES_NETWORK_H_
 #include <memory>
+#include <array>
+#include "crFiles/network/remote_location.h"
 #include <optional>
 #include <set>
 #include <string>
@@ -10,30 +12,30 @@
 #include "base/files/file_path.h"
 #include "mojo/public/cpp/bindings/associated_receiver.h"
 #include "base/functional/callback.h"
+#include "base/functional/function_ref.h"
 #include "base/process/process.h"
+#include "base/timer/timer.h"
+#include "base/memory/weak_ptr.h"
 #include "crFiles/crfiles_network.mojom.h"
 #include "mojo/public/cpp/bindings/remote.h"
 namespace views { class View; class ContextMenuController; class DragController; }
-namespace gfx { class ImageSkia; }
 namespace ui { class Event; class KeyEvent; }
 namespace crfiles {
-inline constexpr char kSmbProcessSwitch[] = "crfiles-smb-process";
+struct TabPreviewPane;
+void NetworkTabPreview(views::View* page, TabPreviewPane& preview);
+class FileOperationManager;
+struct FileIcon;
+inline constexpr char kRemoteProcessSwitch[] = "crfiles-network-process";
 inline constexpr char kSmbDiscoverySwitch[] = "crfiles-smb-discover";
-inline constexpr uint64_t kSmbPreviewLimit = uint64_t{2} << 30;
+inline constexpr uint64_t kQuickPreviewLimit = 64 * 1024 * 1024;
+inline constexpr uint64_t kRemotePreviewLimit = uint64_t{2} << 30;
 inline constexpr uint64_t kSmbNearbyFileLimit = uint64_t{2} << 30;
-int RunSmbProcess();
+int RemoteErrorText(mojom::RemoteError error);
+int RunRemoteProcess();
 int RunSmbDiscovery();
-struct SmbLocation {
-  std::string server, share, path;
-  std::string Url() const;
-};
-std::optional<SmbLocation> ParseSmbLocation(std::string address);
-struct SmbCredentials {
-  SmbLocation location;
-  std::string user, password, domain;
-};
 struct NetworkColumns {
   bool size = true, type = true, modified = true, created = false;
+  std::array<int, 6> widths = {280, 90, 140, 160, 160, 140};
   bool operator==(const NetworkColumns&) const = default;
 };
 struct NetworkFooterState {
@@ -42,46 +44,85 @@ struct NetworkFooterState {
   // Idle network-page statistics use the ordinary file footer layout.
   bool show_summary = false;
   std::u16string text;
-  mojom::SmbWriteAccess write_access = mojom::SmbWriteAccess::kUnknown;
+  mojom::RemoteWriteAccess write_access = mojom::RemoteWriteAccess::kUnknown;
+  bool can_mkdir = true;
+  bool can_put = true;
 };
-class SmbConnection : private mojom::SmbTransferProgress {
+class RemoteConnection : private mojom::RemoteTransferProgress {
  public:
-  SmbConnection();
-  ~SmbConnection() override;
-  bool Start(base::OnceClosure disconnected);
-  void TakeOver(SmbConnection& other, base::OnceClosure disconnected);
+  RemoteConnection();
+  ~RemoteConnection() override;
+  bool Start(base::OnceClosure disconnected, std::string_view server);
+  void TakeOver(RemoteConnection& other, base::OnceClosure disconnected);
   void Stop();
-  mojo::PendingAssociatedRemote<mojom::SmbTransferProgress> ObserveTransfer(
+  mojo::PendingAssociatedRemote<mojom::RemoteTransferProgress> ObserveTransfer(
       base::RepeatingCallback<void(uint64_t, uint64_t)> progress);
-  mojom::SmbService* service() { return service_.get(); }
+  mojom::RemoteDiscoveryService* discovery() { return discovery_.get(); }
+  mojom::RemoteService* service() { return service_.get(); }
  private:
   void Advanced(uint64_t bytes, uint64_t total) override;
-  mojo::AssociatedReceiver<mojom::SmbTransferProgress> receiver_{this};
+  mojo::AssociatedReceiver<mojom::RemoteTransferProgress> receiver_{this};
   base::RepeatingCallback<void(uint64_t, uint64_t)> progress_;
   base::Process process_;
-  mojo::Remote<mojom::SmbService> service_;
+  mojo::Remote<mojom::RemoteService> service_;
+  mojo::Remote<mojom::RemoteDiscoveryService> discovery_;
 };
-struct ConnectedSmbSession {
-  SmbCredentials credentials;
-  std::unique_ptr<SmbConnection> connection;
-  mojom::SmbListingPtr listing;
+// One read-only lane per consumer. A page closes every lane before changing
+// login. Never share a worker with the paged directory cursor or a writer.
+class RemoteReader {
+ public:
+  RemoteReader();
+  ~RemoteReader();
+  void Acquire(const RemoteCredentials& credentials, const std::string& share,
+               base::OnceClosure disconnected, base::OnceCallback<void(mojom::RemoteError)> ready);
+  RemoteConnection& connection() { return connection_; }
+  void Release();
+  void Stop();
+
+ private:
+  RemoteConnection connection_;
+  base::OnceClosure disconnected_;
+  std::string server_, share_, user_, domain_;
+  bool ready_ = false;
+  base::OneShotTimer idle_;
+  base::WeakPtrFactory<RemoteReader> weak_{this};
 };
-std::unique_ptr<views::View> CreateNetworkPage(base::RepeatingCallback<void(base::FilePath)> open,
-    base::RepeatingCallback<void(std::unique_ptr<ConnectedSmbSession>)> open_device, base::RepeatingClosure changed,
+struct ConnectedRemoteSession {
+  RemoteCredentials credentials;
+  std::unique_ptr<RemoteConnection> connection;
+  mojom::RemoteListingPtr listing;
+};
+std::unique_ptr<views::View> CreateNetworkPage(FileOperationManager& operations, base::RepeatingCallback<void(base::FilePath)> open,
+    base::RepeatingCallback<void(std::unique_ptr<ConnectedRemoteSession>)> open_device, base::RepeatingClosure changed,
     base::RepeatingCallback<views::View*()> address_anchor,
-    base::RepeatingCallback<void(SmbCredentials, int)> open_location,
+    base::RepeatingCallback<void(RemoteCredentials, int)> open_location,
     base::RepeatingCallback<void(int)> sorted);
 // Implemented beside the ordinary file views, reusing their layout and cells.
-std::unique_ptr<views::View> CreateNetworkDevicesView(const std::vector<mojom::SmbServerPtr>& servers,
-    bool icons, int icon_size, const gfx::ImageSkia& image, base::RepeatingCallback<void(std::string)> open);
-void SetNetworkDevicesImage(views::View* contents, const gfx::ImageSkia& image);
-std::unique_ptr<views::View> CreateNetworkFilesView(base::span<const mojom::SmbEntryPtr> entries,
+std::unique_ptr<views::View> CreateNetworkDevicesView(const std::vector<mojom::RemoteServerPtr>& servers,
+    const std::set<std::string>& discovered, bool icons, int icon_size, const FileIcon& image, views::ContextMenuController* menu, base::RepeatingCallback<void(std::string)> open);
+void SetNetworkDevicesImage(views::View* contents, const FileIcon& image);
+using RemoteRow = std::shared_ptr<const mojom::RemoteEntry>;
+using RemoteRows = std::vector<RemoteRow>;
+using NetworkResize = base::RepeatingCallback<void(size_t, int)>;
+using NetworkSelect = base::RepeatingCallback<void(size_t, bool, const ui::Event&)>;
+std::unique_ptr<views::View> CreateNetworkFilesView(size_t count, bool icons, int icon_size,
+    NetworkColumns columns, views::ContextMenuController* menu, int mode,
+    base::RepeatingCallback<void(int)> sort, NetworkResize resize,
+    base::RepeatingClosure viewport, base::RepeatingCallback<void(const std::u16string&)> commit);
+std::vector<size_t> PopulateNetworkRows(views::View* contents, const RemoteRows& entries,
     bool icons, int icon_size, NetworkColumns columns, views::ContextMenuController* menu,
-    base::RepeatingCallback<void(size_t, bool, const ui::Event&)> select);
+    NetworkSelect select, std::vector<size_t>& removed);
+void ReconcileNetworkRows(views::View* contents, const RemoteRows& before, const RemoteRows& after,
+    base::FunctionRef<std::optional<size_t>(const std::string&)> position);
+int NetworkRowY(views::View* contents, size_t index);
+void SetNetworkColumnWidths(views::View* contents, NetworkColumns columns);
+bool IsNetworkColumnHeader(views::View* source);
+void SetNetworkResizeHandler(views::View* page, NetworkResize resize, base::RepeatingClosure options);
 std::optional<size_t> NetworkFileIndex(views::View* contents, views::View* source);
 views::View* NetworkFileNameAnchor(views::View* contents, size_t index);
-void SetNetworkFilesImages(views::View* contents, const std::vector<gfx::ImageSkia>& images);
-void SetNetworkFileSelection(views::View* contents, const std::set<size_t>& selected,
+std::pair<size_t, size_t> VisibleNetworkRows(views::View* contents);
+void SetNetworkFileImage(views::View* contents, size_t index, const FileIcon& image);
+void SetNetworkFileSelection(views::View* contents, base::FunctionRef<bool(size_t)> selected,
     std::optional<size_t> drop_target = std::nullopt);
 void SetNetworkFilesDragController(views::View* contents, views::DragController* controller,
     base::RepeatingClosure done);
@@ -99,13 +140,15 @@ void SetNetworkPageBottomInset(views::View* page, int height);
 // validation and the asynchronous mutation. Stop also resolves pending results.
 void SetNetworkPageNewFolderHandler(views::View* page, base::RepeatingClosure show);
 void CreateNetworkFolder(views::View* page, std::u16string name,
-    base::OnceCallback<void(mojom::SmbError)> done);
+    base::OnceCallback<void(mojom::RemoteError)> done);
 void CancelNetworkPageOperation(views::View* page);
-std::optional<SmbCredentials> NetworkPageCredentials(views::View* page);
-mojom::SmbWriteAccess NetworkPageWriteAccess(views::View* page);
-void ConnectNetworkPage(views::View* page, SmbCredentials credentials);
-void AdoptNetworkSession(views::View* page, std::unique_ptr<ConnectedSmbSession> session);
-void PromptNetworkPage(views::View* page, const std::string& address);
+std::optional<RemoteCredentials> NetworkPageCredentials(views::View* page);
+mojom::RemoteWriteAccess NetworkPageWriteAccess(views::View* page);
+void ConnectNetworkPage(views::View* page, RemoteCredentials credentials);
+void AdoptNetworkSession(views::View* page, std::unique_ptr<ConnectedRemoteSession> session);
+void PromptNetworkPage(views::View* page, const std::string& address, int scroll = 0);
+int NetworkPageScroll(views::View* page);
+std::vector<std::string> NetworkPageHistory(views::View* page);
 bool NavigateNetworkPage(views::View* page, const std::string& address);
 std::string NetworkPageUrl(views::View* page);
 bool NetworkPageCanGo(views::View* page, int delta);

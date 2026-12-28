@@ -16,24 +16,25 @@
 namespace crfiles {
 
 // Unauthenticated DNS-SD hints; a discovered name is not an identity guarantee.
-struct SmbPeer {
+struct RemotePeer {
   std::string instance;
   std::string name;
   std::string host;
   std::string address;
   uint16_t port = 0;
-  bool operator==(const SmbPeer&) const = default;
+  std::string dav_path, user;
+  bool operator==(const RemotePeer&) const = default;
 };
 
 // Owns an IO thread. Callback runs there; callers must not access Views.
 // Destruction cancels all discovery and joins the thread before returning.
-class SmbDiscovery {
+class RemoteDiscovery {
  public:
-  using Callback = base::RepeatingCallback<void(std::vector<SmbPeer>)>;
-  explicit SmbDiscovery(Callback callback);
-  ~SmbDiscovery();
-  SmbDiscovery(const SmbDiscovery&) = delete;
-  SmbDiscovery& operator=(const SmbDiscovery&) = delete;
+  using Callback = base::RepeatingCallback<void(std::vector<RemotePeer>)>;
+  explicit RemoteDiscovery(Callback callback);
+  ~RemoteDiscovery();
+  RemoteDiscovery(const RemoteDiscovery&) = delete;
+  RemoteDiscovery& operator=(const RemoteDiscovery&) = delete;
   void Refresh();
 
  private:
@@ -41,7 +42,7 @@ class SmbDiscovery {
   void StartOnIO(Callback callback);
   void StopOnIO();
   void RefreshOnIO();
-  base::Thread thread_{"crFilesSmbDiscovery"};
+  base::Thread thread_{"crFilesRemoteDiscovery"};
   bool started_ = false;
   std::unique_ptr<Backend> backend_;
 };

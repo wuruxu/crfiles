@@ -1,4 +1,5 @@
 // Copyright 2026 The Chromium Authors
+#include "crFiles/crfiles_icons.h"
 #include "crFiles/sharing/file_share_dialog.h"
 #include "crFiles/single_button_row_layout.h"
 #include "crFiles/crfiles_dialog.h"
@@ -145,7 +146,7 @@ ui::ImageModel QuickShareDeviceAvatar(uint8_t type, int avatar = -1) {
   const gfx::VectorIcon* icon = &vector_icons::kDevicesIcon;
   if (type == 3) icon = &kComputerCustomIcon;
   else if (type == 1 || type == 2 || type == 5) icon = &kHardwareSmartphoneOldIcon;
-  return ui::ImageModel::FromVectorIcon(*icon, ui::kColorSysOnSurface, 54);
+  return FilesIconImage(*icon, ui::kColorSysOnSurface, 54);
 }
 std::u16string QuickShareDeviceType(uint8_t type, uint8_t application = 0) {
   if (application == 1) return u"crFiles";
@@ -577,6 +578,7 @@ class ShareSessionToastImpl : public ShareSessionToast, public views::WidgetObse
         choose_receive_folder_ = destination->AddChildView(views::ImageButton::CreateIconButton(
             base::BindRepeating(&ShareSessionToastImpl::ChooseReceiveFolder, weak_.GetWeakPtr()),
             vector_icons::kFolderFilledIcon, Text(IDS_CRFILES_RECEIVE_DIRECTORY)));
+        SetFilesButtonIcon(choose_receive_folder_, vector_icons::kFolderFilledIcon);
         destination->SetPreferredSize(gfx::Size(336, std::max(receive_path_->GetPreferredSize({}).height(),
             choose_receive_folder_->GetPreferredSize({}).height())));
       }
@@ -853,7 +855,7 @@ class DeviceButton : public views::Button {
   }
   void SetIdentity(ui::ImageModel avatar, std::u16string name) {
     avatar_ = std::move(avatar);
-    image_->SetImageSize(avatar_.IsVectorIcon() ? gfx::Size(54, 54) : gfx::Size(64, 64));
+    image_->SetImageSize(avatar_.IsImage() ? gfx::Size(64, 64) : gfx::Size(54, 54));
     UpdateAvatar();
     label_->SetText(name); SetAccessibleName(name); SetDeviceTooltip(std::move(name));
   }
@@ -898,7 +900,7 @@ class DeviceButton : public views::Button {
     if (GetState() == STATE_HOVERED || GetState() == STATE_PRESSED) {
       flags.setStyle(cc::PaintFlags::kFill_Style);
       flags.setColor(GetColorProvider()->GetColor(ui::kColorSysSurface));
-      if (!avatar_.IsVectorIcon()) canvas->DrawCircle(center, image_->width() / 2.0f, flags);
+      if (avatar_.IsImage()) canvas->DrawCircle(center, image_->width() / 2.0f, flags);
       const auto icon = gfx::CreateVectorIcon(vector_icons::kCloseIcon, 48,
           GetColorProvider()->GetColor(ui::kColorSysError));
       canvas->DrawImageInt(icon, static_cast<int>(center.x()) - 24, static_cast<int>(center.y()) - 24);
@@ -975,7 +977,7 @@ class SharingFoldersView : public views::View {
                 FROM_HERE, base::BindOnce(open, std::move(target)));
           }, open_, folder), std::u16string()));
       button->SetImageModel(views::Button::STATE_NORMAL,
-          ui::ImageModel::FromVectorIcon(vector_icons::kFolderOpenIcon, ui::kColorSysOnSurface, 24));
+          FilesIconImage(vector_icons::kFolderOpenIcon, ui::kColorSysOnSurface, 24));
       button->SetImageCentered(true);
       button->SetMinSize(gfx::Size(40, 40));
       button->SetPreferredSize(gfx::Size(40, 40));

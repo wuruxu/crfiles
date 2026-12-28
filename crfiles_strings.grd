@@ -199,6 +199,14 @@
       <message name="IDS_CRFILES_RENAME_PANE" desc="Shared file panes and local file operations.">Rename pane</message>
       <message name="IDS_CRFILES_PANE_NAME_ERROR" desc="Shared file panes and local file operations.">Enter a shorter name without control characters.</message>
       <message name="IDS_CRFILES_FILE_OPERATION_ERROR" desc="Shared file panes and local file operations.">Some file operations could not be completed. Existing items were not overwritten.</message>
+      <message name="IDS_CRFILES_OPERATIONS" meaning="crFiles IDS_CRFILES_OPERATIONS" desc="Local file operation task list and controls.">File operations</message>
+      <message name="IDS_CRFILES_OPERATIONS_QUEUED" meaning="crFiles IDS_CRFILES_OPERATIONS_QUEUED" desc="Local file operation task list and controls.">Queued</message>
+      <message name="IDS_CRFILES_OPERATIONS_CANCELING" meaning="crFiles IDS_CRFILES_OPERATIONS_CANCELING" desc="Local file operation task list and controls.">Canceling…</message>
+      <message name="IDS_CRFILES_OPERATIONS_RETRY" meaning="crFiles IDS_CRFILES_OPERATIONS_RETRY" desc="Local file operation task list and controls.">Retry</message>
+      <message name="IDS_CRFILES_OPERATIONS_RETRY_ALL" meaning="crFiles IDS_CRFILES_OPERATIONS_RETRY_ALL" desc="Local file operation task list and controls.">Retry failed items</message>
+      <message name="IDS_CRFILES_OPERATIONS_REMAINING" meaning="crFiles IDS_CRFILES_OPERATIONS_REMAINING" desc="Local file operation task list and controls.">Time left</message>
+      <message name="IDS_CRFILES_OPERATIONS_CLEAR" meaning="crFiles IDS_CRFILES_OPERATIONS_CLEAR" desc="Dismiss finished tasks from the file operations panel.">Clear completed</message>
+      <message name="IDS_CRFILES_OPERATIONS_TAG_ERROR" meaning="crFiles IDS_CRFILES_OPERATIONS_TAG_ERROR" desc="Local file operation task list and controls.">Could not update file tags.</message>
       <message name="IDS_CRFILES_HISTORY" desc="File operation history.">History</message>
       <message name="IDS_CRFILES_HISTORY_EMPTY" desc="File operation history.">No file operations yet</message>
       <message name="IDS_CRFILES_HISTORY_MOVE" desc="File operation history.">Move</message>
@@ -284,6 +292,29 @@
       <message name="IDS_CRFILES_SEARCH" desc="Directory search page and background search status.">Search</message>
       <message name="IDS_CRFILES_SEARCH_PATH" desc="Directory search page and background search status.">Search by Path</message>
       <message name="IDS_CRFILES_SEARCH_CONTENT" desc="Directory search page and background search status.">Search by Content</message>
+      <message name="IDS_CRFILES_SEARCH_PATH_HINT" meaning="crFiles search results" desc="Search page controls, preview and search details.">Search files and folders</message>
+      <message name="IDS_CRFILES_SEARCH_CONTENT_HINT" meaning="crFiles search results" desc="Search page controls, preview and search details.">Search file contents</message>
+      <message name="IDS_CRFILES_SEARCH_ADD_FILTER" meaning="crFiles search results" desc="Search page controls, preview and search details.">Add a filter</message>
+      <message name="IDS_CRFILES_SEARCH_KEYWORD" meaning="crFiles search results" desc="Search page controls, preview and search details.">Enter a keyword</message>
+      <message name="IDS_CRFILES_SEARCH_SCOPE" meaning="crFiles search results" desc="Search page controls, preview and search details.">Search scope</message>
+      <message name="IDS_CRFILES_SEARCH_DETAILS" meaning="crFiles search results" desc="Search page controls, preview and search details.">Search details</message>
+      <message name="IDS_CRFILES_SEARCH_PARTIAL" meaning="crFiles search results" desc="Search page controls, preview and search details.">Partial coverage</message>
+      <message name="IDS_CRFILES_SEARCH_READ_FAILURES" meaning="crFiles search results" desc="Search page controls, preview and search details.">Access or read failures</message>
+      <message name="IDS_CRFILES_SEARCH_UNSUPPORTED" meaning="crFiles search results" desc="Search page controls, preview and search details.">Unsupported content</message>
+      <message name="IDS_CRFILES_SEARCH_INCOMPLETE" meaning="crFiles search results" desc="Search page controls, preview and search details.">Incomplete scans</message>
+      <message name="IDS_CRFILES_SEARCH_EXCLUDED" meaning="crFiles search results" desc="Search page controls, preview and search details.">Excluded paths</message>
+      <message name="IDS_CRFILES_SEARCH_OCCURRENCES" meaning="crFiles search results" desc="Search page controls, preview and search details.">View matches</message>
+      <message name="IDS_CRFILES_SEARCH_LESS" meaning="crFiles search results" desc="Search page controls, preview and search details.">Show less</message>
+      <message name="IDS_CRFILES_SEARCH_STALE" meaning="crFiles search results" desc="Search page controls, preview and search details.">Unable to verify matches. Refresh the search.</message>
+      <message name="IDS_CRFILES_SEARCH_RESULTS" meaning="crFiles search results" desc="Number of matching files. [ICU Syntax]">{0, plural, one {# result} other {# results}}</message>
+      <message name="IDS_CRFILES_SEARCH_EMPTY_PREVIEW" meaning="crFiles search preview" desc="Search state, document matches and navigation.">No matches to preview</message>
+      <message name="IDS_CRFILES_SEARCH_LOADING_PREVIEW" meaning="crFiles search preview" desc="Search state, document matches and navigation.">Loading matches…</message>
+      <message name="IDS_CRFILES_SEARCH_NEXT_MATCH" meaning="crFiles search preview" desc="Search state, document matches and navigation.">Next match</message>
+      <message name="IDS_CRFILES_SEARCH_PREVIOUS_MATCH" meaning="crFiles search preview" desc="Search state, document matches and navigation.">Previous match</message>
+      <message name="IDS_CRFILES_SEARCH_NEXT_PAGE" meaning="crFiles search preview" desc="Search state, document matches and navigation.">Next page of matches</message>
+      <message name="IDS_CRFILES_SEARCH_PREVIOUS_PAGE" meaning="crFiles search preview" desc="Search state, document matches and navigation.">Previous page of matches</message>
+      <message name="IDS_CRFILES_SEARCH_OVERSIZED" meaning="crFiles search preview" desc="Search state, document matches and navigation.">Files over the size limit</message>
+      <message name="IDS_CRFILES_SEARCH_PREVIOUS_RESULTS" meaning="crFiles search preview" desc="Search state, document matches and navigation.">Showing previous results</message>
       <message name="IDS_CRFILES_SEARCH_PLACEHOLDER" desc="Directory search page and background search status.">Search here; type .pdf or .txt followed by Space to filter</message>
       <message name="IDS_CRFILES_SEARCH_PAUSE" desc="Directory search page and background search status.">Pause</message>
       <message name="IDS_CRFILES_SEARCH_RESUME" desc="Directory search page and background search status.">Resume</message>
@@ -299,6 +330,8 @@
       <message name="IDS_CRFILES_SEARCH_SKIPPED" desc="Directory search page and background search status.">skipped or partially searched</message>
       <message name="IDS_CRFILES_SEARCH_OPEN_FOLDER" desc="Directory search page and background search status.">Open containing folder</message>
       <message name="IDS_CRFILES_SEARCH_HIDDEN" desc="Checkbox in the search filter menu to include hidden files and folders.">Hidden File</message>
+      <message name="IDS_CRFILES_SEARCH_SLIDE" desc="Slide containing the matching text in a presentation." meaning="crFiles search slide">Slide <ph name="NUMBER">$1<ex>3</ex></ph></message>
+      <message name="IDS_CRFILES_SEARCH_SLIDE_NOTES" desc="Speaker notes containing the matching text in a presentation." meaning="crFiles search notes">Notes for slide <ph name="NUMBER">$1<ex>3</ex></ph></message>
       <message name="IDS_CRFILES_HOVER_IMAGE_PREVIEW" desc="General settings checkbox for image and Office document previews when hovering over file entries.">Preview images and documents on hover</message>
       <message name="IDS_CRFILES_INTERFACE" desc="Interface settings for breadcrumb navigation appearance.">Interface</message>
       <message name="IDS_CRFILES_ENABLE_SYSTEM_TRAY" desc="Checkbox enabling the native system tray on macOS and Windows.">Enable system tray</message>
@@ -308,6 +341,10 @@
       <message name="IDS_CRFILES_SPLIT_SELECTION_FLOW" desc="Interface settings for the selected split pane appearance.">Flowing light border</message>
       <message name="IDS_CRFILES_SPLIT_SELECTION_CORNERS" desc="Interface settings for the selected split pane appearance.">Corner scan</message>
       <message name="IDS_CRFILES_SPLIT_SELECTION_TOP_BAR" desc="Interface settings for the selected split pane appearance.">Top indicator with subtle border</message>
+      <message name="IDS_CRFILES_ICON_STYLE" meaning="crFiles icon style" desc="File manager icon style setting">Icon style</message>
+      <message name="IDS_CRFILES_ICON_STYLE_MINIMAL" meaning="crFiles icon style" desc="File manager icon style setting">Minimal</message>
+      <message name="IDS_CRFILES_ICON_STYLE_SPECTRUM" meaning="crFiles icon style" desc="File manager icon style setting">Spectrum</message>
+      <message name="IDS_CRFILES_ICON_STYLE_CLASSIC" meaning="crFiles icon style" desc="File manager icon style setting">Classic</message>
       <message name="IDS_CRFILES_NAVIGATION_STYLE" desc="Interface settings for breadcrumb navigation appearance.">Navigation bar style</message>
       <message name="IDS_CRFILES_NAVIGATION_MINIMAL" desc="Interface settings for breadcrumb navigation appearance.">Minimal path</message>
       <message name="IDS_CRFILES_NAVIGATION_UNDERLINE" desc="Interface settings for breadcrumb navigation appearance.">Underlined path</message>
@@ -470,18 +507,45 @@
       <message name="IDS_CRFILES_SYNC_DEVICE_ERROR" desc="Specific cause of a failure to start or prepare synchronization.">This device is no longer available for sync. Select it again when it appears.</message>
       <message name="IDS_CRFILES_SYNC_REQUEST_ERROR" desc="Specific cause of a failure to start or prepare synchronization.">Could not start this sync request. Check existing sync relationships and try again.</message>
       <message name="IDS_CRFILES_SYNC_LIMIT_ERROR" desc="Specific cause of a failure to start or prepare synchronization.">The sync relationship or pending request limit has been reached.</message>
+      <message name="IDS_CRFILES_REMOTE_SEARCHING" desc="Network browser" meaning="crFiles WebDAV">Searching for servers…</message>
+      <message name="IDS_CRFILES_REMOTE_EMPTY" desc="Network browser" meaning="crFiles WebDAV">No servers found. Enter a webdavs:// or smb:// address.</message>
+      <message name="IDS_CRFILES_REMOTE_ADDRESS" desc="Network browser" meaning="crFiles WebDAV">Enter a valid webdavs:// or smb:// address.</message>
+      <message name="IDS_CRFILES_DAV_STREAM" desc="Play remote media" meaning="crFiles WebDAV">Stream in browser</message>
+      <message name="IDS_CRFILES_DAV_USER" desc="Network browser" meaning="crFiles WebDAV">Username</message>
+      <message name="IDS_CRFILES_DAV_AUTH" desc="Network browser" meaning="crFiles WebDAV">Check your WebDAV username and password.</message>
+      <message name="IDS_CRFILES_DAV_CERTIFICATE" desc="Network browser" meaning="crFiles WebDAV">Could not verify the server certificate. Check the address and certificate.</message>
+      <message name="IDS_CRFILES_DAV_CHANGED" desc="Network browser" meaning="crFiles WebDAV">The remote item changed. Refresh and try again.</message>
+      <message name="IDS_CRFILES_DAV_LOCKED" desc="Network browser" meaning="crFiles WebDAV">The remote item is locked.</message>
+      <message name="IDS_CRFILES_DAV_FORBIDDEN" desc="Network browser" meaning="crFiles WebDAV">The server denied this operation.</message>
+      <message name="IDS_CRFILES_DAV_REMEMBER" desc="Network browser" meaning="crFiles WebDAV">Remember password</message>
+      <message name="IDS_CRFILES_DAV_STORE_ERROR" desc="Network browser" meaning="crFiles WebDAV">Could not update the saved password.</message>
       <message name="IDS_CRFILES_NETWORK" desc="SMB network browser.">Network</message>
       <message name="IDS_CRFILES_NETWORK_SERVER" desc="SMB network browser.">Server or smb://server/share</message>
+      <message name="IDS_CRFILES_NETWORK_NO_SPACE" meaning="crFiles network NO_SPACE" desc="Remote file browsing and transfer controls.">Not enough space on the destination.</message>
+      <message name="IDS_CRFILES_NETWORK_MISSING" meaning="crFiles network MISSING" desc="Remote file browsing and transfer controls.">The remote item no longer exists.</message>
+      <message name="IDS_CRFILES_NETWORK_SHARE_MISSING" meaning="crFiles network SHARE_MISSING" desc="Remote file browsing and transfer controls.">The network share was not found.</message>
+      <message name="IDS_CRFILES_NETWORK_PAUSING" meaning="crFiles network PAUSING" desc="Remote file browsing and transfer controls.">Pausing…</message>
+      <message name="IDS_CRFILES_NETWORK_SAVE_LOCATION" meaning="crFiles network SAVE_LOCATION" desc="Remote file browsing and transfer controls.">Save network location</message>
+      <message name="IDS_CRFILES_NETWORK_FORGET" meaning="crFiles network FORGET" desc="Remote file browsing and transfer controls.">Remove saved location</message>
+      <message name="IDS_CRFILES_NETWORK_PREVIEW" meaning="crFiles network PREVIEW" desc="Remote file browsing and transfer controls.">Preview</message>
+      <message name="IDS_CRFILES_NETWORK_QUICK_LIMIT" meaning="crFiles network QUICK_LIMIT" desc="Remote file browsing and transfer controls.">Quick preview supports files up to 64 MiB.</message>
       <message name="IDS_CRFILES_NETWORK_CONNECT" desc="SMB network browser.">Connect</message>
       <message name="IDS_CRFILES_NETWORK_CONNECTING" desc="SMB connection status while signing in.">Connecting…</message>
       <message name="IDS_CRFILES_NETWORK_USER" desc="SMB network browser.">Username (blank for guest)</message>
       <message name="IDS_CRFILES_NETWORK_PASSWORD" desc="SMB network browser.">Password</message>
+      <message name="IDS_CRFILES_NETWORK_SHOW_PASSWORD" meaning="crFiles remote sign-in" desc="Show the password in the network sign-in form.">Show password</message>
+      <message name="IDS_CRFILES_NETWORK_HIDE_PASSWORD" meaning="crFiles remote sign-in" desc="Mask the password in the network sign-in form.">Hide password</message>
+      <message name="IDS_CRFILES_NETWORK_ADVANCED" meaning="crFiles remote sign-in" desc="Expand or collapse additional network sign-in fields.">Advanced options</message>
       <message name="IDS_CRFILES_NETWORK_DOMAIN" desc="SMB network browser.">Domain (optional)</message>
       <message name="IDS_CRFILES_NETWORK_AUTH_ERROR" desc="SMB network browser.">Sign-in failed. Check your username, password and domain.</message>
       <message name="IDS_CRFILES_NETWORK_ADDRESS_ERROR" desc="SMB network browser.">Enter a server address or smb://server/share.</message>
       <message name="IDS_CRFILES_NETWORK_TOO_LARGE" desc="SMB network browser.">The operation exceeds the supported limit: 2 GB per file, 100,000 entries, or the maximum path length.</message>
       <message name="IDS_CRFILES_NETWORK_SAVE_ERROR" desc="SMB network browser.">Could not save the file. Check free space and folder permissions.</message>
       <message name="IDS_CRFILES_NETWORK_ERROR" desc="SMB network browser.">Could not access this share. Check the address, permissions and network connection.</message>
+      <message name="IDS_CRFILES_WORKER_START_ERROR" meaning="crFiles browser" desc="File browser status.">Could not start the network service.</message>
+      <message name="IDS_CRFILES_NETWORK_TIMEOUT" meaning="crFiles browser" desc="File browser status.">Connection timed out.</message>
+      <message name="IDS_CRFILES_NETWORK_INTERRUPTED" meaning="crFiles browser" desc="File browser status.">The network connection was interrupted.</message>
+      <message name="IDS_CRFILES_SEARCH_NO_MATCHES" meaning="crFiles browser" desc="File browser status.">No matching files.</message>
       <message name="IDS_CRFILES_NETWORK_DISCONNECTED" desc="SMB network browser.">The network worker stopped or timed out. Connect again to retry.</message>
       <message name="IDS_CRFILES_NETWORK_SEARCHING" desc="SMB network browser.">Searching for SMB servers…</message>
       <message name="IDS_CRFILES_NETWORK_NO_SERVERS" desc="SMB network browser.">No SMB servers found. You can enter a server address to connect.</message>
@@ -538,7 +602,34 @@
       <message name="IDS_CRFILES_TAB_NEW_RIGHT" meaning="crFiles tab strip TAB_NEW_RIGHT" desc="File manager tab strip">New tab to the right</message>
       <message name="IDS_CRFILES_TAB_NEW_LEFT" meaning="crFiles tab strip TAB_NEW_LEFT" desc="File manager tab strip">New tab to the left</message>
       <message name="IDS_CRFILES_TAB_CLOSE_RIGHT" meaning="crFiles tab strip TAB_CLOSE_RIGHT" desc="File manager tab strip">Close tabs to the right</message>
-      <message name="IDS_CRFILES_INFO_OPEN_FOLDER" meaning="crFiles tab strip INFO_OPEN_FOLDER" desc="File manager tab strip">Open containing folder</message>
+      <message name="IDS_CRFILES_TAB_PREVIEW_ITEMS" meaning="crFiles tab preview item count" desc="Number of directory entries shown by the current view filters. [ICU Syntax]">{0, plural, one {# item} other {# items}}</message>
+      <message name="IDS_CRFILES_ACTION_REQUIRED" meaning="crFiles file browser actions" desc="Search, operation center and network browser controls.">Needs attention</message>
+      <message name="IDS_CRFILES_APPLY_REMAINING" meaning="crFiles file browser actions" desc="Search, operation center and network browser controls.">Apply to remaining conflicts</message>
+      <message name="IDS_CRFILES_CLEAR_INDEX" meaning="crFiles file browser actions" desc="Search, operation center and network browser controls.">Disable and clear this folder’s index</message>
+      <message name="IDS_CRFILES_COMPLETED" meaning="crFiles file browser actions" desc="Search, operation center and network browser controls.">Completed</message>
+      <message name="IDS_CRFILES_CONTENT_SKIPPED" meaning="crFiles file browser actions" desc="Search, operation center and network browser controls.">Unreadable, unsupported or incomplete</message>
+      <message name="IDS_CRFILES_DISCOVERED" meaning="crFiles file browser actions" desc="Search, operation center and network browser controls.">Discovered on this network</message>
+      <message name="IDS_CRFILES_EDIT_LOCATION" meaning="crFiles file browser actions" desc="Search, operation center and network browser controls.">Edit network location</message>
+      <message name="IDS_CRFILES_FORGET_PASSWORD" meaning="crFiles file browser actions" desc="Search, operation center and network browser controls.">Remove saved password</message>
+      <message name="IDS_CRFILES_GROUP_FOLDER" meaning="crFiles file browser actions" desc="Search, operation center and network browser controls.">Group by folder</message>
+      <message name="IDS_CRFILES_GROUP_TYPE" meaning="crFiles file browser actions" desc="Search, operation center and network browser controls.">Group by type</message>
+      <message name="IDS_CRFILES_INDEX_FILTERED" meaning="crFiles file browser actions" desc="Search, operation center and network browser controls.">Excluded by index</message>
+      <message name="IDS_CRFILES_INDEX_FOLDER" meaning="crFiles file browser actions" desc="Search, operation center and network browser controls.">Index this folder during content searches</message>
+      <message name="IDS_CRFILES_IN_PROGRESS" meaning="crFiles file browser actions" desc="Search, operation center and network browser controls.">In progress</message>
+      <message name="IDS_CRFILES_KEEP_BOTH" meaning="crFiles file browser actions" desc="Search, operation center and network browser controls.">Keep both</message>
+      <message name="IDS_CRFILES_LINE" meaning="crFiles file browser actions" desc="Search, operation center and network browser controls.">Line</message>
+      <message name="IDS_CRFILES_NOT_DISCOVERED" meaning="crFiles file browser actions" desc="Search, operation center and network browser controls.">Not discovered</message>
+      <message name="IDS_CRFILES_PAGE" meaning="crFiles file browser actions" desc="Search, operation center and network browser controls.">Page</message>
+      <message name="IDS_CRFILES_PATH_SKIPPED" meaning="crFiles file browser actions" desc="Search, operation center and network browser controls.">Links, special files or inaccessible paths</message>
+      <message name="IDS_CRFILES_PAUSE_ALL" meaning="crFiles file browser actions" desc="Search, operation center and network browser controls.">Pause all</message>
+      <message name="IDS_CRFILES_RELEVANCE" meaning="crFiles file browser actions" desc="Search, operation center and network browser controls.">Relevance</message>
+      <message name="IDS_CRFILES_RESUME_ALL" meaning="crFiles file browser actions" desc="Search, operation center and network browser controls.">Resume all</message>
+      <message name="IDS_CRFILES_SAVED_LOCATIONS" meaning="crFiles file browser actions" desc="Search, operation center and network browser controls.">Saved locations</message>
+      <message name="IDS_CRFILES_UNGROUPED" meaning="crFiles file browser actions" desc="Search, operation center and network browser controls.">No grouping</message>
+      <message name="IDS_CRFILES_INDEX_REUSED_FOLDERS" meaning="crFiles file browser actions" desc="Search, operation center and network browser controls.">Reused folder listings</message>
+      <message name="IDS_CRFILES_INDEX_REUSED_DOCUMENTS" meaning="crFiles file browser actions" desc="Search, operation center and network browser controls.">Documents searched in memory</message>
+      <message name="IDS_CRFILES_INDEX_UPDATED" meaning="crFiles file browser actions" desc="Search, operation center and network browser controls.">Index entries updated</message>
+      <message name="IDS_CRFILES_INDEX_FALLBACK" meaning="crFiles file browser actions" desc="Search, operation center and network browser controls.">Some files required a full scan</message>
 </messages>
   </release>
 </grit>

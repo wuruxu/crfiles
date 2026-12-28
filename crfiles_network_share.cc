@@ -16,7 +16,7 @@
 #include "base/timer/timer.h"
 namespace crfiles {
 namespace {
-using Error = mojom::SmbError;
+using Error = mojom::RemoteError;
 using Target = ShareService::RemoteReceiveTarget;
 struct DeliveryState {
   std::atomic<bool> canceled{false};
@@ -26,7 +26,7 @@ struct DeliveryState {
 };
 class Delivery {
  public:
-  Delivery(const SmbCredentials& credentials, std::shared_ptr<DeliveryState> state)
+  Delivery(const RemoteCredentials& credentials, std::shared_ptr<DeliveryState> state)
       : credentials_(credentials), state_(std::move(state)) {}
   Error Run(std::string relative, base::File file, bool directory, bool probe) {
     file_ = std::move(file); probe_ = probe;
@@ -47,7 +47,7 @@ class Delivery {
       target_ = std::move(path); directory_ = directory;
       if (!directory && !file_.IsValid()) return Error::kLocalFile;
     }
-    if (!connection_.Start(base::BindOnce(&Delivery::Finish, weak_.GetWeakPtr(), Error::kFailed))) return Error::kFailed;
+    if (IsWebDavServer(credentials_.location.server) || !connection_.Start(base::BindOnce(&Delivery::Finish, weak_.GetWeakPtr(), Error::kFailed), credentials_.location.server)) return Error::kFailed;
     activity_ = base::TimeTicks::Now();
     timer_.Start(FROM_HERE, base::Milliseconds(100), this, &Delivery::CheckActivity);
     const auto& c = credentials_;
@@ -61,10 +61,10 @@ class Delivery {
   void CheckActivity() {
     if (state_->canceled || base::TimeTicks::Now() - activity_ > base::Seconds(45)) Finish(Error::kFailed);
   }
-  void Connected(mojom::SmbListingPtr listing) {
+  void Connected(mojom::RemoteListingPtr listing) {
     // Authentication failure is not evidence that the destination is read-only.
-    if (listing->error != Error::kOk) { Finish(Error::kFailed); return; }
-    if (listing->write_access == mojom::SmbWriteAccess::kReadOnly) { Finish(Error::kAccessDenied); return; }
+    if (listing->error != Error::kOk) { Finish(listing->error); return; }
+    if (listing->write_access == mojom::RemoteWriteAccess::kReadOnly) { Finish(Error::kReadOnly); return; }
     activity_ = base::TimeTicks::Now();
     if (probe_) {
       connection_.service()->CheckWritable(credentials_.location.share, credentials_.location.path,
@@ -76,10 +76,10 @@ class Delivery {
     activity_ = base::TimeTicks::Now();
     if (next_directory_ < directories_.size()) {
       connection_.service()->Mutate(credentials_.location.share, directories_[next_directory_++],
-          mojom::SmbMutation::kEnsureDirectory, {}, base::BindOnce(&Delivery::DirectoryCreated, weak_.GetWeakPtr()));
+          mojom::RemoteMutation::kEnsureDirectory, {}, base::BindOnce(&Delivery::DirectoryCreated, weak_.GetWeakPtr()));
     } else if (directory_) Finish(Error::kOk);
     else connection_.service()->Upload(credentials_.location.share, target_, std::move(file_),
-        mojom::SmbTransferPurpose::kNearbyReceive, connection_.ObserveTransfer(
+        mojom::RemoteTransferPurpose::kNearbyReceive, connection_.ObserveTransfer(
             base::BindRepeating(&Delivery::UploadProgress, weak_.GetWeakPtr())),
         base::BindOnce(&Delivery::Finish, weak_.GetWeakPtr()));
   }
@@ -92,9 +92,9 @@ class Delivery {
     activity_ = base::TimeTicks::Now();
   }
   void Finish(Error error) { error_ = error; loop_.Quit(); }
-  const SmbCredentials& credentials_;
+  const RemoteCredentials& credentials_;
   std::shared_ptr<DeliveryState> state_;
-  SmbConnection connection_;
+  RemoteConnection connection_;
   base::RunLoop loop_{base::RunLoop::Type::kNestableTasksAllowed};
   base::RepeatingTimer timer_;
   base::TimeTicks activity_;
@@ -106,7 +106,7 @@ class Delivery {
   Error error_ = Error::kFailed;
   base::WeakPtrFactory<Delivery> weak_{this};
 };
-Error Deliver(const SmbCredentials& credentials, std::string relative, base::File source, bool directory, bool probe,
+Error Deliver(const RemoteCredentials& credentials, std::string relative, base::File source, bool directory, bool probe,
               base::RepeatingCallback<bool()> canceled, base::RepeatingCallback<void(uint64_t)> progress) {
   if (canceled && canceled.Run()) return Error::kFailed;
   // The receive worker stays responsible for TLS and heartbeat messages. Mojo
@@ -116,7 +116,7 @@ Error Deliver(const SmbCredentials& credentials, std::string relative, base::Fil
   if (!io.StartWithOptions(std::move(options))) return Error::kFailed;
   auto state = std::make_shared<DeliveryState>();
   if (!io.task_runner()->PostTask(FROM_HERE, base::BindOnce(
-      [](SmbCredentials c, std::string relative, base::File source, bool directory, bool probe,
+      [](RemoteCredentials c, std::string relative, base::File source, bool directory, bool probe,
          std::shared_ptr<DeliveryState> state) {
         Delivery delivery(c, state);
         state->error = delivery.Run(std::move(relative), std::move(source), directory, probe);
@@ -131,19 +131,19 @@ Error Deliver(const SmbCredentials& credentials, std::string relative, base::Fil
 }
 class NetworkReceiveTarget : public Target {
  public:
-  explicit NetworkReceiveTarget(SmbCredentials credentials) : credentials_(std::move(credentials)) {}
+  explicit NetworkReceiveTarget(RemoteCredentials credentials) : credentials_(std::move(credentials)) {}
   uint64_t MaximumFileSize() const override { return kSmbNearbyFileLimit; }
   Result Store(const std::string& relative, base::File source, bool directory,
                base::RepeatingCallback<bool()> canceled, base::RepeatingCallback<void(uint64_t)> progress) override {
     const auto result = Deliver(credentials_, relative, std::move(source), directory, false, std::move(canceled), std::move(progress));
-    return result == Error::kOk ? Result::kOk : result == Error::kAccessDenied ? Result::kReadOnly :
+    return result == Error::kOk ? Result::kOk : (result == Error::kReadOnly || result == Error::kForbidden) ? Result::kReadOnly :
         result == Error::kAlreadyExists ? Result::kExists : Result::kFailed;
   }
  private:
-  const SmbCredentials credentials_;
+  const RemoteCredentials credentials_;
 };
 }
-mojom::SmbError CheckNetworkShareWritable(SmbCredentials credentials, base::FilePath cache_directory,
+mojom::RemoteError CheckNetworkShareWritable(RemoteCredentials credentials, base::FilePath cache_directory,
     base::RepeatingCallback<bool()> canceled) {
   const auto result = Deliver(credentials, {}, {}, false, true, canceled, {});
   if (result != Error::kOk) return result;
@@ -156,7 +156,7 @@ mojom::SmbError CheckNetworkShareWritable(SmbCredentials credentials, base::File
 #endif
   return Error::kOk;
 }
-std::shared_ptr<ShareService::RemoteReceiveTarget> CreateNetworkReceiveTarget(SmbCredentials credentials) {
+std::shared_ptr<ShareService::RemoteReceiveTarget> CreateNetworkReceiveTarget(RemoteCredentials credentials) {
   return std::make_shared<NetworkReceiveTarget>(std::move(credentials));
 }
 }

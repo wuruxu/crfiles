@@ -2,29 +2,31 @@
 #ifndef CRFILES_NETWORK_TRANSFER_H_
 #define CRFILES_NETWORK_TRANSFER_H_
 #include "crFiles/crfiles_network.h"
-namespace views { class Widget; }
+namespace ui { class ClipboardFormatType; class OSExchangeData; }
 namespace crfiles {
 struct NetworkClipboard {
-  SmbCredentials credentials;
-  std::vector<mojom::SmbEntryPtr> entries;
+  RemoteCredentials credentials;
+  std::vector<mojom::RemoteEntryPtr> entries;
 };
+ui::ClipboardFormatType RemoteDragFormat();
+std::shared_ptr<const NetworkClipboard> ReadRemoteDrag(const ui::OSExchangeData& data);
 // Credentials stay in this process; the system clipboard contains URLs only.
-void CopyNetworkFiles(SmbCredentials credentials, std::vector<mojom::SmbEntryPtr> entries);
+void CopyNetworkFiles(RemoteCredentials credentials, std::vector<mojom::RemoteEntryPtr> entries);
 std::shared_ptr<const NetworkClipboard> NetworkFileClipboard();
 void ReadLocalFileClipboard(base::OnceCallback<void(std::vector<base::FilePath>)> callback);
-// A modal, cancelable job owns independent SMB workers. Missing destination
+// A task center job owns independent protocol workers. Missing destination
 // credentials mean a local destination. Sources are always retained.
-void CopyNetworkSelection(views::Widget* parent,
+void CopyNetworkSelection(FileOperationManager& operations,
     std::shared_ptr<const NetworkClipboard> remote_source,
     std::vector<base::FilePath> local_sources,
-    std::optional<SmbCredentials> remote_destination,
+    std::optional<RemoteCredentials> remote_destination,
     base::FilePath local_destination, base::OnceClosure changed);
 // Conservative identity checks: aliases and different credentials use copying.
-bool CanMoveNetworkSelection(const NetworkClipboard& source, const SmbCredentials& destination);
-bool ValidNetworkTransferDestination(const NetworkClipboard& source, const SmbCredentials& destination);
+bool CanMoveNetworkSelection(const NetworkClipboard& source, const RemoteCredentials& destination);
+bool ValidNetworkTransferDestination(const NetworkClipboard& source, const RemoteCredentials& destination);
 // Same-share rename only. A failure never falls back to copying and deleting.
-void MoveNetworkSelection(views::Widget* parent,
-    std::shared_ptr<const NetworkClipboard> source, SmbCredentials destination,
+void MoveNetworkSelection(FileOperationManager& operations,
+    std::shared_ptr<const NetworkClipboard> source, RemoteCredentials destination,
     base::OnceClosure changed);
 }
 #endif

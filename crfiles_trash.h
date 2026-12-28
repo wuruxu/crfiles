@@ -8,8 +8,8 @@ namespace crfiles {
 base::FilePath TrashRoot();
 // Blocking operations; callers must run on a file worker.
 bool TrashHasItems();
-bool MoveToTrash(const base::FilePath& path);
-bool RestoreFromTrash(const base::FilePath& path);
+bool MoveToTrash(const base::FilePath& path, bool& tags_failed);
+bool RestoreFromTrash(const base::FilePath& path, base::FilePath& restored, bool& tags_failed);
 // Permanently delete crFiles-owned trash entries under the shared trash lock.
 bool EmptyTrash();
 }

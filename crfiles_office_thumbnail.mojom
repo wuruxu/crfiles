@@ -14,5 +14,6 @@ enum DocumentKind { kOoxml, kMarkdown };
 enum PreviewStatus { kUnavailable, kRetry, kPartial, kEmbedded, kRendered };
 
 interface OfficePreview {
-  Render(mojo_base.mojom.ReadOnlyFile file, DocumentKind kind, uint32 edge) => (PreviewStatus status, OfficeBitmap? bitmap);
+  Render(mojo_base.mojom.ReadOnlyFile file, DocumentKind kind, uint32 edge,
+         handle<message_pipe> cancellation) => (PreviewStatus status, OfficeBitmap? bitmap);
 };

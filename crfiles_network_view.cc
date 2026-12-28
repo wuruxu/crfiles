@@ -1,9 +1,20 @@
 // Copyright 2026 The Chromium Authors
+#include "crFiles/crfiles_icons.h"
+#include "crFiles/crfiles_theme.h"
+#include "crFiles/browser/file_state.h"
 #include "crFiles/crfiles_network.h"
+#include "crFiles/browser/directory_model.h"
+#include "crFiles/browser/file_navigation.h"
+#include "crFiles/ui/scroll/animated_scroll_view.h"
+#include "crFiles/crfiles_tab_preview.h"
 #include "crFiles/crfiles_network_transfer.h"
+#include "crFiles/network/credentials.h"
+#include "crFiles/network/remote_connection_bubble.h"
+#include "crFiles/operations/file_operation_manager.h"
 #include "crFiles/crfiles_dialog.h"
 #include "crFiles/crfiles_file_icons.h"
 #include <algorithm>
+#include <atomic>
 #include <limits>
 #include <memory>
 #include <set>
@@ -20,6 +31,7 @@
 #include "chrome/app/vector_icons/vector_icons.h"
 #include "ui/base/clipboard/scoped_clipboard_writer.h"
 #include "ui/base/clipboard/clipboard.h"
+#include "ui/base/clipboard/file_info.h"
 #include "ui/base/clipboard/clipboard_format_type.h"
 #include "ui/base/dragdrop/drag_drop_types.h"
 #include "ui/base/dragdrop/drop_target_event.h"
@@ -57,12 +69,11 @@
 #include "ui/gfx/canvas.h"
 #include "ui/gfx/font_list.h"
 #include "ui/gfx/image/image_skia.h"
+#include "ui/gfx/image/image_skia_rep.h"
 #include "ui/events/event.h"
 #include "ui/events/event_handler.h"
 #include "ui/views/background.h"
 #include "ui/views/border.h"
-#include "ui/views/bubble/bubble_dialog_delegate_view.h"
-#include "ui/views/bubble/bubble_frame_view.h"
 #include "ui/views/controls/button/label_button.h"
 #include "ui/views/controls/label.h"
 #include "ui/views/controls/menu/menu_runner.h"
@@ -70,21 +81,55 @@
 #include "ui/views/drag_controller.h"
 #include "ui/views/controls/scroll_view.h"
 #include "ui/views/controls/textfield/textfield.h"
-#include "ui/views/controls/textfield/textfield_controller.h"
 #include "ui/views/layout/box_layout.h"
 #include "ui/views/focus/focus_manager.h"
 #include "ui/views/view.h"
 #include "ui/views/view_utils.h"
 #include "ui/views/widget/widget.h"
 #include "ui/views/widget/widget_observer.h"
+#include "ui/views/window/dialog_delegate.h"
+
+#include "base/containers/lru_cache.h"
+#include "base/process/launch.h"
+#include "crFiles/crfiles_image_preview.h"
+#include "crFiles/crfiles_office_thumbnail.h"
+#include "ui/views/controls/image_view.h"
+#include "crFiles/browser/thumbnail_scheduler.h"
+#include "crFiles/network/media_stream.h"
+#include "url/gurl.h"
+#if BUILDFLAG(IS_WIN)
+#include <windows.h>
+#include <shellapi.h>
+#elif BUILDFLAG(IS_MAC)
+#include "crFiles/crfiles_mac.h"
+#endif
 
 namespace crfiles {
 namespace {
 std::u16string Text(int id) { return l10n_util::GetStringUTF16(id); }
-using Error = mojom::SmbError;
-using Mutation = mojom::SmbMutation;
-constexpr size_t kRowsPerPage = 512;
-enum class ConnectionMessageKind { kInfo, kProgress, kError };
+using Error = mojom::RemoteError;
+using Mutation = mojom::RemoteMutation;
+// Alias immutable Mojo entries to their batch allocation. No deep copies
+// while sorting, filtering, painting or comparing two directory snapshots.
+void AppendBatch(RemoteRows& target, std::vector<mojom::RemoteEntryPtr> entries) {
+  auto batch = ShareDirectoryData(std::move(entries));
+  for (const auto& entry : *batch) target.emplace_back(batch, entry.get());
+}
+
+struct SortKey {
+  std::u16string name, initials, type;
+};
+using Keys = std::shared_ptr<const SortKey>;
+struct RemoteSnapshot {
+  RemoteRows rows;
+  DirectoryIndex<std::string> positions;
+  SelectionSummary totals;
+  std::vector<Keys> names;
+  int mode = 0;
+  bool unchanged = false;
+};
+using Snapshot = std::shared_ptr<const RemoteSnapshot>;
+
 // Only an opaque, per-drag token crosses the OS drag service. Credentials and
 // source refresh callbacks remain in this process and expire when dragging ends.
 struct NetworkDragState {
@@ -94,7 +139,7 @@ struct NetworkDragState {
 };
 NetworkDragState& NetworkDrag() { static base::NoDestructor<NetworkDragState> state; return *state; }
 ui::ClipboardFormatType NetworkDragFormat() {
-  return ui::ClipboardFormatType::CustomPlatformType("application/x-crfiles-smb-selection");
+  return ui::ClipboardFormatType::CustomPlatformType("application/x-crfiles-remote-selection");
 }
 bool MatchesNetworkDrag(const ui::OSExchangeData& data) {
   const auto& drag = NetworkDrag();
@@ -125,7 +170,7 @@ constexpr std::array kNetworkSortLabels = {IDS_CRFILES_SORT_A_Z, IDS_CRFILES_SOR
     IDS_CRFILES_LAST_MODIFIED, IDS_CRFILES_FIRST_MODIFIED, IDS_CRFILES_SIZE, IDS_CRFILES_TYPE,
     IDS_CRFILES_SORT_SIZE_ASCENDING, IDS_CRFILES_SORT_TYPE_DESCENDING,
     IDS_CRFILES_SORT_CREATED_ASCENDING, IDS_CRFILES_SORT_CREATED_DESCENDING};
-std::u16string EntryType(const mojom::SmbEntry& entry) {
+std::u16string EntryType(const mojom::RemoteEntry& entry) {
   if (entry.directory) return Text(IDS_CRFILES_FOLDER);
   auto extension = base::FilePath::FromUTF8Unsafe(entry.name).FinalExtension();
   if (!extension.empty()) extension.erase(0, 1);
@@ -133,16 +178,119 @@ std::u16string EntryType(const mojom::SmbEntry& entry) {
   if (!net::GetWellKnownMimeTypeFromExtension(extension, &mime)) mime = "application/octet-stream";
   return base::UTF8ToUTF16(mime);
 }
-int ErrorText(Error error) {
-  switch (error) {
-    case Error::kAccessDenied: return IDS_CRFILES_NETWORK_AUTH_ERROR;
-    case Error::kInvalidAddress: return IDS_CRFILES_NETWORK_ADDRESS_ERROR;
-    case Error::kTooLarge: return IDS_CRFILES_NETWORK_TREE_LIMIT;
-    case Error::kLocalFile: return IDS_CRFILES_NETWORK_SAVE_ERROR;
-    case Error::kAlreadyExists: return IDS_CRFILES_NETWORK_EXISTS;
-    default: return IDS_CRFILES_NETWORK_ERROR;
+using Rows = std::shared_ptr<const RemoteRows>;
+Snapshot SortRemote(Rows batch, Snapshot before, int sort, bool hidden, std::shared_ptr<std::atomic_bool> canceled) {
+  if (!batch || *canceled) return {};
+  const auto& entries = *batch;
+  struct Key {
+    size_t index;
+    Keys fields;
+  };
+  // Polls normally have the same membership. Avoid sorting, building
+  // pinyin keys and allocating a new index in that case.
+  if (before && before->mode == sort) {
+    size_t matched = 0;
+    bool same = true;
+    for (const auto& item : entries) {
+      if (!hidden && item->name.starts_with('.')) continue;
+      if (*canceled) return {};
+      auto old = before->positions.Find(item->name);
+      if (!old || *before->rows[*old] != *item) { same = false; break; }
+      ++matched;
+    }
+    if (same && matched == before->rows.size()) return before;
   }
+  std::vector<Key> keys;
+  keys.reserve(entries.size());
+  for (size_t i = 0; i < entries.size(); ++i) {
+    const auto& entry = *entries[i];
+    if (!hidden && entry.name.starts_with('.')) continue;
+    if (*canceled) return {};
+    const bool type = (sort == 5 || sort == 7) && !entry.directory;
+    if (before) {
+      const auto old = before->positions.Find(entry.name);
+      if (old && (!type || !before->names[*old]->type.empty())) {
+        keys.push_back({i, before->names[*old]});
+        continue;
+      }
+    }
+    auto fields = std::make_shared<SortKey>();
+    fields->name = base::i18n::ToLower(base::UTF8ToUTF16(entry.name));
+    fields->initials = PinyinInitials(fields->name);
+    if (type) fields->type = EntryType(entry);
+    keys.push_back({i, std::move(fields)});
+  }
+  std::ranges::sort(keys, [&](const Key& left, const Key& right) {
+    const auto& a = *entries[left.index];
+    const auto& b = *entries[right.index];
+    if (a.directory != b.directory) return a.directory;
+    switch (sort) {
+      case 2: case 3: if (a.modified != b.modified) return sort == 2 ? a.modified > b.modified : a.modified < b.modified; break;
+      case 4: case 6: if (a.size != b.size) return sort == 4 ? a.size > b.size : a.size < b.size; break;
+      case 5: case 7: if (left.fields->type != right.fields->type) return sort == 5 ? left.fields->type < right.fields->type : left.fields->type > right.fields->type; break;
+      case 8: case 9: if (a.created != b.created) return sort == 8 ? a.created < b.created : a.created > b.created; break;
+    }
+    if (left.fields->name == right.fields->name) return a.name < b.name;
+    return sort == 1 ? left.fields->name > right.fields->name : left.fields->name < right.fields->name;
+  });
+  RemoteSnapshot result;
+  result.mode = sort;
+  result.unchanged = before && before->rows.size() == keys.size();
+  result.rows.reserve(keys.size());
+  result.names.reserve(keys.size());
+  for (auto& key : keys) {
+    const auto& item = entries[key.index];
+    const auto i = result.rows.size();
+    if (result.unchanged && *before->rows[i] != *item) result.unchanged = false;
+    result.positions.Add(item->name, i);
+    if (!item->directory) result.totals.Add(item->size);
+    if (*canceled) return {};
+    result.names.push_back(std::move(key.fields));
+    // Each row owns its entire response page. A full refresh must release
+    // obsolete pages. Incremental merges already share the untouched rows.
+    result.rows.push_back(item);
+  }
+  return ShareDirectoryData(std::move(result));
 }
+
+bool Previewable(const std::string& name) {
+  const auto file = base::FilePath::FromUTF8Unsafe(name);
+  if (IsDocumentThumbnailPath(file) || file.MatchesExtension(FILE_PATH_LITERAL(".pdf"))) return true;
+  const auto lower = base::ToLowerASCII(name);
+  return lower.ends_with(".jpg") || lower.ends_with(".jpeg") || lower.ends_with(".png") || lower.ends_with(".webp");
+}
+void MergeSavedLocations(std::vector<mojom::RemoteServerPtr>& servers) {
+  auto saved = SavedNetworkLocations();
+  std::vector<mojom::RemoteServerPtr> pinned;
+  for (const auto [url, record] : saved) {
+    auto location = ParseRemoteLocation(std::string(url));
+    if (!location || !RemoteEnabled(location->server) || !record.is_dict()) continue;
+    auto* user = record.GetDict().FindString("user");
+    std::string label = location->server;
+    if (!location->share.empty() && !IsWebDavServer(location->server)) label += "/" + location->share;
+    if (!location->path.empty()) label += "/" + location->path;
+    std::erase_if(servers, [&](const auto& server) { return server->url == url; });
+    if (auto* alias = record.GetDict().FindString("alias"); alias && !alias->empty()) label = *alias;
+    pinned.push_back(mojom::RemoteServer::New(label, location->server, IsWebDavServer(location->server) ? 443 : 445,
+        location->Url(), user ? *user : std::string()));
+  }
+  servers.insert(servers.begin(), std::make_move_iterator(pinned.begin()), std::make_move_iterator(pinned.end()));
+}
+bool LaunchMedia(const std::string& url) {
+  const GURL local(url);
+  if (!local.is_valid() || !local.SchemeIs("http") || local.host() != "127.0.0.1" ||
+      !local.has_port() || local.has_username() || local.has_password() || local.has_query() ||
+      local.has_ref() || !base::Uuid::ParseLowercase(local.path().substr(1)).is_valid()) return false;
+#if BUILDFLAG(IS_MAC)
+  return OpenProjectURLMac(local.spec());
+#elif BUILDFLAG(IS_WIN)
+  return reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open",
+      base::UTF8ToWide(local.spec()).c_str(), nullptr, nullptr, SW_SHOWNORMAL)) > 32;
+#else
+  return base::LaunchProcess(std::vector<std::string>{"xdg-open", local.spec()}, base::LaunchOptions()).IsValid();
+#endif
+}
+
 // A private staging directory prevents a remote name from replacing a local
 // file. Only a completed download is published to the user's chosen location.
 struct DownloadFile {
@@ -151,9 +299,11 @@ struct DownloadFile {
   base::FilePath staging, destination;
   bool open = false;
   ~DownloadFile() {
-    file.Close();
     if (directory.IsValid()) base::ThreadPool::PostTask(FROM_HERE, {base::MayBlock()},
-        base::BindOnce([](base::FilePath path) { base::DeletePathRecursively(path); }, directory.Take()));
+        base::BindOnce([](base::File handle, base::FilePath path) {
+          handle.Close();
+          base::DeletePathRecursively(path);
+        }, std::move(file), directory.Take()));
   }
 };
 std::shared_ptr<DownloadFile> PrepareDownload(std::string name, base::FilePath destination) {
@@ -187,20 +337,20 @@ base::FilePath PublishDownload(std::shared_ptr<DownloadFile> file) {
   return file->destination;
 }
 
-class NetworkPage : public views::View, public views::TextfieldController,
+class NetworkPage : public views::View,
                     public views::ContextMenuController,
                     public views::DragController,
                     public views::WidgetObserver,
-                    public mojom::SmbDirectoryObserver,
+                    public mojom::RemoteDirectoryObserver,
                     public ui::SimpleMenuModel::Delegate {
   METADATA_HEADER(NetworkPage, views::View)
  public:
-  NetworkPage(base::RepeatingCallback<void(base::FilePath)> open,
-              base::RepeatingCallback<void(std::unique_ptr<ConnectedSmbSession>)> open_device, base::RepeatingClosure changed,
+  NetworkPage(FileOperationManager& operations, base::RepeatingCallback<void(base::FilePath)> open,
+              base::RepeatingCallback<void(std::unique_ptr<ConnectedRemoteSession>)> open_device, base::RepeatingClosure changed,
               base::RepeatingCallback<views::View*()> address_anchor,
-              base::RepeatingCallback<void(SmbCredentials, int)> open_location,
+              base::RepeatingCallback<void(RemoteCredentials, int)> open_location,
               base::RepeatingCallback<void(int)> sorted)
-      : open_(std::move(open)), open_device_(std::move(open_device)), changed_(std::move(changed)), address_anchor_(std::move(address_anchor)), open_location_(std::move(open_location)), sorted_(std::move(sorted)) {
+      : operations_(operations.GetWeakPtr()), open_(std::move(open)), open_device_(std::move(open_device)), changed_(std::move(changed)), address_anchor_(std::move(address_anchor)), open_location_(std::move(open_location)), sorted_(std::move(sorted)) {
     AddPreTargetHandler(&drag_modifiers_);
     SetFocusBehavior(FocusBehavior::ALWAYS);
     SetBackground(views::CreateSolidBackground(ui::kColorSysSurface1));
@@ -210,13 +360,22 @@ class NetworkPage : public views::View, public views::TextfieldController,
     auto* actions = actions_.get();
     auto* action_layout = actions->SetLayoutManager(std::make_unique<views::BoxLayout>(views::BoxLayout::Orientation::kHorizontal, gfx::Insets(), 8));
     action_layout->SetFlexForView(actions->AddChildView(std::make_unique<views::View>()), 1);
+    add_location_ = Button(actions, IDS_CRFILES_NETWORK_SAVE_LOCATION,
+        base::BindRepeating(&NetworkPage::EditLocation, base::Unretained(this), std::string()));
+    reconnect_ = Button(actions, IDS_CRFILES_OPERATIONS_RETRY,
+        base::BindRepeating(&NetworkPage::Refresh, base::Unretained(this)));
+    reconnect_->SetVisible(false);
     cancel_ = Button(actions, IDS_CRFILES_CANCEL, base::BindRepeating(&NetworkPage::Cancel, base::Unretained(this)));
     cancel_->SetVisible(false); actions_->SetVisible(false);
+    state_ = AddChildView(CreateFileState());
+    layout->SetFlexForView(state_, 1);
     status_ = AddChildView(std::make_unique<views::Label>());
     status_->SetHorizontalAlignment(gfx::ALIGN_LEFT); status_->SetMultiLine(true);
     // Preferred-size contents receive bounds through the layered scrolling
     // path. Without it, the plain list View stays at zero size on Linux/Windows.
-    scroll_ = AddChildView(std::make_unique<views::ScrollView>(views::ScrollView::ScrollWithLayers::kEnabled));
+    scroll_ = AddChildView(std::make_unique<AnimatedScrollView>(ui::kColorSysSurface1));
+    scroll_changed_ = scroll_->AddContentsScrolledCallback(
+        base::BindRepeating(&NetworkPage::ViewportChanged, base::Unretained(this)));
     auto* scroll = scroll_.get();
     scroll->SetUseContentsPreferredSize(true);
     scroll->SetHorizontalScrollBarMode(views::ScrollView::ScrollBarMode::kDisabled);
@@ -225,17 +384,25 @@ class NetworkPage : public views::View, public views::TextfieldController,
     list_ = scroll->SetContents(std::make_unique<views::View>());
     list_->SetLayoutManager(std::make_unique<views::BoxLayout>(views::BoxLayout::Orientation::kVertical, gfx::Insets(), 4));
     layout->SetFlexForView(scroll, 1);
-    pager_ = AddChildView(std::make_unique<views::View>());
-    auto* pages = pager_->SetLayoutManager(std::make_unique<views::BoxLayout>(
-        views::BoxLayout::Orientation::kHorizontal, gfx::Insets(), 8));
-    pages->set_main_axis_alignment(views::BoxLayout::MainAxisAlignment::kCenter);
-    previous_page_ = Button(pager_, IDS_CRFILES_BACK, base::BindRepeating(&NetworkPage::ChangePage, base::Unretained(this), false));
-    page_number_ = pager_->AddChildView(std::make_unique<views::Label>());
-    next_page_ = Button(pager_, IDS_CRFILES_FORWARD, base::BindRepeating(&NetworkPage::ChangePage, base::Unretained(this), true));
-    pager_->SetVisible(false);
     base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(FROM_HERE, base::BindOnce(&NetworkPage::Home, weak_.GetWeakPtr()));
   }
   ~NetworkPage() override { RemovePreTargetHandler(&drag_modifiers_); Stop(); }
+  void Preview(TabPreviewPane& preview) const {
+    preview.icons = icons_;
+    const auto limit = preview.Capacity();
+    const auto count = connected_ ? Visible().size() : servers_.size();
+    preview.summary = !count && !status_text_.empty() ? status_text_ :
+        l10n_util::GetPluralStringFUTF16(IDS_CRFILES_TAB_PREVIEW_ITEMS, static_cast<int>(count));
+    auto first = VisibleNetworkRows(list_).first;
+    if (first >= count) first = 0;
+    for (size_t i = first; i < count && preview.items.size() < limit; ++i) {
+      const auto& name = connected_ ? Visible()[i]->name : servers_[i]->name;
+      const auto& icon = !connected_ ? vector_icons::kDevicesIcon : Visible()[i]->directory ?
+          vector_icons::kFolderOpenIcon : vector_icons::kInsertDriveFileOutlineOldIcon;
+      preview.items.push_back({base::UTF8ToUTF16(name), FilesIconImage(icon, ui::kColorSysOnSurface, 18),
+          connected_ && selected_.contains(name)});
+    }
+  }
   void SetFooter(base::RepeatingCallback<void(NetworkFooterState)> changed) {
     footer_changed_ = std::move(changed); UpdateStatusPresentation();
   }
@@ -246,6 +413,7 @@ class NetworkPage : public views::View, public views::TextfieldController,
   }
   void SetNewFolderHandler(base::RepeatingClosure show) { show_new_folder_ = std::move(show); }
   void CreateFolder(std::u16string name, base::OnceCallback<void(Error)> done) {
+    YieldBackgroundRefresh();
     if (!connected_ || busy_ || share_.empty()) { std::move(done).Run(Error::kFailed); return; }
     const auto target = base::UTF16ToUTF8(name);
     if (target.empty() || target == "." || target == ".." || target.size() > 1024 ||
@@ -260,14 +428,22 @@ class NetworkPage : public views::View, public views::TextfieldController,
   }
   void CancelOperation() { if (busy_) Cancel(); }
   void Stop() {
-    StopWatch(); automatic_reload_ = false;
+    reconnect_timer_.Stop(); offline_ = false; reconnect_attempts_ = 0;
+    StopWatch(); automatic_reload_ = false; ordering_ = finish_pending_ = marquee_active_ = false; rebuild_ = true; navigation_.Reset();
+    StopThumbnails(); thumbnails_.Clear();
+    thumbnail_bytes_ = 0; scheduler_.SetCacheBytes(0);
+    thumbnail_failures_.Clear(); thumbnails_blocked_ = false;
+    StopPreview(); playback_deadline_.Stop(); playback_.Stop();
     FinishDrag(); drop_text_.clear(); drop_target_.reset();
-    CloseFileMenu(); entries_.clear(); visible_entries_.clear(); selected_.clear(); anchor_.reset(); cursor_.reset(); ++listing_generation_;
+    credentials_ = {}; capabilities_.reset(); access_url_.clear();
+    CloseFileMenu(); entries_.reset(); incoming_.clear();
+    if (cancel_sort_) *cancel_sort_ = true;
+    snapshot_.reset(); ++order_id_; viewport_timer_.Stop(); apply_timer_.Stop(); selected_.clear(); anchor_.reset(); cursor_.reset(); ++listing_generation_;
     CloseConnection(false);
     weak_.InvalidateWeakPtrs(); poll_.Stop(); deadline_.Stop(); empty_.Stop();
     connection_.Stop(); running_ = false; connected_ = false; busy_ = false; discovering_ = false; refresh_requested_ = false; download_.reset();
     pending_history_ = -1; icon_loading_ = false;
-    ++directory_request_; reading_pages_ = false; page_start_ = 0; pager_->SetVisible(false);
+    ++directory_request_; reading_pages_ = false;
     deleting_.clear(); cancel_delete_ = false; delete_notice_.clear();
     // Resolve the form even when cancellation/disconnection invalidates the IPC
     // callback. Defer UI notification until Stop (or destruction) has unwound.
@@ -275,8 +451,15 @@ class NetworkPage : public views::View, public views::TextfieldController,
         base::BindOnce(std::move(create_folder_done_), Error::kFailed));
   }
   void Refresh() {
-    if (busy_) return;
-    if (connected_) { Load(share_, path_); return; }
+    if (busy_ && !automatic_reload_) return;
+    if (offline_) {
+      reconnect_attempts_ = 0;
+      if (credentials_needed_) ShowCredentials();
+      else Reconnect();
+      return;
+    }
+    if (credentials_needed_) { ShowCredentials(); return; }
+    if (connected_) { access_url_.clear(); Load(share_, path_); return; }
     if (device_mode_) {
       ShowCredentials();
       return;
@@ -287,62 +470,71 @@ class NetworkPage : public views::View, public views::TextfieldController,
     ArmDiscoveryTimeout();
     Discover(true);
   }
-  std::string Url() const { return server_address_.empty() ? std::string() : SmbLocation{server_address_, share_, path_}.Url(); }
+  std::string Url() const { return server_address_.empty() ? std::string() : RemoteLocation{server_address_, share_, path_}.Url(); }
   bool CanGo(int delta) const {
     const int next = history_index_ + delta;
-    return connected_ && (!busy_ || reading_pages_) && next >= 0 && next < static_cast<int>(history_.size());
+    return connected_ && (!busy_ || reading_pages_ || automatic_reload_) && next >= 0 && next < static_cast<int>(history_.size());
   }
   void Go(int delta) {
     if (!CanGo(delta)) return;
     const int next = history_index_ + delta;
-    const auto location = ParseSmbLocation(history_[next]);
+    const auto location = ParseRemoteLocation(history_[next]);
     if (location && connected_) { pending_history_ = next; Load(location->share, location->path); }
   }
   bool Navigate(const std::string& address) {
-    const auto location = ParseSmbLocation(address.starts_with('/') && !server_address_.empty()
-        ? "smb://" + server_address_ + address : address);
+    const auto location = ParseRemoteLocation(address.starts_with('/') && !server_address_.empty()
+        ? RemoteOrigin(server_address_) + address : address);
     if (!location || location->server != server_address_) return false;
-    if (busy_ && !reading_pages_) return true;
+    if (busy_ && !reading_pages_ && !automatic_reload_) return true;
     if (connected_) Load(location->share, location->path);
     else Prompt(location->Url());
     return true;
+  }
+  void SetResize(NetworkResize resize, base::RepeatingClosure options) {
+    resize_ = std::move(resize); options_ = std::move(options);
   }
   void SetLayout(bool icons, int icon_size, bool show_hidden, NetworkColumns columns, int sort) {
     if (icons_ == icons && icon_size_ == icon_size && show_hidden_ == show_hidden && columns_ == columns && sort_ == sort) return;
     CloseConnection();
     const bool filter_changed = show_hidden_ != show_hidden;
+    const bool reorder = filter_changed || sort_ != sort;
+    rebuild_ = true;
     icons_ = icons;
     show_hidden_ = show_hidden; columns_ = columns; sort_ = std::clamp(sort, 0, 9);
     if (icon_size_ != icon_size) { icon_size_ = icon_size; server_icon_ = {}; icon_loading_ = false; }
     if (device_mode_) {
       if (connected_) {
-        RenderListing();
+        if (reorder || ordering_) RenderListing();
+        else if (snapshot_) RenderRows(true);
         if (filter_changed && !busy_) UpdateListingStatus();
       }
     }
     else RenderServers();
   }
-  void Prompt(const std::string& address) {
-    const auto location = ParseSmbLocation(address);
-    if (!location) return;
+  std::vector<std::string> History() const { return history_; }
+  int SavedScroll() const { return restored_scroll_.value_or(std::max(0, static_cast<int>(scroll_->CurrentOffset().y()))); }
+  void Prompt(const std::string& address, int scroll = 0) {
+    const auto location = ParseRemoteLocation(address);
+    if (!location || !RemoteEnabled(location->server)) return;
+    restored_scroll_ = std::clamp(scroll, 0, 100000000);
     Stop(); device_mode_ = true; credentials_needed_ = true;
     server_address_ = location->server; share_ = location->share; path_ = location->path;
     credential_url_ = location->Url(); ResetList(); SetStatus({}); Busy(false);
     base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(FROM_HERE,
         base::BindOnce(&NetworkPage::ShowCredentials, weak_.GetWeakPtr()));
   }
-  void StartConnection(SmbCredentials credentials) {
+  void StartConnection(RemoteCredentials credentials) {
     Stop(); device_mode_ = true; credentials_needed_ = false; credential_url_.clear();
     credentials_ = credentials;
     server_address_ = credentials.location.server;
     share_ = credentials.location.share; path_ = credentials.location.path;
     changed_.Run();
-    if (!StartWorker()) { Failed(); return; }
+    if (!StartWorker()) { WorkerFailure(IDS_CRFILES_WORKER_START_ERROR); return; }
     Busy(true); Watchdog(); SetStatus(Text(IDS_CRFILES_LOADING));
     connection_.service()->Connect(server_address_, credentials.user, credentials.password, credentials.domain, share_, path_,
         base::BindOnce(&NetworkPage::Loaded, weak_.GetWeakPtr(), share_, path_));
   }
-  void AdoptSession(std::unique_ptr<ConnectedSmbSession> session) {
+  void AdoptSession(std::unique_ptr<ConnectedRemoteSession> session) {
     Stop(); device_mode_ = true; credentials_needed_ = false; credential_url_.clear();
     credentials_ = std::move(session->credentials);
     server_address_ = credentials_.location.server;
@@ -351,32 +543,35 @@ class NetworkPage : public views::View, public views::TextfieldController,
     running_ = true;
     Loaded(share_, path_, std::move(session->listing));
   }
-  std::optional<SmbCredentials> Credentials() const {
+  std::optional<RemoteCredentials> Credentials() const {
     if (!connected_) return std::nullopt;
     auto credentials = credentials_; credentials.location = {server_address_, share_, path_}; return credentials;
   }
-  mojom::SmbWriteAccess WriteAccess() const {
-    return connected_ && !share_.empty() ? write_access_ : mojom::SmbWriteAccess::kUnknown;
+  mojom::RemoteWriteAccess WriteAccess() const {
+    return connected_ && !share_.empty() ? write_access_ : mojom::RemoteWriteAccess::kUnknown;
   }
   void Copy() {
-    if (busy_ || !connected_ || share_.empty()) return;
-    std::vector<mojom::SmbEntryPtr> entries;
-    for (const auto& entry : visible_entries_) if (selected_.contains(entry->name)) entries.push_back(entry.Clone());
+    if ((busy_ && !automatic_reload_) || !connected_ || share_.empty()) return;
+    std::vector<mojom::RemoteEntryPtr> entries;
+    for (const auto& entry : SelectedRows()) entries.push_back(entry->Clone());
     CopyNetworkFiles(*Credentials(), std::move(entries));
   }
   void Paste() {
+    YieldBackgroundRefresh();
+    if (!operations_) return;
+    if (capabilities_ && !capabilities_->can_put) return;
     if (busy_ || !connected_ || share_.empty()) return;
     const auto url = Url();
     auto done = base::BindOnce([](base::WeakPtr<NetworkPage> page, std::string url) {
       if (page && page->Url() == url) page->Refresh();
     }, weak_.GetWeakPtr(), url);
     if (auto source = NetworkFileClipboard()) {
-      CopyNetworkSelection(GetWidget(), std::move(source), {}, Credentials(), {}, std::move(done)); return;
+      CopyNetworkSelection(*operations_, std::move(source), {}, Credentials(), {}, std::move(done)); return;
     }
     ReadLocalFileClipboard(base::BindOnce(
         [](base::WeakPtr<NetworkPage> page, std::string url, base::OnceClosure done, std::vector<base::FilePath> paths) {
-          if (!page || page->busy_ || !page->connected_ || page->Url() != url || paths.empty()) return;
-          CopyNetworkSelection(page->GetWidget(), {}, std::move(paths), page->Credentials(), {}, std::move(done));
+          if (!page || !page->operations_ || page->busy_ || !page->connected_ || page->Url() != url || paths.empty()) return;
+          CopyNetworkSelection(*page->operations_, {}, std::move(paths), page->Credentials(), {}, std::move(done));
         }, weak_.GetWeakPtr(), url, std::move(done)));
   }
   int GetDragOperationsForView(views::View* sender, const gfx::Point&) override {
@@ -389,12 +584,12 @@ class NetworkPage : public views::View, public views::TextfieldController,
   void WriteDragDataForView(views::View* sender, const gfx::Point&, ui::OSExchangeData* data) override {
     if (!connected_ || busy_ || share_.empty()) return;
     const auto index = EntryIndex(sender);
-    if (!index || *index >= visible_entries_.size()) return;
-    const auto& name = visible_entries_[*index]->name;
+    if (!index || *index >= Visible().size()) return;
+    const auto& name = Visible()[*index]->name;
     if (!selected_.contains(name)) { selected_.clear(); selected_.insert(name); }
     anchor_ = index; cursor_ = index; UpdateSelection();
     auto source = std::make_shared<NetworkClipboard>(); source->credentials = *Credentials();
-    for (const auto& entry : visible_entries_) if (selected_.contains(entry->name)) source->entries.push_back(entry.Clone());
+    for (const auto& entry : SelectedRows()) source->entries.push_back(entry->Clone());
     FinishDrag();
     drag_token_ = base::Uuid::GenerateRandomV4().AsLowercaseString();
     auto& drag = NetworkDrag(); drag.token = drag_token_; drag.source = std::move(source);
@@ -419,12 +614,17 @@ class NetworkPage : public views::View, public views::TextfieldController,
   }
   bool GetDropFormats(int* formats, std::set<ui::ClipboardFormatType>* types) override {
     if (!connected_ || busy_ || share_.empty()) return false;
-    *formats = ui::OSExchangeData::PICKLED_DATA; types->insert(NetworkDragFormat()); return true;
+    *formats = ui::OSExchangeData::PICKLED_DATA | ui::OSExchangeData::FILE_NAME; types->insert(NetworkDragFormat()); return true;
   }
   bool CanDrop(const ui::OSExchangeData& data) override {
-    return connected_ && !busy_ && !share_.empty() && MatchesNetworkDrag(data);
+    if (!connected_ || busy_ || share_.empty() || !operations_) return false;
+    if (MatchesNetworkDrag(data)) return true;
+    auto files = data.GetFilenames();
+    return files && !files->empty() && files->size() <= 4096 && std::ranges::all_of(*files,
+        [](const auto& file) { return file.path.IsAbsolute() && !file.path.ReferencesParent() &&
+            file.path != file.path.DirName(); });
   }
-  std::optional<SmbCredentials> DropDestination(const ui::DropTargetEvent& event,
+  std::optional<RemoteCredentials> DropDestination(const ui::DropTargetEvent& event,
       std::optional<size_t>* target) {
     target->reset();
     if (!CanDrop(event.data())) return std::nullopt;
@@ -439,16 +639,19 @@ class NetworkPage : public views::View, public views::TextfieldController,
     const auto index = hit ? EntryIndex(hit) : std::nullopt;
     auto destination = Credentials();
     if (index) {
-      if (*index >= visible_entries_.size() || !visible_entries_[*index]->directory) return std::nullopt;
-      destination->location.path = ChildPath(visible_entries_[*index]->name); *target = *index - page_start_;
+      if (*index >= Visible().size() || !Visible()[*index]->directory) return std::nullopt;
+      destination->location.path = ChildPath(Visible()[*index]->name); *target = *index;
     } else if (hit && hit != list_) return std::nullopt;
-    if (!ValidNetworkTransferDestination(*NetworkDrag().source, *destination)) return std::nullopt;
+    if (MatchesNetworkDrag(event.data()) && !ValidNetworkTransferDestination(*NetworkDrag().source, *destination)) return std::nullopt;
     return destination;
   }
-  int DropOperation(const ui::DropTargetEvent& event, const SmbCredentials& destination) {
-    const int operation = (event.source_operations() & ui::DragDropTypes::DRAG_MOVE) &&
+  int DropOperation(const ui::DropTargetEvent& event, const RemoteCredentials& destination) {
+    const bool remote = MatchesNetworkDrag(event.data());
+    const int operation = remote && (!capabilities_ || capabilities_->can_rename) && (event.source_operations() & ui::DragDropTypes::DRAG_MOVE) &&
         CanMoveNetworkSelection(*NetworkDrag().source, destination) ?
         ui::DragDropTypes::DRAG_MOVE : ui::DragDropTypes::DRAG_COPY;
+    if (operation == ui::DragDropTypes::DRAG_COPY && destination.location.path == path_ && capabilities_ && !capabilities_->can_put)
+      return ui::DragDropTypes::DRAG_NONE;
     return event.source_operations() & operation;
   }
   int OnDragUpdated(const ui::DropTargetEvent& event) override {
@@ -478,23 +681,53 @@ class NetworkPage : public views::View, public views::TextfieldController,
     if (!action) return;
     const bool move = action == ui::DragDropTypes::DRAG_MOVE;
     operation = move ? ui::mojom::DragOperation::kMove : ui::mojom::DragOperation::kCopy;
+    if (!MatchesNetworkDrag(event.data())) {
+      std::vector<base::FilePath> paths;
+      auto files = event.data().GetFilenames();
+      if (!files) { operation = ui::mojom::DragOperation::kNone; return; }
+      for (const auto& file : *files) paths.push_back(file.path);
+      CopyNetworkSelection(*operations_, {}, std::move(paths), std::move(destination), {},
+          base::BindOnce([](base::WeakPtr<NetworkPage> page, std::string original) {
+            if (page && page->Url() == original) page->Refresh();
+          }, weak_.GetWeakPtr(), url));
+      return;
+    }
     auto done = base::BindOnce([](base::RepeatingClosure source_changed, base::WeakPtr<NetworkPage> page, std::string url) {
       source_changed.Run();
       if (page && page->Url() == url) page->Refresh();
     }, NetworkDrag().changed, weak_.GetWeakPtr(), url);
-    // Leave native drop dispatch before showing the modal progress dialog.
+    // Leave native drop dispatch before refreshing either pane.
     // Retain the snapshot: OnDragDone expires the OS token before the job ends.
     base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(FROM_HERE, base::BindOnce(
         [](base::WeakPtr<NetworkPage> page, std::string url, std::shared_ptr<const NetworkClipboard> source,
-           SmbCredentials destination, bool move, base::OnceClosure done) {
-          if (!page || page->busy_ || !page->connected_ || page->Url() != url) return;
-          if (move) MoveNetworkSelection(page->GetWidget(), std::move(source), std::move(destination), std::move(done));
-          else CopyNetworkSelection(page->GetWidget(), std::move(source), {}, std::move(destination), {}, std::move(done));
+           RemoteCredentials destination, bool move, base::OnceClosure done) {
+          if (!page || !page->operations_ || page->busy_ || !page->connected_ || page->Url() != url) return;
+          if (move) MoveNetworkSelection(*page->operations_, std::move(source), std::move(destination), std::move(done));
+          else CopyNetworkSelection(*page->operations_, std::move(source), {}, std::move(destination), {}, std::move(done));
         }, weak_.GetWeakPtr(), url, NetworkDrag().source, std::move(*destination), move, std::move(done)));
   }
   bool FileKey(const ui::KeyEvent& event) {
     auto* focus = GetFocusManager() ? GetFocusManager()->GetFocusedView() : nullptr;
-    if (busy_ || !connected_ || !focus || (focus != this && !scroll_->Contains(focus))) return false;
+    if ((busy_ && !automatic_reload_ && !reading_pages_) || !connected_ || !focus || (focus != this && !scroll_->Contains(focus))) return false;
+    const auto shortcut = FileCommandForKey(event);
+    if (shortcut == FileCommand::kPreview) {
+      if (selected_.size() != 1 || !Previewable(*selected_.begin())) return false;
+      if (!event.is_repeat()) QuickPreview(*selected_.begin());
+      return true;
+    }
+    if (shortcut != FileCommand::kNone) {
+      if (event.is_repeat()) return true;
+      if (shortcut == FileCommand::kClear) {
+        if (selected_.empty() && navigation_.empty()) return false;
+        navigation_.Reset(); anchor_.reset(); selected_.clear(); UpdateSelection();
+      } else if (shortcut == FileCommand::kSelectAll) SelectAll();
+      else if (shortcut == FileCommand::kCopyPath && !selected_.empty()) CopyPaths();
+      else if (shortcut == FileCommand::kProperties && !selected_.empty()) Properties();
+      else if (shortcut == FileCommand::kNewFolder && IsCommandIdEnabled(IDS_CRFILES_NEW_FOLDER)) NewFolder();
+      else if (shortcut == FileCommand::kRename && selected_.size() == 1 && !share_.empty() &&
+               IsCommandIdEnabled(IDS_CRFILES_RENAME)) EditEntry(Mutation::kRename, *selected_.begin());
+      return true;
+    }
     const bool primary =
 #if BUILDFLAG(IS_MAC)
         event.IsCommandDown();
@@ -502,55 +735,82 @@ class NetworkPage : public views::View, public views::TextfieldController,
         event.IsControlDown();
 #endif
     if (primary) {
-      if (event.key_code() == ui::VKEY_A) { SelectAll(); return true; }
+#if BUILDFLAG(IS_MAC)
+      if (event.key_code() == ui::VKEY_BACK && !event.is_repeat()) { DeleteSelection(); return true; }
+#endif
       if (event.key_code() == ui::VKEY_C) { Copy(); return true; }
       if (event.key_code() == ui::VKEY_V) { Paste(); return true; }
       return false;
     }
     if (event.IsAltDown() || event.IsControlDown() || event.IsCommandDown()) return false;
     if (event.key_code() == ui::VKEY_DELETE && !event.is_repeat()) { DeleteSelection(); return true; }
-    if (event.key_code() == ui::VKEY_F2 && selected_.size() == 1 && !share_.empty()) {
-      EditEntry(Mutation::kRename, *selected_.begin()); return true;
+    if (Visible().empty()) return false;
+    const size_t last = Visible().size() - 1;
+    const size_t current = std::min(cursor_.value_or(0), last);
+    if (event.key_code() == ui::VKEY_RETURN) {
+      if (selected_.size() == 1) {
+        const auto position = snapshot_->positions.Find(*selected_.begin());
+        if (position) Select(Visible()[*position]->name, Visible()[*position]->directory);
+      }
+      return true;
     }
-    if (visible_entries_.empty()) return false;
-    const size_t last = visible_entries_.size() - 1;
-    const size_t current = std::min(cursor_.value_or(page_start_), last);
-    size_t next = current; const auto columns = NetworkFileColumns(list_);
-    switch (event.key_code()) {
-      case ui::VKEY_RETURN:
-        if (selected_.size() == 1) for (const auto& entry : visible_entries_)
-          if (selected_.contains(entry->name)) { Select(entry->name, entry->directory); break; }
-        return true;
-      case ui::VKEY_UP: next = current >= columns ? current - columns : 0; break;
-      case ui::VKEY_DOWN: next = std::min(last, current + columns); break;
-      case ui::VKEY_LEFT: if (!icons_) return false; next = current ? current - 1 : 0; break;
-      case ui::VKEY_RIGHT: if (!icons_) return false; next = std::min(last, current + 1); break;
-      case ui::VKEY_HOME: next = 0; break;
-      case ui::VKEY_END: next = last; break;
-      case ui::VKEY_SPACE: SelectIndex(current, false, event); return true;
-      default: return false;
+    if (event.key_code() == ui::VKEY_SPACE) { SelectIndex(current, false, event); return true; }
+    if (navigation_.Accept(event)) {
+      if (!event.is_repeat() || event.key_code() == ui::VKEY_BACK) MatchName();
+      return true;
     }
-    if (!cursor_ && event.key_code() != ui::VKEY_END && event.key_code() != ui::VKEY_HOME) next = page_start_;
-    if (next / kRowsPerPage != page_start_ / kRowsPerPage) {
-      page_start_ = next / kRowsPerPage * kRowsPerPage;
-      RenderRows(false);
-    }
+    const auto [first, end] = VisibleNetworkRows(list_);
+    const auto move = FileNavigation::Move(event.key_code(), current, last, NetworkFileColumns(list_),
+        std::max<size_t>(1, end - first), icons_);
+    if (!move) return false;
+    navigation_.Reset();
+    size_t next = *move;
+    if (!cursor_ && (event.key_code() == ui::VKEY_UP || event.key_code() == ui::VKEY_DOWN ||
+        event.key_code() == ui::VKEY_LEFT || event.key_code() == ui::VKEY_RIGHT)) next = 0;
     SelectIndex(next, false, event);
+    QueueFocus(next);
+    return true;
+  }
+  void CommitName(const std::u16string& text) {
+    if (!connected_ || (busy_ && !automatic_reload_ && !reading_pages_)) return;
+    navigation_.Commit(text);
+    MatchName();
+  }
+  void MatchName() {
+    if (!snapshot_) return;
+    auto match = navigation_.Match(Visible().size(), cursor_, [&](size_t i, bool initials) -> const std::u16string& {
+      return initials ? snapshot_->names[i]->initials : snapshot_->names[i]->name;
+    });
+    if (!match) return;
+    cursor_ = anchor_ = match;
+    selected_ = std::set<std::string>{Visible()[*match]->name};
+    UpdateSelection();
+    QueueFocus(*match);
+  }
+  void QueueFocus(size_t next) {
     const auto generation = listing_generation_;
     base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(FROM_HERE, base::BindOnce(
         [](base::WeakPtr<NetworkPage> page, uint64_t generation, size_t index) {
-          if (!page || page->busy_ || page->listing_generation_ != generation || !page->IsDrawn() ||
+          if (!page || page->listing_generation_ != generation || !page->IsDrawn() ||
               !page->GetWidget() || !page->GetWidget()->IsActive()) return;
           auto* focused = page->GetFocusManager() ? page->GetFocusManager()->GetFocusedView() : nullptr;
-          if (focused && (focused == page.get() || page->list_->Contains(focused))) FocusNetworkFile(page->list_, index - page->page_start_);
+          if (focused && (focused == page.get() || page->scroll_->Contains(focused))) {
+            page->scroll_->StopMotion();
+            FocusNetworkFile(page->list_, index);
+            page->UpdateRows();
+            FocusNetworkFile(page->list_, index);
+          }
         }, weak_.GetWeakPtr(), generation, next));
-    return true;
   }
  private:
   void VisibilityChanged(views::View* starting_from, bool is_visible) override {
     views::View::VisibilityChanged(starting_from, is_visible);
-    if (!is_visible) { CloseFileMenu(); CloseConnection(); StopWatch(); }
-    else UpdateWatch();
+    if (!is_visible) { CloseFileMenu(); CloseConnection(); StopWatch(); StopThumbnails(); StopPreview(); }
+    else {
+      UpdateWatch(); ViewportChanged();
+      if (credentials_needed_ && !connection_bubble_) base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+          FROM_HERE, base::BindOnce(&NetworkPage::ShowCredentials, weak_.GetWeakPtr()));
+    }
   }
   void AddedToWidget() override {
     views::View::AddedToWidget();
@@ -563,13 +823,13 @@ class NetworkPage : public views::View, public views::TextfieldController,
     StopWatch(); observed_widget_.Reset();
   }
   void OnWidgetVisibilityChanged(views::Widget*, bool visible) override {
-    if (visible) UpdateWatch(); else StopWatch();
+    if (visible) { UpdateWatch(); ViewportChanged(); } else { StopWatch(); StopThumbnails(); StopPreview(); }
   }
-  void OnWidgetShowStateChanged(views::Widget*) override { UpdateWatch(); }
+  void OnWidgetShowStateChanged(views::Widget*) override { UpdateWatch(); ViewportChanged(); }
 
   void StopWatch() {
     watch_receiver_.reset(); watch_connection_.Stop();
-    watch_url_.clear(); watch_dirty_ = false;
+    watch_url_.clear(); watch_dirty_ = false; full_reload_ = false; changed_names_.clear();
     watch_refresh_.Stop(); watch_recovery_.Stop();
   }
   void UpdateWatch() {
@@ -580,14 +840,29 @@ class NetworkPage : public views::View, public views::TextfieldController,
     if (watch_url_ == Url()) return;
     StopWatch();
     watch_url_ = Url();
-    if (!watch_connection_.Start(base::BindOnce(&NetworkPage::Unavailable, weak_.GetWeakPtr(), false))) {
+    if (!capabilities_ || !capabilities_->can_watch) {
+      watch_recovery_.Start(FROM_HERE, base::Seconds(poll_seconds_), this, &NetworkPage::RetryWatch);
+      return;
+    }
+    if (!watch_connection_.Start(base::BindOnce(&NetworkPage::Unavailable, weak_.GetWeakPtr(), false), server_address_)) {
       Unavailable(false); return;
     }
     watch_connection_.service()->WatchDirectory(server_address_, credentials_.user, credentials_.password,
         credentials_.domain, share_, path_, watch_receiver_.BindNewPipeAndPassRemote());
     watch_receiver_.set_disconnect_handler(base::BindOnce(&NetworkPage::Unavailable, weak_.GetWeakPtr(), false));
   }
+  void ChangedNames(const std::vector<std::string>& names) override {
+    if (full_reload_) return;
+    for (const auto& name : names) {
+      changed_names_.insert(name);
+      if (changed_names_.size() > 32) { Changed(); return; }
+    }
+    watch_dirty_ = true;
+    ScheduleWatchRefresh();
+  }
   void Changed() override {
+    full_reload_ = true;
+    changed_names_.clear();
     watch_dirty_ = true;
     ScheduleWatchRefresh();
   }
@@ -597,11 +872,39 @@ class NetworkPage : public views::View, public views::TextfieldController,
   }
   void RefreshIfIdle() {
     if (busy_ || !watch_dirty_ || watch_url_ != Url()) return;
-    if (connection_widget_ || (menu_runner_ && menu_runner_->IsRunning()) ||
+    if (marquee_active_ || ordering_ || connection_bubble_ || (menu_runner_ && menu_runner_->IsRunning()) ||
         !NetworkDrag().token.empty() || IsCrFilesWindowBlockedByModal(GetWidget())) {
       ScheduleWatchRefresh(); return;
     }
-    Load(share_, path_, true);
+    if (full_reload_ || changed_names_.empty() || listing_limited_ || !entries_) {
+      Load(share_, path_, true); return;
+    }
+    watch_dirty_ = false;
+    std::vector<std::string> names(changed_names_.begin(), changed_names_.end());
+    changed_names_.clear();
+    automatic_reload_ = true; Busy(true); Watchdog();
+    const auto request = ++directory_request_;
+    connection_.service()->Lookup(share_, path_, names, base::BindOnce(&NetworkPage::ApplyChanges,
+        weak_.GetWeakPtr(), request, names));
+  }
+  void ApplyChanges(uint64_t request, std::vector<std::string> names, mojom::RemoteListingPtr changes) {
+    if (request != directory_request_ || !connected_ || !entries_) return;
+    deadline_.Stop();
+    if (changes->error != Error::kOk || entries_->size() + changes->entries.size() > 100000) {
+      Load(share_, path_, true); return;
+    }
+    // Case-only renames can resolve through both spellings on Windows.
+    std::set<uint64_t> ids;
+    for (const auto& row : changes->entries) {
+      if (row->file_id && !ids.insert(row->file_id).second) { Load(share_, path_, true); return; }
+    }
+    RemoteRows merged;
+    merged.reserve(entries_->size() + changes->entries.size());
+    for (const auto& row : *entries_)
+      if (!std::ranges::binary_search(names, row->name)) merged.push_back(row);
+    AppendBatch(merged, std::move(changes->entries));
+    entries_ = ShareDirectoryData(std::move(merged));
+    RenderListing(true, true);
   }
   void Unavailable(bool permanent) override {
     watch_receiver_.reset(); watch_connection_.Stop();
@@ -617,123 +920,37 @@ class NetworkPage : public views::View, public views::TextfieldController,
   void RetryWatch() {
     StopWatch(); UpdateWatch(); Changed();
   }
-  void ClearConnectionFields() {
-    form_ = nullptr; user_ = nullptr;
-    password_ = nullptr; domain_ = nullptr; connection_status_ = nullptr;
-    connection_message_kind_ = ConnectionMessageKind::kInfo;
-  }
   void CloseConnection(bool update_status = true) {
     const bool canceled = CancelAuthentication();
-    if (password_) password_->SetText({});
-    ClearConnectionFields();
-    if (connection_dialog_) connection_dialog_->SetAnchorView(nullptr);
-    if (connection_widget_) {
-      connection_widget_->MakeCloseSynchronous({}); connection_widget_.reset();
-    }
-    connection_dialog_.reset();
+    connection_bubble_.reset();
     if (canceled && update_status) RestoreAuthenticationStatus();
   }
   void ShowCredentials() {
-    auto* anchor = address_anchor_.Run();
-    if (anchor) ShowConnection(anchor, base::UTF8ToUTF16(server_address_), credential_url_.empty() ? Url() : credential_url_);
+    if (connection_bubble_) return;
+    auto location = ParseRemoteLocation(credential_url_.empty() ? Url() : credential_url_);
+    if (location) ShowConnection(address_anchor_.Run(), base::UTF8ToUTF16(server_address_), *location, {});
   }
-  void ShowConnection(views::View* anchor, const std::u16string& name, const std::string& address) {
-    if (busy_ || !anchor || !GetWidget() || !IsDrawn()) return;
+  void ShowConnection(views::View* anchor, const std::u16string& name, const RemoteLocation& location,
+                      const std::string& suggested_user) {
+    if (busy_ || !anchor || !anchor->GetWidget() || !GetWidget() || !IsDrawn()) return;
     CloseConnection();
     GetWidget()->LayoutRootViewIfNecessary();
     anchor->ScrollRectToVisible(anchor->GetLocalBounds());
-    connection_address_ = address;
-    connection_dialog_ = std::make_unique<views::BubbleDialogDelegate>(anchor, views::BubbleBorder::TOP_CENTER);
-    connection_dialog_->set_shadow(views::BubbleBorder::STANDARD_SHADOW);
-    connection_dialog_->set_adjust_if_offscreen(true);
-    connection_dialog_->set_close_on_deactivate(true);
-    connection_dialog_->SetTitle(name);
-    connection_dialog_->SetShowCloseButton(true);
-    connection_dialog_->SetButtons(static_cast<int>(ui::mojom::DialogButton::kOk));
-    connection_dialog_->SetButtonLabel(ui::mojom::DialogButton::kOk, Text(IDS_CRFILES_NETWORK_CONNECT));
-    connection_dialog_->SetAcceptCallbackWithClose(base::BindRepeating([](base::WeakPtr<NetworkPage> page) {
-      if (page) page->QueueConnect();
-      return false;
-    }, weak_.GetWeakPtr()));
-    auto form = std::make_unique<views::View>();
-    form_ = form.get();
-    form_->SetLayoutManager(std::make_unique<views::BoxLayout>(views::BoxLayout::Orientation::kVertical, gfx::Insets(), 10));
-    user_ = Field(form_, IDS_CRFILES_NETWORK_USER);
-    password_ = Field(form_, IDS_CRFILES_NETWORK_PASSWORD);
-    password_->SetTextInputType(ui::TEXT_INPUT_TYPE_PASSWORD);
-    domain_ = Field(form_, IDS_CRFILES_NETWORK_DOMAIN);
-    connection_status_ = form_->AddChildView(std::make_unique<views::Label>());
-    connection_status_->SetHorizontalAlignment(gfx::ALIGN_LEFT);
-    connection_status_->SetEnabledColor(ui::kColorSysOnSurfaceVariant);
-    connection_status_->SetMultiLine(true); connection_status_->SetMaximumWidth(360);
-    connection_status_->SetVisible(false);
-    connection_dialog_->set_fixed_width(400);
-    connection_dialog_->SetInitiallyFocusedView(user_);
-    connection_dialog_->SetContentsView(std::move(form));
-    connection_widget_ = CreateCrFilesBubble(connection_dialog_.get(), base::BindOnce(
-        [](base::WeakPtr<NetworkPage> page, views::Widget::ClosedReason) {
-          if (!page) return;
-          if (page->password_) page->password_->SetText({});
-          page->ClearConnectionFields();
-          page->connection_dialog_->SetAnchorView(nullptr);
-          page->connection_widget_.reset();
-          if (page->CancelAuthentication()) page->RestoreAuthenticationStatus();
-        }, weak_.GetWeakPtr()));
-    connection_dialog_->GetBubbleFrameView()->SetDisplayVisibleArrow(true);
-    // Enabling the arrow after widget creation requires recalculating its bounds.
-    connection_dialog_->SizeToContents();
-    connection_widget_->Show();
-  }
-  void ConnectionStatus(int message, ConnectionMessageKind kind) {
-    if (!connection_status_ || !connection_widget_ || connection_widget_->IsClosed()) return;
-    connection_message_kind_ = kind;
-    switch (kind) {
-      case ConnectionMessageKind::kInfo: connection_status_->SetEnabledColor(ui::kColorSysOnSurfaceVariant); break;
-      case ConnectionMessageKind::kProgress: connection_status_->SetEnabledColor(ui::kColorSysPrimary); break;
-      case ConnectionMessageKind::kError: connection_status_->SetEnabledColor(ui::kColorSysError); break;
-    }
-    connection_status_->SetText(Text(message)); connection_status_->SetVisible(true);
-    connection_dialog_->SizeToContents();
+    connection_bubble_ = RemoteConnectionBubble::Show(anchor, location, name, suggested_user,
+        base::BindRepeating(&NetworkPage::BeginAuthentication, weak_.GetWeakPtr()),
+        base::BindOnce(&NetworkPage::CloseConnection, weak_.GetWeakPtr(), true));
   }
   void RequestCredentialsFor(Error error) {
+    if (error == Error::kForbidden || error == Error::kReadOnly) access_url_.clear();
     if (error != Error::kAccessDenied) return;
     credentials_needed_ = true; credential_url_ = Url();
-    ShowCredentials(); ConnectionStatus(IDS_CRFILES_NETWORK_ERROR, ConnectionMessageKind::kError);
-  }
-  void QueueConnect() {
-    if (busy_ || !connection_widget_ || connection_widget_->IsClosed()) return;
-    // A launch failure can close the bubble. Leave button/key dispatch before
-    // connecting, and never submit a replacement bubble with a stale click.
-    base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(FROM_HERE, base::BindOnce(
-        [](base::WeakPtr<NetworkPage> page, base::WeakPtr<views::Widget> widget) {
-          if (page && widget && page->connection_widget_.get() == widget.get()) page->Connect();
-        }, weak_.GetWeakPtr(), connection_widget_->GetWeakPtr()));
+    ShowCredentials();
+    if (connection_bubble_) connection_bubble_->ShowError(IsWebDavServer(server_address_) ? IDS_CRFILES_DAV_AUTH : RemoteErrorText(error), false);
   }
   views::LabelButton* Button(views::View* parent, int id, base::RepeatingClosure action) {
     auto* button = parent->AddChildView(std::make_unique<views::LabelButton>(std::move(action), Text(id)));
     button->SetBorder(views::CreateEmptyBorder(gfx::Insets::VH(8, 12)));
     return button;
-  }
-  views::Textfield* Field(views::View* parent, int id) {
-    auto* field = parent->AddChildView(std::make_unique<views::Textfield>());
-    field->SetPlaceholderText(Text(id)); field->SetAccessibleName(Text(id));
-    field->SetController(this); field->SetDefaultWidthInChars(12);
-    return field;
-  }
-  void ContentsChanged(views::Textfield* field, const std::u16string&) override {
-    if (busy_ || connection_message_kind_ != ConnectionMessageKind::kError ||
-        (field != user_ && field != password_ && field != domain_) ||
-        !connection_status_ || !connection_widget_ || connection_widget_->IsClosed()) return;
-    // Only user edits notify this controller; programmatic password clearing
-    // during submission/closure must not erase a new authentication status.
-    connection_message_kind_ = ConnectionMessageKind::kInfo;
-    connection_status_->SetText({}); connection_status_->SetVisible(false);
-    connection_status_->SetEnabledColor(ui::kColorSysOnSurfaceVariant);
-    connection_dialog_->SizeToContents();
-  }
-  bool HandleKeyEvent(views::Textfield* field, const ui::KeyEvent& event) override {
-    if (event.type() != ui::EventType::kKeyPressed || event.key_code() != ui::VKEY_RETURN || busy_ || field->IsIMEComposing()) return false;
-    QueueConnect(); return true;
   }
   void KeepFocusInFileArea() {
     if (!list_ || !IsDrawn() || !GetWidget() || !GetWidget()->IsActive()) return;
@@ -745,23 +962,22 @@ class NetworkPage : public views::View, public views::TextfieldController,
     if (focused && list_->Contains(focused)) RequestFocus();
   }
   void Busy(bool busy) {
-    if (busy) KeepFocusInFileArea();
+    if (busy && !automatic_reload_) KeepFocusInFileArea();
     busy_ = busy;
-    cancel_->SetVisible(busy);
-    list_->SetEnabled(!busy || reading_pages_);
-    pager_->SetEnabled(!busy || reading_pages_);
-    if (form_) form_->SetEnabled(!busy);
-    if (connection_widget_) connection_dialog_->SetButtonEnabled(ui::mojom::DialogButton::kOk, !busy);
+    cancel_->SetVisible(busy && !automatic_reload_);
+    list_->SetEnabled(!offline_ && (!busy || reading_pages_ || automatic_reload_));
+
+    if (connection_bubble_) connection_bubble_->SetBusy(busy);
     UpdateStatusPresentation();
     changed_.Run();
     if (!busy) ScheduleWatchRefresh();
   }
   void Watchdog() {
-    deadline_.Start(FROM_HERE, base::Seconds(40), this, &NetworkPage::Failed);
+    deadline_.Start(FROM_HERE, base::Seconds(40), this, &NetworkPage::TimedOut);
   }
   bool StartWorker() {
     if (running_) return true;
-    running_ = connection_.Start(base::BindOnce(&NetworkPage::Failed, weak_.GetWeakPtr()));
+    running_ = connection_.Start(base::BindOnce(&NetworkPage::Failed, weak_.GetWeakPtr()), server_address_);
     return running_;
   }
   void Home() {
@@ -769,26 +985,67 @@ class NetworkPage : public views::View, public views::TextfieldController,
     if (device_mode_) { if (connected_) Load({}, {}); else ShowCredentials(); return; }
     Stop(); running_ = false; share_.clear(); path_.clear(); server_address_.clear();
     ResetList();
-    servers_.clear(); SetStatus(Text(IDS_CRFILES_NETWORK_SEARCHING)); Busy(false);
-    if (!StartWorker()) { Failed(); return; }
+    discovered_.clear(); servers_.clear(); SetStatus(Text(IDS_CRFILES_REMOTE_SEARCHING)); Busy(false);
+    MergeSavedLocations(servers_);
+    if (!servers_.empty()) RenderServers();
+    if (!StartWorker()) { WorkerFailure(IDS_CRFILES_WORKER_START_ERROR); return; }
     ArmDiscoveryTimeout();
     Discover(false);
     poll_.Start(FROM_HERE, base::Seconds(3), base::BindRepeating(&NetworkPage::Discover, base::Unretained(this), false));
   }
   void ArmDiscoveryTimeout() {
     if (!servers_.empty() || empty_.IsRunning()) return;
-    SetStatus(Text(IDS_CRFILES_NETWORK_SEARCHING));
+    SetStatus(Text(IDS_CRFILES_REMOTE_SEARCHING));
     empty_.Start(FROM_HERE, base::Seconds(8), base::BindOnce([](base::WeakPtr<NetworkPage> page) {
       if (page && !page->connected_ && !page->busy_ && page->servers_.empty())
-        page->SetStatus(Text(IDS_CRFILES_NETWORK_NO_SERVERS));
+        page->SetStatus(Text(IDS_CRFILES_REMOTE_EMPTY));
     }, weak_.GetWeakPtr()));
   }
   void Cancel() {
+    if (offline_) {
+      reconnect_attempts_ = 3;
+      WorkerFailure(IDS_CRFILES_CANCELED); return;
+    }
     if (!deleting_.empty()) { cancel_delete_ = true; return; }
     Stop(); ResetList(); Busy(false); SetStatus(Text(IDS_CRFILES_CANCELED)); if (!device_mode_) Home(); }
-  void Failed() {
+  void TimedOut() { WorkerFailure(IDS_CRFILES_NETWORK_TIMEOUT); }
+  void Failed() { WorkerFailure(IDS_CRFILES_NETWORK_INTERRUPTED); }
+  void Reconnect() {
+    reconnect_timer_.Stop();
+    if (!offline_ || busy_ || connection_bubble_) return;
+    ++reconnect_attempts_;
+    if (!StartWorker()) { WorkerFailure(IDS_CRFILES_WORKER_START_ERROR); return; }
+    SetStatus(Text(IDS_CRFILES_NETWORK_CONNECTING));
+    Busy(true); Watchdog();
+    connection_.service()->Connect(server_address_, credentials_.user, credentials_.password,
+        credentials_.domain, share_, path_, base::BindOnce(&NetworkPage::Loaded, weak_.GetWeakPtr(), share_, path_));
+  }
+  void WorkerFailure(int reason) {
+    if (device_mode_ && snapshot_ && !authenticating_) {
+      // The previous snapshot is still useful. Never replay the interrupted
+      // operation. Only reconnect and enumerate the current directory.
+      offline_ = true; connected_ = false;
+      StopWatch(); StopThumbnails(); StopPreview(); CloseFileMenu();
+      deadline_.Stop(); apply_timer_.Stop(); reconnect_timer_.Stop();
+      automatic_reload_ = reading_pages_ = ordering_ = finish_pending_ = false;
+      ++order_id_; ++directory_request_; pending_history_ = -1;
+      incoming_.clear(); access_url_.clear(); download_.reset();
+      connection_.Stop(); running_ = false;
+      if (create_folder_done_) base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(FROM_HERE,
+          base::BindOnce(std::move(create_folder_done_), Error::kOffline));
+      if (!deleting_.empty()) {
+        delete_notice_ = Text(reason) + u" · " + DeletedCount();
+        deleting_.clear(); cancel_delete_ = false;
+      }
+      Busy(false);
+      SetStatus(delete_notice_.empty() ? Text(reason) : delete_notice_);
+      if (reconnect_attempts_ < 3 && !credentials_needed_) {
+        reconnect_timer_.Start(FROM_HERE, base::Seconds(2 << reconnect_attempts_), this, &NetworkPage::Reconnect);
+      }
+      return;
+    }
     if (!deleting_.empty()) {
-      auto notice = Text(IDS_CRFILES_NETWORK_DISCONNECTED) + u" · " + DeletedCount();
+      auto notice = Text(reason) + u" · " + DeletedCount();
       auto credentials = credentials_;
       credentials.location = {server_address_, share_, path_};
       StartConnection(std::move(credentials));
@@ -799,26 +1056,32 @@ class NetworkPage : public views::View, public views::TextfieldController,
     auto notice = std::move(delete_notice_);
     Stop(); running_ = false;
     Busy(false); ResetList();
-    SetStatus(notice.empty() ? Text(IDS_CRFILES_NETWORK_DISCONNECTED) : std::move(notice));
+    SetStatus(notice.empty() ? Text(reason) : std::move(notice));
   }
   void Discover(bool refresh) {
-    if (refresh) LOG(INFO) << "SMB page refresh requested; running=" << running_
+    if (refresh) LOG(INFO) << "Network page refresh requested; running=" << running_
                            << "; pending=" << discovering_;
     refresh_requested_ |= refresh;
     if (!running_ || device_mode_ || connected_ || busy_ || discovering_) return;
     discovering_ = true; Watchdog();
-    connection_.service()->Discover(std::exchange(refresh_requested_, false), base::BindOnce([](base::WeakPtr<NetworkPage> page, std::vector<mojom::SmbServerPtr> servers) {
+    connection_.discovery()->Discover(std::exchange(refresh_requested_, false), base::BindOnce([](base::WeakPtr<NetworkPage> page, std::vector<mojom::RemoteServerPtr> servers) {
       if (!page) return;
       page->discovering_ = false;
       if (page->connected_ || page->busy_) return;
       page->deadline_.Stop();
       // Keep the device serving as the connection bubble's anchor alive.
       // The next poll applies discovery changes after the bubble closes.
-      if (page->connection_widget_) return;
+      if (page->connection_bubble_ || (page->menu_runner_ && page->menu_runner_->IsRunning())) return;
+      std::set<std::string> discovered;
+      for (const auto& server : servers)
+        if (auto parsed = ParseRemoteLocation(server->url)) discovered.insert(parsed->server);
+      const bool same = discovered == page->discovered_;
+      page->discovered_ = std::move(discovered);
+      MergeSavedLocations(servers);
       // Do not replace controls while a pointer event is being dispatched.
-      if (page->servers_.size() == servers.size() && std::ranges::equal(page->servers_, servers,
-          [](const auto& a, const auto& b) { return a->name == b->name && a->address == b->address && a->port == b->port; })) return;
-      LOG(INFO) << "SMB page received server count=" << servers.size();
+      if (same && page->servers_.size() == servers.size() && std::ranges::equal(page->servers_, servers,
+          [](const auto& a, const auto& b) { return a->name == b->name && a->url == b->url && a->user == b->user; })) return;
+      LOG(INFO) << "Network page received server count=" << servers.size();
       page->servers_ = std::move(servers); page->RenderServers();
     }, weak_.GetWeakPtr()));
   }
@@ -826,6 +1089,7 @@ class NetworkPage : public views::View, public views::TextfieldController,
     FinishDrag(); drop_target_.reset(); drop_text_.clear();
     CloseFileMenu(); ++listing_generation_;
     KeepFocusInFileArea();
+    scroll_->StopMotion();
     list_ = nullptr;
     list_ = scroll_->SetContents(std::make_unique<views::View>());
     list_->SetLayoutManager(std::make_unique<views::BoxLayout>(views::BoxLayout::Orientation::kVertical, gfx::Insets(), 4));
@@ -838,34 +1102,77 @@ class NetworkPage : public views::View, public views::TextfieldController,
     const bool has_footer = static_cast<bool>(footer_changed_);
     auto text = drop_text_.empty() ? status_text_ : drop_text_;
     status_->SetText(text);
-    status_->SetVisible(!has_footer && !text.empty());
-    actions_->SetVisible(busy_ && !has_footer);
+    const bool show_state = !offline_ && !connected_ && (device_mode_ || servers_.empty()) && !text.empty();
+    UpdateFileState(state_, show_state ? text : std::u16string(), show_state && !busy_ && device_mode_);
+    scroll_->SetVisible(!show_state);
+    status_->SetVisible(!show_state && !has_footer && !text.empty());
+    reconnect_->SetVisible(offline_ && !busy_);
+    add_location_->SetVisible(!device_mode_ && !busy_);
+    actions_->SetVisible(!device_mode_ || (offline_ && !busy_) || (busy_ && !has_footer));
     if (!has_footer) return;
-    const bool summary = (!device_mode_ || connected_) && !busy_ && text.empty();
-    if (text.empty() && !busy_) {
+    const bool blocking = busy_ && !automatic_reload_;
+    const bool summary = (!device_mode_ || connected_) && !blocking && text.empty();
+    if (text.empty() && !blocking) {
       if (connected_) {
-        text = visible_entries_.empty() ? Text(IDS_CRFILES_EMPTY) :
-            base::NumberToString16(visible_entries_.size()) + u" " + Text(IDS_CRFILES_ITEMS) + u" · " +
-            base::NumberToString16(selected_.size()) + u" " + Text(IDS_CRFILES_SELECTED);
-        if (summary && shared_directory && !selected_.empty()) {
-          uint64_t selected_bytes = 0;
-          bool has_selected_file = false;
-          constexpr uint64_t max_bytes = std::numeric_limits<int64_t>::max();
-          for (const auto& entry : visible_entries_) {
-            if (!entry->directory && selected_.contains(entry->name)) {
-              has_selected_file = true;
-              selected_bytes += std::min(entry->size, max_bytes - selected_bytes);
-            }
-          }
-          // Match the local footer: count regular files only, without walking
-          // folders. Saturate untrusted sizes before formatting the total.
-          if (has_selected_file || selected_.size() > 1)
-            text += u" · " + ui::FormatBytes(base::ByteSize(selected_bytes));
+        text = Visible().empty() ? std::u16string() :
+            base::NumberToString16(Visible().size()) + u" " + Text(IDS_CRFILES_ITEMS);
+        if (summary && !selected_.empty()) {
+          text = base::NumberToString16(selected_.size()) + u" " + Text(IDS_CRFILES_SELECTED);
+          const auto stats = selected_.Summary([&](const auto& name) -> std::optional<uint64_t> {
+            auto i = snapshot_->positions.Find(name);
+            if (!i || Visible()[*i]->directory) return {};
+            return Visible()[*i]->size;
+          });
+          if (shared_directory && stats.files) text += u" · " + ui::FormatBytes(base::ByteSize(stats.bytes));
         }
       } else if (!device_mode_ && !servers_.empty())
         text = base::NumberToString16(servers_.size()) + u" " + Text(IDS_CRFILES_ITEMS);
     }
-    footer_changed_.Run(NetworkFooterState{true, busy_, connected_, shared_directory, summary, std::move(text), WriteAccess()});
+    footer_changed_.Run(NetworkFooterState{!show_state || blocking, blocking, connected_, shared_directory, summary, std::move(text),
+        WriteAccess(), !capabilities_ || capabilities_->can_mkdir, !capabilities_ || capabilities_->can_put});
+  }
+  void EditLocation(std::string previous) {
+    if (busy_ || device_mode_) return;
+    auto dialog = std::make_unique<views::DialogDelegate>();
+    dialog->SetTitle(Text(IDS_CRFILES_NETWORK_SAVE_LOCATION));
+    auto form = std::make_unique<views::View>();
+    form->SetLayoutManager(std::make_unique<views::BoxLayout>(views::BoxLayout::Orientation::kVertical, gfx::Insets(16), 10));
+    auto field = [&](int id) {
+      auto* input = form->AddChildView(std::make_unique<views::Textfield>());
+      input->SetPlaceholderText(Text(id));
+      input->SetAccessibleName(Text(id));
+      input->SetPreferredSize(gfx::Size(400, 36));
+      return input;
+    };
+    auto* address = field(IDS_CRFILES_DEVICE_ADDRESS);
+    address->SetText(base::UTF8ToUTF16(previous));
+    address->SetPlaceholderText(u"smb://  ·  webdavs://");
+    auto* alias = field(IDS_CRFILES_DISPLAY_NAME);
+    auto saved = SavedNetworkLocations();
+    if (auto* record = saved.FindDict(previous); record && record->FindString("alias"))
+      alias->SetText(base::UTF8ToUTF16(*record->FindString("alias")));
+    auto* error = form->AddChildView(std::make_unique<views::Label>());
+    error->SetEnabledColor(ui::kColorSysError);
+    error->SetMultiLine(true);
+    error->SetVisible(false);
+    dialog->SetInitiallyFocusedView(address);
+    dialog->SetAcceptCallbackWithClose(base::BindRepeating([](base::WeakPtr<NetworkPage> page,
+        std::string original, views::Textfield* url, views::Textfield* name, views::Label* warning) {
+      if (!page) return true;
+      auto parsed = ParseRemoteLocation(base::UTF16ToUTF8(url->GetText()));
+      const bool valid = parsed && RemoteEnabled(parsed->server);
+      if (!valid || name->GetText().size() > 128 ||
+          !EditNetworkLocation(original, parsed->Url(), base::UTF16ToUTF8(name->GetText()))) {
+        warning->SetText(Text(valid ? IDS_CRFILES_NETWORK_SAVE_ERROR : IDS_CRFILES_REMOTE_ADDRESS));
+        warning->SetVisible(true);
+        url->SetInvalid(!valid);
+        return false;
+      }
+      page->Home();
+      return true;
+    }, weak_.GetWeakPtr(), previous, base::Unretained(address), base::Unretained(alias), base::Unretained(error)));
+    dialog->SetContentsView(std::move(form));
+    ShowCrFilesDialog(std::move(dialog), GetWidget());
   }
   void OpenDevice(std::string address) {
     if (busy_) return;
@@ -875,13 +1182,13 @@ class NetworkPage : public views::View, public views::TextfieldController,
   }
   void ShowDeviceConnection(const std::string& address) {
     if (device_mode_ || busy_) return;
-    const auto location = ParseSmbLocation("smb://" + address);
+    const auto location = ParseRemoteLocation(address);
     if (!location) return;
     for (size_t i = 0; i < servers_.size(); ++i) {
       const auto& server = servers_[i];
-      const auto endpoint = server->address + (server->port == 445 ? std::string() : ":" + base::NumberToString(server->port));
+      const auto& endpoint = server->url;
       if (endpoint != address) continue;
-      ShowConnection(NetworkFileNameAnchor(list_, i), base::UTF8ToUTF16(server->name), location->Url());
+      ShowConnection(NetworkFileNameAnchor(list_, i), base::UTF8ToUTF16(server->name), *location, server->user);
       return;
     }
   }
@@ -889,32 +1196,21 @@ class NetworkPage : public views::View, public views::TextfieldController,
     if (device_mode_) return;
     if (!servers_.empty()) empty_.Stop();
     KeepFocusInFileArea();
+    scroll_->StopMotion();
     list_ = nullptr;
-    list_ = scroll_->SetContents(CreateNetworkDevicesView(servers_, icons_, icon_size_, server_icon_,
+    list_ = scroll_->SetContents(CreateNetworkDevicesView(servers_, discovered_, icons_, icon_size_, server_icon_, this,
         base::BindRepeating(&NetworkPage::OpenDevice, weak_.GetWeakPtr())));
-    SetStatus(servers_.empty() ? Text(empty_.IsRunning() ? IDS_CRFILES_NETWORK_SEARCHING : IDS_CRFILES_NETWORK_NO_SERVERS) : std::u16string());
+    SetStatus(servers_.empty() ? Text(empty_.IsRunning() ? IDS_CRFILES_REMOTE_SEARCHING : IDS_CRFILES_REMOTE_EMPTY) : std::u16string());
     if (server_icon_.isNull() && !icon_loading_) {
       icon_loading_ = true;
       base::ThreadPool::PostTaskAndReplyWithResult(FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE},
           base::BindOnce(&LoadNetworkServerIcon, icon_size_), base::BindOnce(
-              [](base::WeakPtr<NetworkPage> page, int edge, gfx::ImageSkia image) {
+              [](base::WeakPtr<NetworkPage> page, int edge, FileIcon image) {
                 if (!page || page->icon_size_ != edge) return;
                 page->icon_loading_ = false; page->server_icon_ = std::move(image);
                 if (!page->device_mode_) SetNetworkDevicesImage(page->list_, page->server_icon_);
               }, weak_.GetWeakPtr(), icon_size_));
     }
-  }
-  void Connect() {
-    if (busy_ || !connection_widget_ || connection_widget_->IsClosed()) return;
-    std::string address = connection_address_;
-    base::TrimWhitespaceASCII(address, base::TRIM_ALL, &address);
-    if (!base::StartsWith(address, "smb://", base::CompareCase::INSENSITIVE_ASCII)) address = "smb://" + address;
-    const auto location = ParseSmbLocation(address);
-    if (!location) { ConnectionStatus(IDS_CRFILES_NETWORK_ADDRESS_ERROR, ConnectionMessageKind::kError); return; }
-    SmbCredentials credentials{*location, base::UTF16ToUTF8(user_->GetText()),
-        base::UTF16ToUTF8(password_->GetText()), base::UTF16ToUTF8(domain_->GetText())};
-    password_->SetText({});
-    BeginAuthentication(std::move(credentials));
   }
   bool CancelAuthentication() {
     const bool canceled = std::exchange(authenticating_, false);
@@ -926,125 +1222,228 @@ class NetworkPage : public views::View, public views::TextfieldController,
     Busy(false);
     if (connected_) UpdateListingStatus();
     else if (!device_mode_ && servers_.empty())
-      SetStatus(Text(empty_.IsRunning() ? IDS_CRFILES_NETWORK_SEARCHING : IDS_CRFILES_NETWORK_NO_SERVERS));
+      SetStatus(Text(empty_.IsRunning() ? IDS_CRFILES_REMOTE_SEARCHING : IDS_CRFILES_REMOTE_EMPTY));
     else SetStatus({});
   }
-  void BeginAuthentication(SmbCredentials credentials) {
+  void BeginAuthentication(RemoteCredentials credentials, RemoteLoginPreferences preferences) {
+    if (busy_ || !connection_bubble_ || !connection_bubble_->IsOpen()) return;
     CancelAuthentication();
     authenticating_ = true; Busy(true); deadline_.Stop();
-    ConnectionStatus(IDS_CRFILES_NETWORK_CONNECTING, ConnectionMessageKind::kProgress);
     SetStatus(Text(IDS_CRFILES_NETWORK_CONNECTING));
-    authentication_connection_ = std::make_unique<SmbConnection>();
+    authentication_connection_ = std::make_unique<RemoteConnection>();
     if (!authentication_connection_->Start(base::BindOnce(&NetworkPage::AuthenticationFailed,
-            authentication_weak_.GetWeakPtr(), IDS_CRFILES_NETWORK_DISCONNECTED))) {
-      AuthenticationFailed(IDS_CRFILES_NETWORK_DISCONNECTED); return;
+            authentication_weak_.GetWeakPtr(), IDS_CRFILES_NETWORK_INTERRUPTED), credentials.location.server)) {
+      AuthenticationFailed(IDS_CRFILES_WORKER_START_ERROR); return;
     }
     authentication_deadline_.Start(FROM_HERE, base::Seconds(40), base::BindOnce(&NetworkPage::AuthenticationFailed,
-        authentication_weak_.GetWeakPtr(), IDS_CRFILES_NETWORK_DISCONNECTED));
+        authentication_weak_.GetWeakPtr(), IDS_CRFILES_NETWORK_TIMEOUT));
     // Keep discovery and any existing authenticated directory intact while the
     // submitted credentials are checked in a separate worker.
     const auto& location = credentials.location;
     authentication_connection_->service()->Connect(location.server, credentials.user, credentials.password, credentials.domain,
         location.share, location.path, base::BindOnce(&NetworkPage::Authenticated,
-            authentication_weak_.GetWeakPtr(), credentials));
+            authentication_weak_.GetWeakPtr(), credentials, preferences));
   }
   void AuthenticationFailed(int message) {
     CancelAuthentication(); RestoreAuthenticationStatus();
-    ConnectionStatus(message, ConnectionMessageKind::kError);
-    if (password_ && connection_widget_ && !connection_widget_->IsClosed()) password_->RequestFocus();
+    if (connection_bubble_) connection_bubble_->ShowError(message,
+        message == IDS_CRFILES_DAV_AUTH || message == IDS_CRFILES_NETWORK_AUTH_ERROR);
   }
-  void Authenticated(SmbCredentials credentials, mojom::SmbListingPtr listing) {
-    if (listing->error != Error::kOk) { AuthenticationFailed(ErrorText(listing->error)); return; }
+  void Authenticated(RemoteCredentials credentials, RemoteLoginPreferences preferences, mojom::RemoteListingPtr listing) {
+    if (!connection_bubble_ || !connection_bubble_->IsOpen()) { CloseConnection(); return; }
+    if (listing->error != Error::kOk) { AuthenticationFailed(IsWebDavServer(credentials.location.server) && listing->error == Error::kAccessDenied ? IDS_CRFILES_DAV_AUTH : RemoteErrorText(listing->error)); return; }
     authentication_deadline_.Stop(); authenticating_ = false;
-    auto session = std::make_unique<ConnectedSmbSession>();
+    const bool save_failed = preferences.save_location.has_value() &&
+        !SaveNetworkLocation(credentials.location.Url(), credentials.user, credentials.domain, *preferences.save_location);
+    if (preferences.remember_password.has_value()) {
+      std::optional<vault::Login> login;
+      if (*preferences.remember_password) login = vault::Login{credentials.user, credentials.password, credentials.domain};
+      vault::SaveLogin(credentials.location.Url(), std::move(login),
+          base::BindOnce([](base::WeakPtr<NetworkPage> page, bool success) {
+            if (page && !success) page->SetStatus(Text(IDS_CRFILES_DAV_STORE_ERROR));
+          }, vault_weak_.GetWeakPtr()));
+    }
+    auto session = std::make_unique<ConnectedRemoteSession>();
     session->credentials = std::move(credentials);
     session->listing = std::move(listing);
     session->connection = std::move(authentication_connection_);
     const bool reuse_page = device_mode_ && session->credentials.location.server == server_address_;
     CloseConnection(); RestoreAuthenticationStatus();
+    auto page = vault_weak_.GetWeakPtr();
     if (reuse_page) AdoptSession(std::move(session));
     else open_device_.Run(std::move(session));
+    if (page && save_failed) page->SetStatus(Text(IDS_CRFILES_NETWORK_SAVE_ERROR));
+  }
+  void YieldBackgroundRefresh() {
+    if (!automatic_reload_ || !connected_ || !busy_) return;
+    // Let explicit actions use the last complete snapshot. Late List and
+    // NextPage replies cannot replace it while an action is in progress.
+    ++directory_request_; ++order_id_;
+    deadline_.Stop(); apply_timer_.Stop();
+    automatic_reload_ = reading_pages_ = ordering_ = finish_pending_ = false;
+    incoming_.clear();
+    full_reload_ = true; watch_dirty_ = true;
+    Busy(false);
   }
   void Load(std::string share, std::string path, bool automatic = false) {
-    if ((busy_ && !reading_pages_) || !running_) return;
+    if ((busy_ && !reading_pages_ && !automatic_reload_) || !running_) return;
     automatic_reload_ = automatic;
-    if (share == share_ && path == path_) { watch_dirty_ = false; watch_refresh_.Stop(); }
+    if (share == share_ && path == path_) { watch_dirty_ = false; full_reload_ = false; changed_names_.clear(); watch_refresh_.Stop(); }
     ++directory_request_; reading_pages_ = false;
+    ++order_id_; ordering_ = finish_pending_ = false; apply_timer_.Stop();
     if (!automatic) { CloseFileMenu(); CloseConnection(); SetStatus(Text(IDS_CRFILES_LOADING)); }
     Busy(true); Watchdog();
-    connection_.service()->List(share, path, false, base::BindOnce(&NetworkPage::Loaded, weak_.GetWeakPtr(), share, path));
+    connection_.service()->List(share, path, false, base::BindOnce([](base::WeakPtr<NetworkPage> page, uint64_t request,
+        std::string requested_share, std::string requested_path, mojom::RemoteListingPtr listing) {
+      if (page && page->directory_request_ == request)
+        page->Loaded(std::move(requested_share), std::move(requested_path), std::move(listing));
+    }, weak_.GetWeakPtr(), directory_request_, share, path));
   }
-  void Loaded(std::string share, std::string path, mojom::SmbListingPtr listing) {
+  void Loaded(std::string share, std::string path, mojom::RemoteListingPtr listing) {
     deadline_.Stop();
     if (listing->error != Error::kOk) {
+      const auto error = listing->error;
+      if (snapshot_ && (offline_ || error == Error::kOffline || error == Error::kTimeout ||
+          (error == Error::kFailed && !IsWebDavServer(server_address_)))) {
+        credentials_needed_ = error == Error::kAccessDenied;
+        if (error != Error::kFailed && error != Error::kOffline && error != Error::kTimeout)
+          reconnect_attempts_ = 3;
+        WorkerFailure(RemoteErrorText(error));
+        if (credentials_needed_) RequestCredentialsFor(error);
+        return;
+      }
       Busy(false);
       if (automatic_reload_) {
         automatic_reload_ = false;
+        if (error == Error::kAccessDenied) {
+          credentials_needed_ = true; credential_url_ = Url(); StopWatch();
+          SetStatus(Text(RemoteErrorText(error))); return;
+        }
         listing_limited_ = true; SetStatus(Text(IDS_CRFILES_NETWORK_PARTIAL_LIST));
         return;
       }
-      auto message = Text(connected_ && listing->error == Error::kAccessDenied ? IDS_CRFILES_NETWORK_ERROR : ErrorText(listing->error));
+      const int failure = listing->error == Error::kAccessDenied && IsWebDavServer(server_address_) ?
+          IDS_CRFILES_DAV_AUTH : RemoteErrorText(listing->error);
+      auto message = Text(failure);
       if (!delete_notice_.empty()) message += u" · " + std::exchange(delete_notice_, {});
       SetStatus(std::move(message));
-      ConnectionStatus(ErrorText(listing->error), ConnectionMessageKind::kError);
-      if (password_ && connection_widget_ && !connection_widget_->IsClosed()) password_->RequestFocus();
       pending_history_ = -1;
       credentials_needed_ = listing->error == Error::kAccessDenied;
-      if (credentials_needed_) credential_url_ = SmbLocation{server_address_, share, path}.Url();
-      if (device_mode_ && credentials_needed_ && !connection_widget_) {
-        ShowCredentials(); ConnectionStatus(ErrorText(listing->error), ConnectionMessageKind::kError);
-      }
+      if (credentials_needed_) credential_url_ = RemoteLocation{server_address_, share, path}.Url();
+      if (device_mode_ && credentials_needed_ && !connection_bubble_) ShowCredentials();
+      if (connection_bubble_) connection_bubble_->ShowError(failure, false);
       return;
     }
     CloseConnection();
+    offline_ = false; reconnect_timer_.Stop();
     const bool same_folder = share_ == share && path_ == path;
-    if (!same_folder) { page_start_ = 0; selected_.clear(); anchor_.reset(); cursor_.reset(); }
+    if (!same_folder || !automatic_reload_) {
+      thumbnail_failures_.Clear();
+      thumbnails_blocked_ = false;
+      thumbnail_rows_.clear();
+    }
+    if (!same_folder) {
+      selected_.clear(); anchor_.reset(); cursor_.reset(); navigation_.Reset();
+      StopPreview(); snapshot_.reset(); ResetList(); StopThumbnails(); poll_seconds_ = 30; marquee_active_ = false;
+    }
     connected_ = true; credentials_needed_ = false; credential_url_.clear(); share_ = std::move(share); path_ = std::move(path);
     if (pending_history_ >= 0) history_index_ = std::exchange(pending_history_, -1);
     else if (history_index_ < 0 || history_[history_index_] != Url()) {
       history_.resize(history_index_ + 1); history_.push_back(Url()); history_index_ = history_.size() - 1;
     }
+    capabilities_ = std::move(listing->capabilities);
     UpdateWatch();
     write_access_ = listing->write_access;
-    entries_ = std::move(listing->entries);
+    incoming_.clear();
+    AppendBatch(incoming_, std::move(listing->entries));
+    read_failed_ = false;
     listing_limited_ = listing->limited;
     reading_pages_ = listing->more;
-    Busy(reading_pages_);
-    // Keep the old sorted page (including its scroll offset and selection)
-    // visible while a refresh replaces its metadata in the background.
-    refreshing_listing_ = same_folder && reading_pages_ && !visible_entries_.empty();
-    if (!refreshing_listing_) RenderListing(same_folder);
-    next_render_count_ = std::max(kRowsPerPage, entries_.size() * 2);
+    refreshing_listing_ = same_folder && snapshot_;
+    if (!reading_pages_) { FinishReading(); return; }
+    Busy(true);
+    if (!refreshing_listing_) {
+      entries_ = ShareDirectoryData(incoming_);
+      RenderListing(false);
+    }
+    next_render_count_ = std::max<size_t>(512, incoming_.size() * 2);
     next_render_time_ = base::TimeTicks::Now() + base::Milliseconds(500);
-    if (reading_pages_) ReadNextPage();
-    else ListingFinished();
+    ReadNextPage();
+  }
+  void FinishReading() {
+    reading_pages_ = false;
+    if (read_failed_ && refreshing_listing_) {
+      incoming_.clear();
+      Busy(false); ListingFinished();
+      return;
+    }
+    entries_ = ShareDirectoryData(std::move(incoming_));
+    RenderListing(refreshing_listing_, true);
   }
   void ReadNextPage() {
-    if (!automatic_reload_) SetStatus(Text(IDS_CRFILES_LOADING) + u" · " + base::NumberToString16(entries_.size()));
+    if (!automatic_reload_) SetStatus(Text(IDS_CRFILES_LOADING) + u" · " + base::NumberToString16(incoming_.size()));
     Watchdog();
     connection_.service()->NextPage(base::BindOnce(&NetworkPage::PageReceived, weak_.GetWeakPtr(), directory_request_));
   }
-  void PageReceived(uint64_t request, mojom::SmbListingPtr page) {
+  void PageReceived(uint64_t request, mojom::RemoteListingPtr page) {
     if (!reading_pages_ || request != directory_request_) return;
     deadline_.Stop();
+    if (snapshot_ && (page->error == Error::kOffline || page->error == Error::kTimeout ||
+        (page->error == Error::kFailed && !IsWebDavServer(server_address_)))) {
+      WorkerFailure(RemoteErrorText(page->error)); return;
+    }
+    read_failed_ = page->error != Error::kOk;
+    listing_limited_ |= page->limited || read_failed_;
     if (page->error == Error::kOk) {
-      for (auto& entry : page->entries) entries_.push_back(std::move(entry));
+      AppendBatch(incoming_, std::move(page->entries));
       if (page->more) {
-        if (!refreshing_listing_ && entries_.size() >= next_render_count_ && base::TimeTicks::Now() >= next_render_time_) {
+        if (!refreshing_listing_ && !ordering_ && incoming_.size() >= next_render_count_ &&
+            base::TimeTicks::Now() >= next_render_time_) {
+          entries_ = ShareDirectoryData(incoming_);
           RenderListing(true);
-          next_render_count_ = entries_.size() * 2;
+          next_render_count_ = incoming_.size() * 2;
           next_render_time_ = base::TimeTicks::Now() + base::Milliseconds(500);
         }
         ReadNextPage(); return;
       }
     }
-    reading_pages_ = false;
-    listing_limited_ = page->limited || page->error != Error::kOk;
-    Busy(false);
-    if (refreshing_listing_ || rendered_entries_ != entries_.size()) RenderListing(true);
-    ListingFinished();
+    FinishReading();
+  }
+  void ApplyAccess(mojom::RemoteWriteAccess put, mojom::RemoteWriteAccess mkdir) {
+    if (!capabilities_) return;
+    capabilities_->put_access = put;
+    capabilities_->mkdir_access = mkdir;
+    capabilities_->can_put = put != mojom::RemoteWriteAccess::kReadOnly;
+    capabilities_->can_mkdir = mkdir != mojom::RemoteWriteAccess::kReadOnly;
+    // ADD_FILE and ADD_SUBDIRECTORY say nothing about existing objects.
+    write_access_ = put;
+    UpdateStatusPresentation();
+  }
+  void QueryAccess() {
+    if (!capabilities_ || !capabilities_->check_access || !connected_) return;
+    if (access_url_ == Url() && access_until_ > base::TimeTicks::Now()) {
+      ApplyAccess(cached_put_, cached_mkdir_); return;
+    }
+    connection_.service()->ProbeAccess(share_, path_, base::BindOnce(
+        [](base::WeakPtr<NetworkPage> page, uint64_t request, mojom::RemoteWriteAccess put,
+           mojom::RemoteWriteAccess mkdir) {
+          if (!page || !page->connected_ || page->directory_request_ != request) return;
+          page->access_url_ = page->Url();
+          page->cached_put_ = put; page->cached_mkdir_ = mkdir;
+          page->access_until_ = base::TimeTicks::Now() + base::Seconds(15);
+          page->ApplyAccess(put, mkdir);
+        }, weak_.GetWeakPtr(), directory_request_));
   }
   void ListingFinished() {
+    if (restored_scroll_ && !read_failed_ && connected_) {
+      scroll_->DeprecatedLayoutImmediately();
+      scroll_->StopMotion();
+      scroll_->ScrollToOffset(gfx::PointF(0, *restored_scroll_));
+      restored_scroll_.reset();
+    }
+    if (!read_failed_) reconnect_attempts_ = 0;
+    QueryAccess();
+    ScheduleThumbnails();
     const bool automatic = std::exchange(automatic_reload_, false);
     // A background refresh should preserve operation feedback such as confirmed
     // deletions or the result of opening a local copy.
@@ -1055,123 +1454,409 @@ class NetworkPage : public views::View, public views::TextfieldController,
     if (!delete_notice_.empty()) { SetStatus(std::exchange(delete_notice_, {})); return; }
     SetStatus(listing_limited_ ? Text(share_.empty() ? IDS_CRFILES_NETWORK_LIMIT : IDS_CRFILES_NETWORK_PARTIAL_LIST) : std::u16string());
   }
-  void ChangePage(bool forward) {
-    if (forward && page_start_ + kRowsPerPage < visible_entries_.size()) page_start_ += kRowsPerPage;
-    else if (!forward && page_start_ >= kRowsPerPage) page_start_ -= kRowsPerPage;
-    else return;
-    cursor_.reset(); anchor_.reset();
-    RenderRows(false);
+  const RemoteRows& Visible() const {
+    static const base::NoDestructor<RemoteRows> empty;
+    return snapshot_ ? snapshot_->rows : *empty;
+  }
+  RemoteRows SelectedRows() const {
+    RemoteRows rows;
+    if (!snapshot_ || selected_.empty()) return rows;
+    rows.reserve(selected_.size());
+    // Preserve displayed order while avoiding a whole-directory scan for
+    // common actions such as copying one file or opening its context menu.
+    if (selected_.size() < Visible().size() / 2) {
+      std::vector<size_t> indices;
+      indices.reserve(selected_.size());
+      for (const auto& name : selected_) {
+        if (auto index = snapshot_->positions.Find(name)) indices.push_back(*index);
+      }
+      std::ranges::sort(indices);
+      for (size_t index : indices) rows.push_back(Visible()[index]);
+    } else {
+      for (const auto& entry : Visible()) if (selected_.contains(entry->name)) rows.push_back(entry);
+    }
+    return rows;
   }
   std::optional<size_t> EntryIndex(views::View* row) const {
-    const auto index = NetworkFileIndex(list_, row);
-    return index ? std::optional<size_t>(page_start_ + *index) : std::nullopt;
+    return NetworkFileIndex(list_, row);
   }
-  void RenderListing(bool preserve_scroll = true) {
-    rendered_entries_ = entries_.size();
-    visible_entries_.clear();
-    std::ranges::sort(entries_, [this](const auto& a, const auto& b) {
-      if (a->directory != b->directory) return a->directory > b->directory;
-      switch (sort_) {
-        case 1: return base::ToLowerASCII(a->name) > base::ToLowerASCII(b->name);
-        case 2: if (a->modified != b->modified) return a->modified > b->modified; break;
-        case 3: if (a->modified != b->modified) return a->modified < b->modified; break;
-        case 4: if (a->size != b->size) return a->size > b->size; break;
-        case 5: if (EntryType(*a) != EntryType(*b)) return EntryType(*a) < EntryType(*b); break;
-        case 6: if (a->size != b->size) return a->size < b->size; break;
-        case 7: if (EntryType(*a) != EntryType(*b)) return EntryType(*a) > EntryType(*b); break;
-        case 8: if (a->created != b->created) return a->created < b->created; break;
-        case 9: if (a->created != b->created) return a->created > b->created; break;
+  void RenderListing(bool preserve_scroll = true, bool finish = false) {
+    ordering_ = true;
+    finish_pending_ |= finish;
+    apply_timer_.Stop();
+    if (cancel_sort_) *cancel_sort_ = true;
+    cancel_sort_ = std::make_shared<std::atomic_bool>(false);
+    const auto ticket = ++order_id_;
+    base::ThreadPool::PostTaskAndReplyWithResult(FROM_HERE, {base::TaskPriority::USER_VISIBLE},
+        base::BindOnce(&SortRemote, entries_, snapshot_, sort_, show_hidden_ || share_.empty(), cancel_sort_),
+        base::BindOnce(&NetworkPage::ApplyListing, weak_.GetWeakPtr(), ticket, preserve_scroll));
+  }
+  void ApplyListing(uint64_t ticket, bool preserve_scroll, Snapshot next) {
+    if (ticket != order_id_ || !connected_ || !next) return;
+    if (marquee_active_ || !NetworkDrag().token.empty() || (menu_runner_ && menu_runner_->IsRunning()) ||
+        (automatic_reload_ && (connection_bubble_ || IsCrFilesWindowBlockedByModal(GetWidget())))) {
+      apply_timer_.Start(FROM_HERE, base::Milliseconds(150),
+          base::BindOnce(&NetworkPage::ApplyListing, weak_.GetWeakPtr(), ticket, preserve_scroll, std::move(next)));
+      return;
+    }
+    ordering_ = false;
+    const bool finish = std::exchange(finish_pending_, false);
+    const bool identical = next == snapshot_ || (next->unchanged && snapshot_);
+    if (automatic_reload_) {
+      poll_seconds_ = identical ? std::min(120, poll_seconds_ * 2) : 15;
+      if (!watch_url_.empty() && capabilities_ && !capabilities_->can_watch)
+        watch_recovery_.Start(FROM_HERE, base::Seconds(poll_seconds_), this, &NetworkPage::RetryWatch);
+    }
+    if (!identical || rebuild_) {
+      const auto previous = snapshot_;
+      const size_t top = VisibleNetworkRows(list_).first;
+      auto offset = scroll_->CurrentOffset();
+      const int row_y = NetworkRowY(list_, top);
+      auto remap = [&](std::optional<size_t> i) -> std::optional<size_t> {
+        return i && *i < Visible().size() ? next->positions.Find(Visible()[*i]->name) : std::nullopt;
+      };
+      auto new_top = remap(top);
+      int anchor_y = row_y;
+      if (!new_top && preserve_scroll && top < Visible().size()) {
+        const auto end = std::min(Visible().size(), VisibleNetworkRows(list_).second);
+        for (size_t i = top + 1; i < end; ++i) {
+          new_top = remap(i);
+          if (new_top) { anchor_y = NetworkRowY(list_, i); break; }
+        }
       }
-      return base::ToLowerASCII(a->name) < base::ToLowerASCII(b->name);
-    });
-    for (const auto& entry : entries_) {
-      // Shares are service names; hidden-file filtering starts inside a share.
-      if (!share_.empty() && !show_hidden_ && entry->name.starts_with('.')) continue;
-      visible_entries_.push_back(entry.Clone());
+      cursor_ = remap(cursor_); anchor_ = remap(anchor_);
+      selected_.Retain([&](const auto& name) {
+        const auto target = next->positions.Find(name);
+        if (!target) return false;
+        if (!previous || IsWebDavServer(server_address_)) return true;
+        const auto source = previous->positions.Find(name);
+        if (!source) return false;
+        const auto& before = *previous->rows[*source];
+        const auto& after = *next->rows[*target];
+        return before.directory == after.directory && before.file_id == after.file_id &&
+            before.created == after.created && (before.directory ||
+            (before.size == after.size && before.modified == after.modified));
+      });
+      snapshot_ = std::move(next);
+      if (rebuild_ || !previous) RenderRows(preserve_scroll);
+      else {
+        ++listing_generation_;
+        // Remap only identical entries. A changed ETag or size invalidates
+        // both a displayed thumbnail and any outstanding download/decode.
+        auto retained = [&](size_t index) -> std::optional<size_t> {
+          if (index >= previous->rows.size()) return {};
+          const auto& entry = previous->rows[index];
+          auto target = snapshot_->positions.Find(entry->name);
+          if (!target || *entry != *Visible()[*target]) return {};
+          return target;
+        };
+        std::set<size_t> ready;
+        for (size_t index : thumbnail_rows_)
+          if (auto target = retained(index)) ready.insert(*target);
+        thumbnail_rows_ = std::move(ready);
+        for (size_t lane = 0; lane < readers_.size(); ++lane) {
+          auto& slot = readers_[lane];
+          if (!slot.row) continue;
+          if (auto target = retained(*slot.row)) slot.row = *target;
+          else StopReader(lane);
+        }
+        ReconcileNetworkRows(list_, previous->rows, Visible(),
+            [&](const std::string& name) { return snapshot_->positions.Find(name); });
+        scroll_->DeprecatedLayoutImmediately();
+        if (new_top && preserve_scroll) {
+          offset.set_y(offset.y() + NetworkRowY(list_, *new_top) - anchor_y);
+          if (scroll_->CurrentOffset() != offset) {
+            scroll_->StopMotion();
+            scroll_->ScrollToOffset(offset);
+          }
+        }
+        UpdateRows(); UpdateSelection();
+      }
     }
-    if (!reading_pages_) {
-      std::set<std::string> retained;
-      for (const auto& entry : visible_entries_) if (selected_.contains(entry->name)) retained.insert(entry->name);
-      selected_ = std::move(retained);
-    }
-    page_start_ = visible_entries_.empty() ? 0 : std::min(page_start_, (visible_entries_.size() - 1) / kRowsPerPage * kRowsPerPage);
-    cursor_.reset(); anchor_.reset();
-    RenderRows(preserve_scroll);
+    if (finish) { Busy(false); ListingFinished(); ViewportChanged(); }
+    else UpdateStatusPresentation();
+  }
+  NetworkColumns Columns() const {
+    return share_.empty() ? NetworkColumns{false, false, false, false, columns_.widths} : columns_;
+  }
+  void ChangeSort(int mode) {
+    if (!connected_ || mode == sort_) return;
+    sort_ = mode;
+    sorted_.Run(sort_);
+    rebuild_ = true;
+    RenderListing();
+  }
+  void Resize(size_t column, int width) {
+    if (columns_.widths[column] == width) return;
+    columns_.widths[column] = width;
+    SetNetworkColumnWidths(list_, Columns());
+    if (resize_) resize_.Run(column, width);
   }
   void RenderRows(bool preserve_scroll) {
+    rebuild_ = false; marquee_active_ = false;
+    StopThumbnails(); thumbnail_rows_.clear();
     const auto offset = preserve_scroll ? scroll_->CurrentOffset() : gfx::PointF();
     FinishDrag(); drop_target_.reset(); drop_text_.clear();
     CloseFileMenu(); KeepFocusInFileArea();
-    const auto generation = ++listing_generation_;
-    const size_t start = std::min(page_start_, visible_entries_.size());
-    const auto rows = base::span(visible_entries_).subspan(start).first(
-        std::min(kRowsPerPage, visible_entries_.size() - start));
-    pager_->SetVisible(visible_entries_.size() > kRowsPerPage);
-    previous_page_->SetEnabled(start > 0);
-    next_page_->SetEnabled(start + rows.size() < visible_entries_.size());
-    page_number_->SetText(base::NumberToString16(start / kRowsPerPage + 1) + u" / " +
-        base::NumberToString16(std::max<size_t>(1, (visible_entries_.size() + kRowsPerPage - 1) / kRowsPerPage)));
+    ++listing_generation_;
     scroll_->SetHorizontalScrollBarMode(icons_ ? views::ScrollView::ScrollBarMode::kDisabled : views::ScrollView::ScrollBarMode::kEnabled);
+    scroll_->StopMotion();
     list_ = nullptr;
-    const auto columns = share_.empty() ? NetworkColumns{false, false, false, false} : columns_;
-    list_ = scroll_->SetContents(CreateNetworkFilesView(rows, icons_, icon_size_, columns, this,
-        base::BindRepeating([](base::WeakPtr<NetworkPage> page, size_t i, bool activate, const ui::Event& event) {
-          if (page) page->SelectIndex(page->page_start_ + i, activate, event);
-        }, weak_.GetWeakPtr())));
+    list_ = scroll_->SetContents(CreateNetworkFilesView(Visible().size(), icons_, icon_size_, Columns(), this, sort_,
+        base::BindRepeating(&NetworkPage::ChangeSort, weak_.GetWeakPtr()),
+        base::BindRepeating(&NetworkPage::Resize, weak_.GetWeakPtr()),
+        base::BindRepeating(&NetworkPage::ViewportChanged, weak_.GetWeakPtr()),
+        base::BindRepeating(&NetworkPage::CommitName, weak_.GetWeakPtr())));
     SetNetworkMarquee(list_, base::BindRepeating(&NetworkPage::Marquee, weak_.GetWeakPtr()));
+    list_->SetEnabled(!busy_ || reading_pages_ || automatic_reload_);
+    scroll_->DeprecatedLayoutImmediately();
+    scroll_->ScrollToOffset(offset);
+    UpdateRows(); UpdateSelection();
+  }
+  void ViewportChanged() {
+    if (!snapshot_ || !list_ || !connected_) return;
+    if (!viewport_timer_.IsRunning())
+      viewport_timer_.Start(FROM_HERE, base::Milliseconds(8), this, &NetworkPage::UpdateRows);
+    ScheduleThumbnails();
+  }
+  void UpdateRows() {
+    if (!snapshot_ || !connected_ || !list_ || !IsDrawn() || !NetworkDrag().token.empty()) return;
+    std::vector<size_t> removed;
+    auto added = PopulateNetworkRows(list_, Visible(), icons_, icon_size_, Columns(), this,
+        base::BindRepeating(&NetworkPage::SelectIndex, weak_.GetWeakPtr()), removed);
+    for (auto i : removed) thumbnail_rows_.erase(i);
+    if (added.empty()) return;
     if (!share_.empty()) SetNetworkFilesDragController(list_, this,
         base::BindRepeating(&NetworkPage::FinishDrag, weak_.GetWeakPtr()));
-    list_->SetEnabled(!busy_ || reading_pages_);
-    if (preserve_scroll) {
-      scroll_->DeprecatedLayoutImmediately();
-      scroll_->ScrollToOffset(offset);
-    }
     UpdateSelection();
     std::vector<std::pair<std::string, bool>> names;
-    names.reserve(rows.size());
-    for (const auto& entry : rows) names.emplace_back(entry->name, entry->directory);
+    for (size_t i : added) names.emplace_back(Visible()[i]->name, Visible()[i]->directory);
     base::ThreadPool::PostTaskAndReplyWithResult(FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE},
-        base::BindOnce([](std::vector<std::pair<std::string, bool>> names, int edge) {
-          std::vector<gfx::ImageSkia> images; images.reserve(names.size());
-          for (const auto& [name, directory] : names) images.push_back(LoadRemoteFileIcon(name, directory, edge));
+        base::BindOnce([](std::vector<std::pair<std::string, bool>> items, int edge) {
+          std::vector<FileIcon> images;
+          for (const auto& [name, folder] : items) images.push_back(LoadRemoteFileIcon(name, folder, edge));
           return images;
         }, std::move(names), icon_size_), base::BindOnce(
-            [](base::WeakPtr<NetworkPage> page, uint64_t generation, std::vector<gfx::ImageSkia> images) {
-              if (page && page->listing_generation_ == generation) SetNetworkFilesImages(page->list_, images);
-            }, weak_.GetWeakPtr(), generation));
+            [](base::WeakPtr<NetworkPage> page, uint64_t generation, std::vector<size_t> indices,
+               std::vector<FileIcon> images) {
+              if (!page || page->listing_generation_ != generation) return;
+              for (size_t n = 0; n < indices.size(); ++n)
+                if (!page->thumbnail_rows_.contains(indices[n]))
+                  SetNetworkFileImage(page->list_, indices[n], images[n]);
+            }, weak_.GetWeakPtr(), listing_generation_, std::move(added)));
+    ViewportChanged();
+  }
+  void StopReader(size_t lane) {
+    reader_weak_[lane].InvalidateWeakPtrs();
+    auto& reader = readers_[lane];
+    reader.deadline.Stop();
+    if (reader.canceled) reader.canceled->store(true);
+    reader.worker.Stop();
+    if (reader.row) scheduler_.Finish(true);
+    reader.row.reset();
+    reader.key.clear();
+  }
+  void StopThumbnails() {
+    scheduler_.CancelWait();
+    thumbnail_delay_.Stop();
+    thumbnail_retry_.Stop();
+    for (size_t i = 0; i < readers_.size(); ++i) StopReader(i);
+  }
+  void ScheduleThumbnails() {
+    if (!icons_ || !connected_ || !capabilities_ || !capabilities_->can_thumbnail) return;
+    thumbnail_delay_.Start(FROM_HERE, base::Milliseconds(150), this, &NetworkPage::PumpThumbnails);
+  }
+  void RetryThumbnailsAt(base::TimeTicks when) {
+    if (thumbnail_retry_.IsRunning() && thumbnail_retry_.desired_run_time() <= when) return;
+    thumbnail_retry_.Start(FROM_HERE, std::max(base::Milliseconds(1), when - base::TimeTicks::Now()),
+                           this, &NetworkPage::PumpThumbnails);
+  }
+  void ReaderFailed(size_t lane, Error error) {
+    auto& reader = readers_[lane];
+    if (error == Error::kAccessDenied || error == Error::kCertificate) {
+      thumbnails_blocked_ = true;
+      StopThumbnails();
+      return;
+    }
+    if (reader.row) {
+      auto failed = thumbnail_failures_.Get(reader.key);
+      if (failed == thumbnail_failures_.end())
+        failed = thumbnail_failures_.Put(reader.key, ThumbnailFailure{});
+      auto& failure = failed->second;
+      ++failure.attempts;
+      if ((error == Error::kFailed || error == Error::kOffline || error == Error::kTimeout) && failure.attempts <= 2) {
+        failure.retry = base::TimeTicks::Now() + base::Seconds(failure.attempts == 1 ? 1 : 4);
+        RetryThumbnailsAt(failure.retry);
+      } else {
+        failure.retry = base::TimeTicks::Max();
+      }
+    }
+    StopReader(lane);
+    ScheduleThumbnails();
+  }
+  void PumpThumbnails() {
+    if (thumbnails_blocked_ || !list_ || !icons_ || !connected_ || (busy_ && !automatic_reload_ && !reading_pages_) ||
+        !GetWidget() || !GetWidget()->IsVisible() || GetWidget()->IsMinimized() || !IsDrawn() ||
+        !capabilities_ || !capabilities_->can_thumbnail) return;
+    const auto [first, last] = VisibleNetworkRows(list_);
+    for (size_t lane = 0; lane < readers_.size(); ++lane) {
+      const auto row = readers_[lane].row;
+      if (row && (*row < first || *row >= last)) StopReader(lane);
+    }
+    for (size_t i = first; i < last && i < Visible().size(); ++i) {
+      if (thumbnail_rows_.contains(i) ||
+          std::ranges::any_of(readers_, [i](const auto& slot) { return slot.row == i; })) continue;
+      const auto& entry = *Visible()[i];
+      if (entry.directory || !entry.size || entry.size > 4 * 1024 * 1024 ||
+          (entry.etag.empty() && entry.modified.is_null())) continue;
+      const auto lower = base::ToLowerASCII(entry.name);
+      if (!lower.ends_with(".png") && !lower.ends_with(".jpg") && !lower.ends_with(".jpeg") &&
+          !lower.ends_with(".webp")) continue;
+      auto key = Url() + "\n" + base::NumberToString(entry.file_id) + "\n" + entry.name + "\n" + base::NumberToString(icon_size_) + "\n" +
+          base::NumberToString(entry.size) + "\n" +
+          base::NumberToString(entry.modified.ToDeltaSinceWindowsEpoch().InMicroseconds()) + "\n" + entry.etag;
+      auto cached = thumbnails_.Get(key);
+      if (cached != thumbnails_.end()) {
+        thumbnail_rows_.insert(i);
+        SetThumbnail(i, cached->second.image);
+        continue;
+      }
+      // Always scan the rest of the viewport for cache hits, even at capacity.
+      if (auto failure = thumbnail_failures_.Get(key); failure != thumbnail_failures_.end() &&
+          failure->second.retry > base::TimeTicks::Now()) {
+        if (failure->second.retry != base::TimeTicks::Max()) RetryThumbnailsAt(failure->second.retry);
+        continue;
+      }
+      const auto available = std::ranges::find_if(readers_, [](const auto& slot) { return !slot.row; });
+      if (available == readers_.end()) continue;
+      const auto lane = static_cast<size_t>(available - readers_.begin());
+      if (!scheduler_.Available(true)) {
+        scheduler_.Wait(base::BindOnce(&NetworkPage::PumpThumbnails, weak_.GetWeakPtr()), true,
+            GetWidget() && GetWidget()->IsActive() ? ThumbnailScheduler::Priority::kVisible :
+                                                     ThumbnailScheduler::Priority::kBackground);
+        continue;
+      }
+      scheduler_.Start(true);
+      available->row = i;
+      available->key = key;
+      available->canceled = std::make_shared<std::atomic_bool>(false);
+      available->deadline.Start(FROM_HERE, base::Seconds(25),
+          base::BindOnce(&NetworkPage::ReaderFailed, reader_weak_[lane].GetWeakPtr(), lane, Error::kFailed));
+      available->worker.Acquire(credentials_, share_,
+          base::BindOnce(&NetworkPage::ReaderFailed, reader_weak_[lane].GetWeakPtr(), lane, Error::kOffline),
+          base::BindOnce(&NetworkPage::PrepareThumbnail, reader_weak_[lane].GetWeakPtr(), lane, std::move(key)));
+    }
+  }
+  void PrepareThumbnail(size_t lane, std::string key, Error result) {
+    if (result != Error::kOk) { ReaderFailed(lane, result); return; }
+    auto& reader = readers_[lane];
+    const auto& entry = *Visible()[*reader.row];
+    std::vector<mojom::RemoteEntryPtr> versions;
+    versions.push_back(entry.Clone());
+    reader.worker.connection().service()->Expect(path_, std::move(versions));
+    base::ThreadPool::PostTaskAndReplyWithResult(FROM_HERE, {base::MayBlock(), base::TaskPriority::BEST_EFFORT},
+        base::BindOnce([] {
+          auto file = std::make_shared<DownloadFile>();
+          if (file->directory.CreateUniqueTempDir()) {
+            file->staging = file->directory.GetPath().AppendASCII("thumbnail.img");
+            file->file = base::File(file->staging, base::File::FLAG_CREATE | base::File::FLAG_WRITE);
+          }
+          return file;
+        }), base::BindOnce(&NetworkPage::GetThumbnail, reader_weak_[lane].GetWeakPtr(), lane,
+            std::move(key), ChildPath(entry.name)));
+  }
+  void GetThumbnail(size_t lane, std::string key, std::string path, std::shared_ptr<DownloadFile> file) {
+    auto& reader = readers_[lane];
+    const auto [first, last] = VisibleNetworkRows(list_);
+    if (*reader.row < first || *reader.row >= last) { FinishThumbnail(lane, {}, {}); return; }
+    if (!file->file.IsValid()) { ReaderFailed(lane, Error::kLocalFile); return; }
+    reader.worker.connection().service()->Download(share_, path, std::move(file->file), mojom::RemoteTransferPurpose::kThumbnail, nullptr,
+        reader.worker.connection().ObserveTransfer(base::BindRepeating([](uint64_t, uint64_t) {})),
+        base::BindOnce(&NetworkPage::DecodeThumbnail, reader_weak_[lane].GetWeakPtr(), lane, std::move(key), file));
+  }
+  void DecodeThumbnail(size_t lane, std::string key, std::shared_ptr<DownloadFile> file, Error error) {
+    if (error != Error::kOk) { ReaderFailed(lane, error); return; }
+    base::ThreadPool::PostTaskAndReplyWithResult(FROM_HERE, {base::MayBlock(), base::TaskPriority::BEST_EFFORT},
+        base::BindOnce([](std::shared_ptr<DownloadFile> staged, int edge, std::shared_ptr<std::atomic_bool> token) {
+          return LoadImagePreviewCancelable(staged->staging, edge, token);
+        }, std::move(file), icon_size_, readers_[lane].canceled),
+        base::BindOnce(&NetworkPage::FinishThumbnail, reader_weak_[lane].GetWeakPtr(), lane, std::move(key)));
+  }
+  void FinishThumbnail(size_t lane, std::string key, gfx::ImageSkia image) {
+    auto& reader = readers_[lane];
+    reader.deadline.Stop();
+    reader.worker.Release();
+    const auto index = *reader.row;
+    reader.row.reset();
+    reader.key.clear();
+    scheduler_.Finish(true);
+    if (auto failed = thumbnail_failures_.Get(key); failed != thumbnail_failures_.end())
+      thumbnail_failures_.Erase(failed);
+    const auto [first, last] = VisibleNetworkRows(list_);
+    if (!key.empty() && image.isNull()) {
+      // A completed but undecodable image should keep the generic icon.
+      thumbnail_failures_.Put(key, ThumbnailFailure{0, base::TimeTicks::Max()});
+    } else if (!image.isNull() && index >= first && index < last) {
+      thumbnail_rows_.insert(index);
+      SetThumbnail(index, image);
+    }
+    if (!image.isNull()) {
+      size_t bytes = key.capacity();
+      for (const auto& rep : image.image_reps())
+        if (!rep.is_null()) bytes += rep.GetBitmap().computeByteSize();
+      if (auto old = thumbnails_.Get(key); old != thumbnails_.end()) {
+        thumbnail_bytes_ -= old->second.bytes;
+        thumbnails_.Erase(old);
+      }
+      thumbnail_bytes_ += bytes;
+      thumbnails_.Put(std::move(key), CachedThumbnail{std::move(image), bytes});
+      scheduler_.SetCacheBytes(thumbnail_bytes_);
+      while (!thumbnails_.empty() && (thumbnails_.size() > 96 || scheduler_.OverBudget())) {
+        thumbnail_bytes_ -= thumbnails_.rbegin()->second.bytes;
+        thumbnails_.Erase(thumbnails_.rbegin());
+        scheduler_.SetCacheBytes(thumbnail_bytes_);
+      }
+    }
+    if (!thumbnail_delay_.IsRunning()) PumpThumbnails();
+  }
+  void SetThumbnail(size_t index, const gfx::ImageSkia& image) {
+    SetNetworkFileImage(list_, index, FileIcon{image, {}, icon_size_});
   }
   void UpdateSelection() {
-    std::set<size_t> indices;
-    for (size_t i = page_start_; i < std::min(page_start_ + kRowsPerPage, visible_entries_.size()); ++i)
-      if (selected_.contains(visible_entries_[i]->name)) indices.insert(i - page_start_);
-    SetNetworkFileSelection(list_, indices, drop_target_);
+    SetNetworkFileSelection(list_, [&](size_t i) {
+      return i < Visible().size() && selected_.contains(Visible()[i]->name);
+    }, drop_target_);
     UpdateStatusPresentation();
   }
   void Marquee(std::set<size_t> indices, bool additive, bool begin, bool end) {
-    if (busy_) return;
-    if (begin) { marquee_base_ = selected_; return; }
-    if (end) { marquee_base_.clear(); return; }
-    selected_ = additive ? marquee_base_ : std::set<std::string>();
-    for (size_t i : indices) if (page_start_ + i < visible_entries_.size()) selected_.insert(visible_entries_[page_start_ + i]->name);
+    if (end) { marquee_active_ = false; marquee_base_.clear(); return; }
+    if (busy_ && !automatic_reload_ && !reading_pages_) return;
+    if (begin) { marquee_active_ = true; marquee_base_ = selected_.keys(); return; }
+    auto keys = additive ? marquee_base_ : std::set<std::string>();
+    for (size_t i : indices) if (i < Visible().size()) keys.insert(Visible()[i]->name);
+    selected_.Replace(keys);
     anchor_.reset(); cursor_.reset(); UpdateSelection();
   }
   void SelectAll() {
-    if (busy_ || !connected_) return;
-    selected_.clear();
-    for (const auto& entry : visible_entries_) selected_.insert(entry->name);
+    if ((busy_ && !automatic_reload_) || !connected_) return;
+    if (!snapshot_) return;
+    selected_.SelectAll(Visible().size(), Visible().size(), snapshot_->totals,
+        [snapshot = snapshot_](const std::string& name) { return snapshot->positions.Find(name); },
+        [snapshot = snapshot_](size_t i) -> const std::string& { return snapshot->rows[i]->name; },
+        [](size_t) { return true; });
     UpdateSelection();
   }
   void SelectIndex(size_t index, bool activate, const ui::Event& event) {
-    if ((busy_ && !reading_pages_) || index >= visible_entries_.size()) return;
+    if ((busy_ && !reading_pages_ && !automatic_reload_) || index >= Visible().size()) return;
 #if BUILDFLAG(IS_MAC)
     const bool toggle = event.IsCommandDown();
 #else
     const bool toggle = event.IsControlDown();
 #endif
-    const auto& entry = visible_entries_[index];
+    const auto& entry = Visible()[index];
     if (event.IsShiftDown() && anchor_) {
       if (!toggle) selected_.clear();
-      for (size_t i = std::min(*anchor_, index); i <= std::max(*anchor_, index); ++i) selected_.insert(visible_entries_[i]->name);
+      for (size_t i = std::min(*anchor_, index); i <= std::max(*anchor_, index); ++i) selected_.insert(Visible()[i]->name);
     } else {
       if (toggle) {
         if (!selected_.erase(entry->name)) selected_.insert(entry->name);
@@ -1183,17 +1868,33 @@ class NetworkPage : public views::View, public views::TextfieldController,
   }
   void CloseFileMenu() { menu_runner_.reset(); menu_.reset(); sort_menu_.reset(); split_menu_.reset(); }
   void ShowContextMenuForViewImpl(views::View* source, const gfx::Point& point, ui::mojom::MenuSourceType type) override {
-    if (busy_ || !connected_ || (menu_runner_ && menu_runner_->IsRunning())) return;
+    YieldBackgroundRefresh();
+    if (options_ && IsNetworkColumnHeader(source)) { options_.Run(); return; }
+    if ((busy_ && !automatic_reload_) || (menu_runner_ && menu_runner_->IsRunning())) return;
     CloseFileMenu();
     const auto index = EntryIndex(source);
-    if (index && *index < visible_entries_.size()) {
-      const auto& name = visible_entries_[*index]->name;
+    if (!device_mode_) {
+      if (!index || *index >= servers_.size()) return;
+      context_url_ = servers_[*index]->url;
+      const bool saved = SavedNetworkLocations().contains(context_url_);
+      menu_ = std::make_unique<ui::SimpleMenuModel>(this);
+      menu_->AddItem(IDS_CRFILES_NETWORK_CONNECT, Text(IDS_CRFILES_NETWORK_CONNECT));
+      menu_->AddItem(IDS_CRFILES_NETWORK_SAVE_LOCATION, Text(saved ? IDS_CRFILES_EDIT_LOCATION : IDS_CRFILES_NETWORK_SAVE_LOCATION));
+      menu_->AddItem(IDS_CRFILES_FORGET_PASSWORD, Text(IDS_CRFILES_FORGET_PASSWORD));
+      if (saved) menu_->AddItem(IDS_CRFILES_NETWORK_FORGET, Text(IDS_CRFILES_NETWORK_FORGET));
+      menu_runner_ = std::make_unique<views::MenuRunner>(menu_.get(), views::MenuRunner::CONTEXT_MENU);
+      menu_runner_->RunMenuAt(GetWidget(), nullptr, gfx::Rect(point, gfx::Size()), views::MenuAnchorPosition::kTopLeft, type);
+      return;
+    }
+    if (!connected_) return;
+    if (index && *index < Visible().size()) {
+      const auto& name = Visible()[*index]->name;
       if (!selected_.contains(name)) { selected_.clear(); selected_.insert(name); }
       cursor_ = index; anchor_ = index;
     } else if (type != ui::mojom::MenuSourceType::kKeyboard) selected_.clear();
     UpdateSelection();
     context_name_.clear(); context_directory_ = false;
-    if (selected_.size() == 1) for (const auto& entry : visible_entries_) if (selected_.contains(entry->name)) {
+    if (selected_.size() == 1) for (const auto& entry : SelectedRows()) {
       context_name_ = entry->name; context_directory_ = entry->directory;
     }
     context_url_ = Url();
@@ -1201,20 +1902,24 @@ class NetworkPage : public views::View, public views::TextfieldController,
     ReadLocalFileClipboard(base::BindOnce(
         [](base::WeakPtr<NetworkPage> page, std::string url, uint64_t generation, gfx::Point point,
            ui::mojom::MenuSourceType type, std::vector<base::FilePath> paths) {
-          if (!page || page->busy_ || !page->connected_ || page->Url() != url || page->listing_generation_ != generation || !page->IsDrawn()) return;
+          if (!page || !page->operations_ || page->busy_ || !page->connected_ || page->Url() != url || page->listing_generation_ != generation || !page->IsDrawn()) return;
           page->clipboard_available_ = NetworkFileClipboard() || !paths.empty();
           page->ShowMenu(point, type);
         }, weak_.GetWeakPtr(), context_url_, generation, point, type));
   }
   void ShowMenu(gfx::Point point, ui::mojom::MenuSourceType type) {
     menu_ = std::make_unique<ui::SimpleMenuModel>(this);
-    auto image = [](const gfx::VectorIcon& icon) { return ui::ImageModel::FromVectorIcon(icon, ui::kColorMenuIcon, 18); };
+    auto image = [](const gfx::VectorIcon& icon) { return FilesIconImage(icon, ui::kColorMenuIcon, 18); };
     auto add = [&](int id, const gfx::VectorIcon* icon = nullptr) {
       if (icon) menu_->AddItemWithIcon(id, Text(id), image(*icon));
       else menu_->AddItem(id, Text(id));
     };
     if (selected_.empty()) {
-      if (!share_.empty()) { add(IDS_CRFILES_NEW_FOLDER, &vector_icons::kFolderOpenIcon); menu_->AddSeparator(ui::NORMAL_SEPARATOR); }
+      {
+        add(SavedNetworkLocations().contains(Url()) ? IDS_CRFILES_NETWORK_FORGET : IDS_CRFILES_NETWORK_SAVE_LOCATION);
+        menu_->AddSeparator(ui::NORMAL_SEPARATOR);
+      }
+      if (!share_.empty()) { add(IDS_CRFILES_NEW_FOLDER, &kNewFolderIcon); menu_->AddSeparator(ui::NORMAL_SEPARATOR); }
       sort_menu_ = std::make_unique<ui::SimpleMenuModel>(this);
       for (size_t i = 0; i < kNetworkSortLabels.size(); ++i) {
         if (i == 7 || (share_.empty() && i > 1)) continue;
@@ -1228,6 +1933,10 @@ class NetworkPage : public views::View, public views::TextfieldController,
     } else {
       if (selected_.size() == 1) {
         add(IDS_CRFILES_OPEN, &kOpenInNewIcon);
+        if (!context_directory_ && capabilities_ && capabilities_->can_preview && Previewable(context_name_))
+          add(IDS_CRFILES_NETWORK_PREVIEW);
+        if (!context_directory_ && capabilities_ && capabilities_->can_stream && !MediaType(context_name_).empty())
+          add(IDS_CRFILES_DAV_STREAM);
         if (context_directory_) {
           add(IDS_CRFILES_OPEN_NEW_TAB, &kOpenInNewIcon);
           split_menu_ = std::make_unique<ui::SimpleMenuModel>(this);
@@ -1252,23 +1961,56 @@ class NetworkPage : public views::View, public views::TextfieldController,
     menu_runner_->RunMenuAt(GetWidget(), nullptr, gfx::Rect(point, gfx::Size()), views::MenuAnchorPosition::kTopLeft, type);
   }
   bool IsCommandIdEnabled(int command) const override {
+    if (!device_mode_) return !busy_;
     if (!connected_ || busy_) return false;
+    if (capabilities_) {
+      if (command == IDS_CRFILES_NEW_FOLDER) return capabilities_->can_mkdir;
+      if (command == IDS_CRFILES_RENAME) return capabilities_->can_rename;
+      if (command == IDS_CRFILES_NETWORK_DELETE) return capabilities_->can_delete;
+      if (command == IDS_CRFILES_PASTE && !capabilities_->can_put) return false;
+    }
     if (command == IDS_CRFILES_PASTE) return !share_.empty() && clipboard_available_;
-    if (command == IDS_CRFILES_SELECT_ALL) return !visible_entries_.empty();
+    if (command == IDS_CRFILES_SELECT_ALL) return !Visible().empty();
     return true;
   }
   bool IsCommandIdChecked(int command) const override { return command == kNetworkSortLabels[share_.empty() && sort_ > 1 ? 0 : sort_]; }
   void ExecuteCommand(int command, int) override {
+    if (!device_mode_) {
+      base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(FROM_HERE, base::BindOnce(
+          [](base::WeakPtr<NetworkPage> page, std::string url, int action) {
+            if (!page || page->device_mode_ || page->busy_) return;
+            page->CloseFileMenu();
+            if (action == IDS_CRFILES_NETWORK_CONNECT) { page->OpenDevice(url); return; }
+            if (action == IDS_CRFILES_NETWORK_SAVE_LOCATION) { page->EditLocation(url); return; }
+            if (action == IDS_CRFILES_FORGET_PASSWORD) {
+              vault::SaveLogin(url, std::nullopt, base::BindOnce([](base::WeakPtr<NetworkPage> current, bool ok) {
+                if (current && !ok) current->SetStatus(Text(IDS_CRFILES_DAV_STORE_ERROR));
+              }, page));
+              return;
+            }
+            if (action != IDS_CRFILES_NETWORK_FORGET) return;
+            if (SaveNetworkLocation(url, {}, {}, false)) page->Home();
+            else page->SetStatus(Text(IDS_CRFILES_NETWORK_SAVE_ERROR));
+          }, weak_.GetWeakPtr(), context_url_, command));
+      return;
+    }
     base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(FROM_HERE, base::BindOnce(
         [](base::WeakPtr<NetworkPage> page, std::string url, std::string name, bool directory, int command) {
-          if (!page || page->busy_ || !page->connected_ || page->Url() != url) return;
+          if (!page || !page->operations_ || page->busy_ || !page->connected_ || page->Url() != url) return;
           page->CloseFileMenu();
           auto sort = std::ranges::find(kNetworkSortLabels, command);
           if (sort != kNetworkSortLabels.end()) {
-            page->sort_ = static_cast<int>(sort - kNetworkSortLabels.begin());
-            page->sorted_.Run(page->sort_); page->RenderListing(); return;
+            page->ChangeSort(static_cast<int>(sort - kNetworkSortLabels.begin())); return;
           }
           switch (command) {
+            case IDS_CRFILES_NETWORK_SAVE_LOCATION:
+            case IDS_CRFILES_NETWORK_FORGET:
+              if (!SaveNetworkLocation(url, page->credentials_.user,
+                  page->credentials_.domain, command == IDS_CRFILES_NETWORK_SAVE_LOCATION))
+                page->SetStatus(Text(IDS_CRFILES_NETWORK_SAVE_ERROR));
+              break;
+            case IDS_CRFILES_NETWORK_PREVIEW: page->QuickPreview(name); break;
+            case IDS_CRFILES_DAV_STREAM: page->Play(name); break;
             case IDS_CRFILES_OPEN: page->Select(std::move(name), directory); break;
             case IDS_CRFILES_RENAME: page->EditEntry(Mutation::kRename, std::move(name)); break;
             case IDS_CRFILES_NETWORK_DELETE: page->DeleteSelection(); break;
@@ -1286,8 +2028,8 @@ class NetworkPage : public views::View, public views::TextfieldController,
           }
         }, weak_.GetWeakPtr(), context_url_, context_name_, context_directory_, command));
   }
-  SmbLocation EntryLocation(const std::string& name) const {
-    return share_.empty() ? SmbLocation{server_address_, name, {}} : SmbLocation{server_address_, share_, ChildPath(name)};
+  RemoteLocation EntryLocation(const std::string& name) const {
+    return share_.empty() ? RemoteLocation{server_address_, name, {}} : RemoteLocation{server_address_, share_, ChildPath(name)};
   }
   void OpenLocation(const std::string& name, int direction) {
     auto credentials = *Credentials(); credentials.location = EntryLocation(name);
@@ -1295,7 +2037,7 @@ class NetworkPage : public views::View, public views::TextfieldController,
   }
   void CopyPaths() {
     std::u16string text;
-    for (const auto& entry : visible_entries_) if (selected_.contains(entry->name)) {
+    for (const auto& entry : SelectedRows()) {
       if (!text.empty()) text += u"\n";
       text += base::UTF8ToUTF16(EntryLocation(entry->name).Url());
     }
@@ -1314,7 +2056,7 @@ class NetworkPage : public views::View, public views::TextfieldController,
       label->SetHorizontalAlignment(gfx::ALIGN_LEFT); label->SetMultiLine(true); label->SetMaximumWidth(480); label->SetSelectable(true);
     };
     if (selected_.size() == 1) {
-      for (const auto& entry : visible_entries_) if (selected_.contains(entry->name)) {
+      for (const auto& entry : SelectedRows()) {
         add(IDS_CRFILES_NAME, base::UTF8ToUTF16(entry->name));
         add(IDS_CRFILES_LOCATION, base::UTF8ToUTF16(EntryLocation(entry->name).Url()));
         add(IDS_CRFILES_TYPE, EntryType(*entry));
@@ -1330,11 +2072,13 @@ class NetworkPage : public views::View, public views::TextfieldController,
     dialog->SetContentsView(std::move(contents)); ShowCrFilesDialog(std::move(dialog), GetWidget());
   }
   void DeleteSelection() {
+    YieldBackgroundRefresh();
+    if (capabilities_ && !capabilities_->can_delete) return;
     if (busy_ || !connected_ || share_.empty() || selected_.empty()) return;
-    std::vector<std::pair<std::string, bool>> entries;
+    RemoteRows entries;
     std::u16string names;
-    for (const auto& entry : visible_entries_) if (selected_.contains(entry->name)) {
-      entries.emplace_back(entry->name, entry->directory);
+    for (const auto& entry : SelectedRows()) {
+      entries.push_back(entry);
       if (entries.size() <= 8) { if (!names.empty()) names += u"\n"; names += base::UTF8ToUTF16(entry->name); }
     }
     if (entries.size() > 8) names += u"\n… (" + base::NumberToString16(entries.size()) + u")";
@@ -1347,8 +2091,8 @@ class NetworkPage : public views::View, public views::TextfieldController,
     message->SetMultiLine(true); message->SetMaximumWidth(440); message->SetBorder(views::CreateEmptyBorder(gfx::Insets(16)));
     dialog->SetContentsView(std::move(message));
     dialog->SetAcceptCallback(base::BindOnce([](base::WeakPtr<NetworkPage> page, std::string url,
-                                              std::vector<std::pair<std::string, bool>> entries) {
-      if (!page || page->busy_ || !page->connected_ || page->Url() != url) return;
+                                              RemoteRows entries) {
+      if (!page || !page->operations_ || page->busy_ || !page->connected_ || page->Url() != url) return;
       page->deleting_ = std::move(entries); page->delete_index_ = 0; page->deleted_count_ = 0;
       page->current_deleted_ = 0; page->cancel_delete_ = false; page->Busy(true);
       base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(FROM_HERE, base::BindOnce(&NetworkPage::DeleteNext, page));
@@ -1362,7 +2106,7 @@ class NetworkPage : public views::View, public views::TextfieldController,
   void FinishDelete(Error error) {
     deadline_.Stop();
     if (cancel_delete_ || error != Error::kOk) {
-      delete_notice_ = Text(cancel_delete_ ? IDS_CRFILES_HISTORY_CANCELED : IDS_CRFILES_NETWORK_OPERATION_ERROR) +
+      delete_notice_ = Text(cancel_delete_ ? IDS_CRFILES_HISTORY_CANCELED : RemoteErrorText(error)) +
           u" · " + DeletedCount();
     }
     deleting_.clear(); cancel_delete_ = false;
@@ -1370,7 +2114,10 @@ class NetworkPage : public views::View, public views::TextfieldController,
   }
   void DeleteNext() {
     if (cancel_delete_ || delete_index_ == deleting_.size()) { FinishDelete(Error::kOk); return; }
-    const auto& [name, directory] = deleting_[delete_index_];
+    const auto& entry = deleting_[delete_index_];
+    const auto& name = entry->name;
+    const bool directory = entry->directory;
+    ExpectEntry(connection_, *entry);
     Watchdog(); SetStatus(Text(IDS_CRFILES_NETWORK_DELETE) + u" · " + base::UTF8ToUTF16(name));
     if (directory) {
       connection_.service()->DeleteTree(share_, ChildPath(name), base::BindOnce(&NetworkPage::DeleteProgress, weak_.GetWeakPtr()));
@@ -1383,7 +2130,7 @@ class NetworkPage : public views::View, public views::TextfieldController,
     if (error != Error::kOk) { FinishDelete(error); return; }
     ++deleted_count_; ++delete_index_; DeleteNext();
   }
-  void DeleteProgress(mojom::SmbDeletionPtr state) {
+  void DeleteProgress(mojom::RemoteDeletionPtr state) {
     current_deleted_ = state->deleted;
     if (state->done) {
       deleted_count_ += current_deleted_; current_deleted_ = 0;
@@ -1401,18 +2148,30 @@ class NetworkPage : public views::View, public views::TextfieldController,
   }
   std::string ChildPath(const std::string& name) const { return path_.empty() ? name : path_ + "/" + name; }
   void NewFolder() {
+    if (capabilities_ && !capabilities_->can_mkdir) return;
     if (connected_ && !busy_ && !share_.empty() && show_new_folder_) show_new_folder_.Run();
   }
   void FolderCreated(Error error) {
     auto done = std::move(create_folder_done_);
     deadline_.Stop(); Busy(false);
     if (error == Error::kOk) Load(share_, path_);
-    else UpdateListingStatus();
+    else { access_url_.clear(); UpdateListingStatus(); }
     // The shared form retains its input on failure. Permission failures must
     // not replace it with an authentication popup.
     if (done) std::move(done).Run(error);
   }
+  void ExpectEntry(RemoteConnection& worker, const mojom::RemoteEntry& entry) {
+    std::vector<mojom::RemoteEntryPtr> versions;
+    versions.push_back(entry.Clone());
+    worker.service()->Expect(path_, std::move(versions));
+  }
+  RemoteRow FindEntry(const std::string& name) const {
+    if (!snapshot_) return {};
+    auto index = snapshot_->positions.Find(name);
+    return index ? Visible()[*index] : RemoteRow();
+  }
   void EditEntry(Mutation operation, std::string name) {
+    YieldBackgroundRefresh();
     if (busy_ || !connected_ || share_.empty()) return;
     const bool remove = operation == Mutation::kDeleteFile || operation == Mutation::kDeleteDirectory;
     const int title = remove ? IDS_CRFILES_NETWORK_DELETE : operation == Mutation::kRename ? IDS_CRFILES_RENAME : IDS_CRFILES_NEW_FOLDER;
@@ -1435,23 +2194,26 @@ class NetworkPage : public views::View, public views::TextfieldController,
     auto* error = contents->AddChildView(std::make_unique<views::Label>(Text(IDS_CRFILES_NETWORK_OPERATION_ERROR)));
     error->SetMultiLine(true); error->SetMaximumWidth(400); error->SetVisible(false);
     dialog->SetAcceptCallbackWithClose(base::BindRepeating(
-        [](base::WeakPtr<NetworkPage> page, Mutation operation, std::string name, views::Textfield* input, views::Label* error) {
-          if (!page || page->busy_ || !page->connected_) return true;
+        [](base::WeakPtr<NetworkPage> page, Mutation operation, RemoteRow entry, std::string url, views::Textfield* input, views::Label* error) {
+          if (!page || page->busy_ || !page->connected_ || !entry || page->Url() != url) return true;
           const auto target = input ? base::UTF16ToUTF8(input->GetText()) : std::string();
           if (input && (target.empty() || target == "." || target == ".." || target.size() > 1024 ||
               !base::IsStringUTF8(target) || std::ranges::any_of(target, [](unsigned char c) { return c < 32 || c == 127 || c == '/' || c == '\\' || c == ':'; }))) {
             input->SetInvalid(true); input->RequestFocus(); error->SetVisible(true); return false;
           }
           base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(FROM_HERE,
-              base::BindOnce(&NetworkPage::Mutate, page, operation, std::move(name), target));
+              base::BindOnce(&NetworkPage::Mutate, page, operation, entry, url, target));
           return true;
-        }, weak_.GetWeakPtr(), operation, std::move(name), base::Unretained(input), base::Unretained(error)));
+        }, weak_.GetWeakPtr(), operation, FindEntry(name), Url(), base::Unretained(input), base::Unretained(error)));
     dialog->SetContentsView(std::move(contents));
     ShowCrFilesDialog(std::move(dialog), GetWidget());
   }
-  void Mutate(Mutation operation, std::string name, std::string target) {
+  void Mutate(Mutation operation, RemoteRow entry, std::string url, std::string target) {
+    if (!entry || url != Url()) return;
+    const auto& name = entry->name;
     if (busy_ || !connected_ || share_.empty()) return;
     Busy(true); Watchdog(); SetStatus(Text(IDS_CRFILES_LOADING));
+    ExpectEntry(connection_, *entry);
     connection_.service()->Mutate(share_, ChildPath(operation == Mutation::kCreateDirectory ? target : name), operation,
         operation == Mutation::kRename ? ChildPath(target) : std::string(),
         base::BindOnce(&NetworkPage::Mutated, weak_.GetWeakPtr()));
@@ -1459,20 +2221,120 @@ class NetworkPage : public views::View, public views::TextfieldController,
   void Mutated(Error error) {
     deadline_.Stop(); Busy(false);
     if (error != Error::kOk) {
-      SetStatus(Text(error == Error::kAlreadyExists ? IDS_CRFILES_NETWORK_EXISTS : IDS_CRFILES_NETWORK_OPERATION_ERROR));
+      if (error == Error::kOffline || error == Error::kTimeout) { WorkerFailure(RemoteErrorText(error)); return; }
+      SetStatus(Text(RemoteErrorText(error)));
       RequestCredentialsFor(error); return;
     }
     Load(share_, path_);
   }
   void Select(std::string name, bool directory) {
-    if (busy_ && !(directory && reading_pages_)) return;
+    if (!directory) YieldBackgroundRefresh();
+    if (busy_ && !(directory && (reading_pages_ || automatic_reload_))) return;
     base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(FROM_HERE,
         base::BindOnce(&NetworkPage::Selected, weak_.GetWeakPtr(), std::move(name), directory));
   }
   void Selected(std::string name, bool directory) {
-    if ((busy_ && !(directory && reading_pages_)) || !connected_) return;
+    if ((busy_ && !(directory && (reading_pages_ || automatic_reload_))) || !connected_) return;
     if (directory) { Load(share_.empty() ? name : share_, share_.empty() ? "" : ChildPath(name)); return; }
     pending_name_ = std::move(name); BeginDownload({});
+  }
+  void StopPreview() {
+    preview_weak_.InvalidateWeakPtrs();
+    preview_deadline_.Stop();
+    if (preview_cancel_) {
+      preview_cancel_->store(true);
+      if (!busy_ && connected_ && status_text_ == Text(IDS_CRFILES_NETWORK_DOWNLOADING)) UpdateListingStatus();
+    }
+    preview_cancel_.reset();
+    preview_worker_.Stop();
+  }
+  void PreviewFailed(Error error) {
+    StopPreview();
+    SetStatus(Text(error == Error::kTooLarge ? IDS_CRFILES_NETWORK_QUICK_LIMIT :
+        error == Error::kFailed ? IDS_CRFILES_OPEN_ERROR : RemoteErrorText(error)));
+  }
+  void QuickPreview(const std::string& name) {
+    auto entry = FindEntry(name);
+    if (!connected_ || !entry || entry->directory || !Previewable(name) ||
+        !capabilities_ || !capabilities_->can_preview) return;
+    if (preview_cancel_) StopPreview();
+    if (entry->size > kQuickPreviewLimit) { PreviewFailed(Error::kTooLarge); return; }
+    preview_cancel_ = std::make_shared<std::atomic_bool>(false);
+    SetStatus(Text(IDS_CRFILES_NETWORK_DOWNLOADING));
+    auto weak = preview_weak_.GetWeakPtr();
+    preview_deadline_.Start(FROM_HERE, base::Seconds(45),
+        base::BindOnce(&NetworkPage::PreviewFailed, weak, Error::kTimeout));
+    preview_worker_.Acquire(credentials_, share_, base::BindOnce(&NetworkPage::PreviewFailed, weak, Error::kOffline),
+        base::BindOnce(&NetworkPage::PreparePreview, weak, entry));
+  }
+  void PreparePreview(RemoteRow entry, Error error) {
+    if (error != Error::kOk) { PreviewFailed(error); return; }
+    ExpectEntry(preview_worker_.connection(), *entry);
+    base::ThreadPool::PostTaskAndReplyWithResult(FROM_HERE, {base::MayBlock()},
+        base::BindOnce(&PrepareDownload, entry->name, base::FilePath()),
+        base::BindOnce(&NetworkPage::FetchPreview, preview_weak_.GetWeakPtr(), entry));
+  }
+  void FetchPreview(RemoteRow entry, std::shared_ptr<DownloadFile> staged) {
+    if (!staged->file.IsValid()) { PreviewFailed(Error::kLocalFile); return; }
+    preview_worker_.connection().service()->Download(share_, ChildPath(entry->name), std::move(staged->file),
+        mojom::RemoteTransferPurpose::kQuickPreview, nullptr,
+        preview_worker_.connection().ObserveTransfer(base::BindRepeating([](uint64_t, uint64_t) {})),
+        base::BindOnce(&NetworkPage::DecodePreview, preview_weak_.GetWeakPtr(), entry, staged));
+  }
+  void DecodePreview(RemoteRow entry, std::shared_ptr<DownloadFile> staged, Error error) {
+    if (error != Error::kOk) { PreviewFailed(error); return; }
+    base::ThreadPool::PostTaskAndReplyWithResult(FROM_HERE, {base::MayBlock(), base::WithBaseSyncPrimitives(),
+        base::TaskPriority::USER_VISIBLE}, base::BindOnce([](std::shared_ptr<DownloadFile> file,
+            std::shared_ptr<std::atomic_bool> cancel) {
+          return LoadImagePreviewCancelable(file->staging, croffice::preview::kMaxEdge, cancel);
+        }, std::move(staged), preview_cancel_),
+        base::BindOnce(&NetworkPage::ShowPreview, preview_weak_.GetWeakPtr(), entry));
+  }
+  void ShowPreview(RemoteRow entry, gfx::ImageSkia image) {
+    preview_cancel_.reset();
+    preview_deadline_.Stop(); preview_worker_.Release();
+    if (status_text_ == Text(IDS_CRFILES_NETWORK_DOWNLOADING) && !busy_) UpdateListingStatus();
+    auto current = FindEntry(entry->name);
+    if (busy_ || !GetWidget() || !IsDrawn() || !current || *entry != *current) return;
+    if (image.isNull()) { PreviewFailed(Error::kFailed); return; }
+    auto dialog = std::make_unique<views::DialogDelegate>();
+    dialog->SetTitle(base::UTF8ToUTF16(entry->name));
+    dialog->SetShowCloseButton(true);
+    dialog->SetButtons(0);
+    dialog->SetModalType(ui::mojom::ModalType::kWindow);
+    auto contents = std::make_unique<views::ImageView>();
+    const auto area = GetWidget()->GetWindowBoundsInScreen().size();
+    const double scale = std::min({1.0, std::max(280, area.width()-96) / double(image.width()),
+                                    std::max(200, area.height()-140) / double(image.height())});
+    contents->SetImage(ui::ImageModel::FromImageSkia(image));
+    contents->SetImageSize(gfx::Size(std::max(1, static_cast<int>(scale*image.width())),
+                                    std::max(1, static_cast<int>(scale*image.height()))));
+    dialog->SetContentsView(std::move(contents));
+    ShowCrFilesDialog(std::move(dialog), GetWidget());
+  }
+  void PlaybackFailed() {
+    playback_deadline_.Stop(); playback_.Stop();
+    SetStatus(Text(IDS_CRFILES_OPEN_ERROR));
+  }
+  void Play(const std::string& name) {
+    auto entry = FindEntry(name);
+    if (!entry || !capabilities_ || !capabilities_->can_stream || MediaType(name).empty()) return;
+    playback_.Stop();
+    playback_deadline_.Start(FROM_HERE, base::Seconds(40), this, &NetworkPage::PlaybackFailed);
+    playback_.Acquire(credentials_, share_, base::BindOnce(&NetworkPage::PlaybackFailed, weak_.GetWeakPtr()),
+        base::BindOnce([](base::WeakPtr<NetworkPage> page, std::string folder, std::string path, RemoteRow version, Error error) {
+          if (!page) return;
+          if (error != Error::kOk) { page->PlaybackFailed(); return; }
+          auto* service = page->playback_.connection().service();
+          std::vector<mojom::RemoteEntryPtr> versions;
+          versions.push_back(version->Clone());
+          service->Expect(folder, std::move(versions));
+          service->Stream(path, base::BindOnce(&NetworkPage::StreamReady, page));
+        }, weak_.GetWeakPtr(), path_, ChildPath(name), entry));
+  }
+  void StreamReady(Error error, const std::string& url) {
+    playback_deadline_.Stop();
+    if (error != Error::kOk || !LaunchMedia(url)) PlaybackFailed();
   }
   void BeginDownload(base::FilePath destination) {
     Busy(true); SetStatus(Text(IDS_CRFILES_NETWORK_DOWNLOADING));
@@ -1481,10 +2343,14 @@ class NetworkPage : public views::View, public views::TextfieldController,
         base::BindOnce(&NetworkPage::Prepared, weak_.GetWeakPtr()));
   }
   void Prepared(std::shared_ptr<DownloadFile> file) {
+    if (!connected_ || !running_) return;
     if (!file->file.IsValid()) { Busy(false); SetStatus(Text(IDS_CRFILES_NETWORK_SAVE_ERROR)); return; }
+    auto entry = FindEntry(pending_name_);
+    if (!entry) { Busy(false); SetStatus(Text(RemoteErrorText(Error::kConflict))); return; }
     download_ = std::move(file); Watchdog();
+    ExpectEntry(connection_, *entry);
     connection_.service()->Download(share_, path_.empty() ? pending_name_ : path_ + "/" + pending_name_,
-        std::move(download_->file), download_->open ? mojom::SmbTransferPurpose::kPreview : mojom::SmbTransferPurpose::kCopy,
+        std::move(download_->file), download_->open ? mojom::RemoteTransferPurpose::kPreview : mojom::RemoteTransferPurpose::kCopy, nullptr,
         connection_.ObserveTransfer(base::BindRepeating(&NetworkPage::DownloadProgress, weak_.GetWeakPtr())),
         base::BindOnce(&NetworkPage::Downloaded, weak_.GetWeakPtr()));
   }
@@ -1496,7 +2362,8 @@ class NetworkPage : public views::View, public views::TextfieldController,
   void Downloaded(Error error) {
     deadline_.Stop();
     if (error != Error::kOk) {
-      const int message = download_->open && error == Error::kTooLarge ? IDS_CRFILES_NETWORK_PREVIEW_LIMIT : ErrorText(error);
+      if (error == Error::kOffline || error == Error::kTimeout) { WorkerFailure(RemoteErrorText(error)); return; }
+      const int message = download_->open && error == Error::kTooLarge ? IDS_CRFILES_NETWORK_PREVIEW_LIMIT : RemoteErrorText(error);
       download_.reset(); Busy(false); SetStatus(Text(message)); RequestCredentialsFor(error); return;
     }
     cancel_->SetVisible(false);
@@ -1511,11 +2378,37 @@ class NetworkPage : public views::View, public views::TextfieldController,
           if (open && !path.empty()) page->open_.Run(path);
         }, weak_.GetWeakPtr(), open));
   }
+  base::CallbackListSubscription scroll_changed_;
+  struct ThumbnailReader {
+    RemoteReader worker;
+    std::shared_ptr<std::atomic_bool> canceled;
+    std::string key;
+    base::OneShotTimer deadline;
+    std::optional<size_t> row;
+  };
+  std::array<ThumbnailReader, 2> readers_;
+  RemoteReader preview_worker_;
+  base::OneShotTimer preview_deadline_;
+  std::shared_ptr<std::atomic_bool> preview_cancel_;
+  RemoteReader playback_;
+  base::OneShotTimer playback_deadline_, thumbnail_delay_;
+  struct CachedThumbnail { gfx::ImageSkia image; size_t bytes; };
+  struct ThumbnailFailure { int attempts = 0; base::TimeTicks retry; };
+  using ThumbnailCache = base::LRUCache<std::string, CachedThumbnail>;
+  ThumbnailScheduler scheduler_;
+  ThumbnailCache thumbnails_{ThumbnailCache::NO_AUTO_EVICT};
+  size_t thumbnail_bytes_ = 0;
+  base::LRUCache<std::string, ThumbnailFailure> thumbnail_failures_{256};
+  base::OneShotTimer thumbnail_retry_;
+  bool thumbnails_blocked_ = false;
+  std::set<size_t> thumbnail_rows_;
+
+  base::WeakPtr<FileOperationManager> operations_;
   base::RepeatingCallback<void(base::FilePath)> open_;
-  base::RepeatingCallback<void(std::unique_ptr<ConnectedSmbSession>)> open_device_;
+  base::RepeatingCallback<void(std::unique_ptr<ConnectedRemoteSession>)> open_device_;
   base::RepeatingClosure changed_;
   base::RepeatingCallback<views::View*()> address_anchor_;
-  base::RepeatingCallback<void(SmbCredentials, int)> open_location_;
+  base::RepeatingCallback<void(RemoteCredentials, int)> open_location_;
   base::RepeatingCallback<void(int)> sorted_;
   base::RepeatingCallback<void(NetworkFooterState)> footer_changed_;
   base::RepeatingClosure show_new_folder_;
@@ -1526,13 +2419,26 @@ class NetworkPage : public views::View, public views::TextfieldController,
   std::string drag_token_;
   NetworkDragModifiers drag_modifiers_;
   int bottom_inset_ = 0;
-  SmbCredentials credentials_;
-  mojom::SmbWriteAccess write_access_ = mojom::SmbWriteAccess::kUnknown;
-  std::set<std::string> selected_, marquee_base_;
+  mojom::RemoteCapabilitiesPtr capabilities_;
+  std::string access_url_;
+  base::TimeTicks access_until_;
+  mojom::RemoteWriteAccess cached_put_ = mojom::RemoteWriteAccess::kUnknown;
+  mojom::RemoteWriteAccess cached_mkdir_ = mojom::RemoteWriteAccess::kUnknown;
+  RemoteCredentials credentials_;
+  mojom::RemoteWriteAccess write_access_ = mojom::RemoteWriteAccess::kUnknown;
+  FileSelectionModel<std::string> selected_;
+  std::set<std::string> marquee_base_;
+  FileNavigation navigation_;
+  NetworkResize resize_;
+  base::RepeatingClosure options_;
+  bool marquee_active_ = false, rebuild_ = true, ordering_ = false, finish_pending_ = false;
+  uint64_t order_id_ = 0;
+  int poll_seconds_ = 30;
+  base::OneShotTimer viewport_timer_, apply_timer_;
   std::optional<size_t> anchor_, cursor_;
   int sort_ = 2;
   bool clipboard_available_ = false;
-  std::vector<std::pair<std::string, bool>> deleting_;
+  RemoteRows deleting_;
   size_t delete_index_ = 0;
   uint64_t deleted_count_ = 0, current_deleted_ = 0;
   bool cancel_delete_ = false;
@@ -1542,65 +2448,83 @@ class NetworkPage : public views::View, public views::TextfieldController,
   bool icons_ = true, icon_loading_ = false;
   bool show_hidden_ = false, listing_limited_ = false;
   uint64_t directory_request_ = 0;
-  size_t page_start_ = 0;
+  bool read_failed_ = false;
   bool reading_pages_ = false, refreshing_listing_ = false;
-  size_t next_render_count_ = 0, rendered_entries_ = 0;
+  size_t next_render_count_ = 0;
   base::TimeTicks next_render_time_;
-  raw_ptr<views::View> pager_ = nullptr;
-  raw_ptr<views::LabelButton> previous_page_ = nullptr, next_page_ = nullptr;
-  raw_ptr<views::Label> page_number_ = nullptr;
   NetworkColumns columns_;
   int icon_size_ = 32;
-  gfx::ImageSkia server_icon_;
-  std::string connection_address_, credential_url_;
+  FileIcon server_icon_;
+  std::string credential_url_;
   std::vector<std::string> history_;
   int history_index_ = -1, pending_history_ = -1;
-  SmbConnection connection_;
+  RemoteConnection connection_;
   bool running_ = false, connected_ = false, busy_ = false, discovering_ = false, refresh_requested_ = false;
   std::string server_address_, share_, path_, pending_name_;
-  std::vector<mojom::SmbServerPtr> servers_;
-  std::vector<mojom::SmbEntryPtr> entries_;
-  std::vector<mojom::SmbEntryPtr> visible_entries_;
+  std::vector<mojom::RemoteServerPtr> servers_;
+  Rows entries_;
+  RemoteRows incoming_;
+  std::shared_ptr<std::atomic_bool> cancel_sort_;
+  Snapshot snapshot_;
   uint64_t listing_generation_ = 0;
   std::string context_name_, context_url_;
   bool context_directory_ = false;
   std::unique_ptr<ui::SimpleMenuModel> menu_;
   std::unique_ptr<views::MenuRunner> menu_runner_;
   std::shared_ptr<DownloadFile> download_;
-  std::unique_ptr<SmbConnection> authentication_connection_;
+  std::unique_ptr<RemoteConnection> authentication_connection_;
   bool authenticating_ = false;
   base::OneShotTimer authentication_deadline_;
-  std::unique_ptr<views::BubbleDialogDelegate> connection_dialog_;
-  std::unique_ptr<views::Widget> connection_widget_;
-  raw_ptr<views::View> form_ = nullptr;
+  std::unique_ptr<RemoteConnectionBubble> connection_bubble_;
   raw_ptr<views::View> list_;
   raw_ptr<views::View> actions_;
-  raw_ptr<views::ScrollView> scroll_;
-  raw_ptr<views::Textfield> user_ = nullptr, password_ = nullptr, domain_ = nullptr;
-  raw_ptr<views::Label> connection_status_ = nullptr;
-  ConnectionMessageKind connection_message_kind_ = ConnectionMessageKind::kInfo;
+  raw_ptr<views::Label> state_ = nullptr;
+  raw_ptr<AnimatedScrollView> scroll_;
   raw_ptr<views::Label> status_;
   raw_ptr<views::LabelButton> cancel_;
+  raw_ptr<views::LabelButton> add_location_;
+  std::optional<int> restored_scroll_;
+  std::set<std::string> discovered_;
+  raw_ptr<views::LabelButton> reconnect_;
+  bool offline_ = false;
+  int reconnect_attempts_ = 0;
+  base::OneShotTimer reconnect_timer_;
   base::ScopedObservation<views::Widget, views::WidgetObserver> observed_widget_{this};
-  SmbConnection watch_connection_;
-  mojo::Receiver<mojom::SmbDirectoryObserver> watch_receiver_{this};
+  RemoteConnection watch_connection_;
+  mojo::Receiver<mojom::RemoteDirectoryObserver> watch_receiver_{this};
   std::string watch_url_;
+  bool full_reload_ = false;
+  std::set<std::string> changed_names_;
   bool watch_dirty_ = false, automatic_reload_ = false;
   base::OneShotTimer watch_refresh_;
   base::RepeatingTimer watch_recovery_;
   base::RepeatingTimer poll_;
   base::OneShotTimer deadline_, empty_;
+  std::array<base::WeakPtrFactory<NetworkPage>, 2> reader_weak_{
+      base::WeakPtrFactory<NetworkPage>(this), base::WeakPtrFactory<NetworkPage>(this)};
+  base::WeakPtrFactory<NetworkPage> preview_weak_{this};
+  base::WeakPtrFactory<NetworkPage> vault_weak_{this};
   base::WeakPtrFactory<NetworkPage> authentication_weak_{this};
   base::WeakPtrFactory<NetworkPage> weak_{this};
 };
 BEGIN_METADATA(NetworkPage)
 END_METADATA
 }
-std::unique_ptr<views::View> CreateNetworkPage(base::RepeatingCallback<void(base::FilePath)> open,
-    base::RepeatingCallback<void(std::unique_ptr<ConnectedSmbSession>)> open_device, base::RepeatingClosure changed,
+ui::ClipboardFormatType RemoteDragFormat() { return NetworkDragFormat(); }
+std::shared_ptr<const NetworkClipboard> ReadRemoteDrag(const ui::OSExchangeData& data) {
+  return MatchesNetworkDrag(data) ? NetworkDrag().source : nullptr;
+}
+std::unique_ptr<views::View> CreateNetworkPage(FileOperationManager& operations, base::RepeatingCallback<void(base::FilePath)> open,
+    base::RepeatingCallback<void(std::unique_ptr<ConnectedRemoteSession>)> open_device, base::RepeatingClosure changed,
     base::RepeatingCallback<views::View*()> address_anchor,
-    base::RepeatingCallback<void(SmbCredentials, int)> open_location, base::RepeatingCallback<void(int)> sorted) {
-  return std::make_unique<NetworkPage>(std::move(open), std::move(open_device), std::move(changed), std::move(address_anchor), std::move(open_location), std::move(sorted));
+    base::RepeatingCallback<void(RemoteCredentials, int)> open_location, base::RepeatingCallback<void(int)> sorted) {
+  return std::make_unique<NetworkPage>(operations, std::move(open), std::move(open_device), std::move(changed), std::move(address_anchor), std::move(open_location), std::move(sorted));
+}
+void NetworkTabPreview(views::View* page, TabPreviewPane& preview) {
+  static_cast<NetworkPage*>(page)->Preview(preview);
+}
+void SetNetworkResizeHandler(views::View* page, NetworkResize resize, base::RepeatingClosure options) {
+  static_cast<NetworkPage*>(page)->SetResize(std::move(resize), std::move(options));
 }
 void SetNetworkPageLayout(views::View* page, bool icons, int icon_size, bool show_hidden, NetworkColumns columns, int sort) {
   static_cast<NetworkPage*>(page)->SetLayout(icons, icon_size, show_hidden, columns, sort);
@@ -1611,19 +2535,21 @@ void PasteNetworkPage(views::View* page) { static_cast<NetworkPage*>(page)->Past
 void SetNetworkPageFooter(views::View* page, base::RepeatingCallback<void(NetworkFooterState)> changed) { static_cast<NetworkPage*>(page)->SetFooter(std::move(changed)); }
 void SetNetworkPageBottomInset(views::View* page, int height) { static_cast<NetworkPage*>(page)->SetBottomInset(height); }
 void SetNetworkPageNewFolderHandler(views::View* page, base::RepeatingClosure show) { static_cast<NetworkPage*>(page)->SetNewFolderHandler(std::move(show)); }
-void CreateNetworkFolder(views::View* page, std::u16string name, base::OnceCallback<void(mojom::SmbError)> done) {
+void CreateNetworkFolder(views::View* page, std::u16string name, base::OnceCallback<void(mojom::RemoteError)> done) {
   static_cast<NetworkPage*>(page)->CreateFolder(std::move(name), std::move(done));
 }
 void CancelNetworkPageOperation(views::View* page) { static_cast<NetworkPage*>(page)->CancelOperation(); }
-std::optional<SmbCredentials> NetworkPageCredentials(views::View* page) { return static_cast<NetworkPage*>(page)->Credentials(); }
-mojom::SmbWriteAccess NetworkPageWriteAccess(views::View* page) { return static_cast<NetworkPage*>(page)->WriteAccess(); }
-void AdoptNetworkSession(views::View* page, std::unique_ptr<ConnectedSmbSession> session) { static_cast<NetworkPage*>(page)->AdoptSession(std::move(session)); }
-void ConnectNetworkPage(views::View* page, SmbCredentials credentials) { static_cast<NetworkPage*>(page)->StartConnection(std::move(credentials)); }
+std::optional<RemoteCredentials> NetworkPageCredentials(views::View* page) { return static_cast<NetworkPage*>(page)->Credentials(); }
+mojom::RemoteWriteAccess NetworkPageWriteAccess(views::View* page) { return static_cast<NetworkPage*>(page)->WriteAccess(); }
+void AdoptNetworkSession(views::View* page, std::unique_ptr<ConnectedRemoteSession> session) { static_cast<NetworkPage*>(page)->AdoptSession(std::move(session)); }
+void ConnectNetworkPage(views::View* page, RemoteCredentials credentials) { static_cast<NetworkPage*>(page)->StartConnection(std::move(credentials)); }
 bool NavigateNetworkPage(views::View* page, const std::string& address) { return static_cast<NetworkPage*>(page)->Navigate(address); }
 std::string NetworkPageUrl(views::View* page) { return static_cast<NetworkPage*>(page)->Url(); }
 bool NetworkPageCanGo(views::View* page, int delta) { return static_cast<NetworkPage*>(page)->CanGo(delta); }
 void NetworkPageGo(views::View* page, int delta) { static_cast<NetworkPage*>(page)->Go(delta); }
-void PromptNetworkPage(views::View* page, const std::string& address) { static_cast<NetworkPage*>(page)->Prompt(address); }
+void PromptNetworkPage(views::View* page, const std::string& address, int scroll) { static_cast<NetworkPage*>(page)->Prompt(address, scroll); }
+std::vector<std::string> NetworkPageHistory(views::View* page) { return static_cast<NetworkPage*>(page)->History(); }
+int NetworkPageScroll(views::View* page) { return static_cast<NetworkPage*>(page)->SavedScroll(); }
 void RefreshNetworkPage(views::View* page) { static_cast<NetworkPage*>(page)->Refresh(); }
 void StopNetworkPage(views::View* page) { static_cast<NetworkPage*>(page)->Stop(); }
 }

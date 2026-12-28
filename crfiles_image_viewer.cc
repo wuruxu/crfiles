@@ -1,5 +1,6 @@
 // Copyright 2026 The Chromium Authors
 // Use of this source code is governed by a BSD-style license.
+#include "crFiles/crfiles_icons.h"
 #include "crFiles/crfiles_image_viewer.h"
 
 #include <algorithm>
@@ -319,7 +320,9 @@ class ImageViewer : public views::View, public gfx::AnimationDelegate, public vi
  private:
   views::ImageButton* Button(views::View* parent, const gfx::VectorIcon& icon,
                             int label, base::RepeatingClosure action) {
-    return parent->AddChildView(views::ImageButton::CreateIconButton(std::move(action), icon, Text(label)));
+    auto* button = parent->AddChildView(views::ImageButton::CreateIconButton(std::move(action), icon, Text(label)));
+    SetFilesButtonIcon(button, icon);
+    return button;
   }
   void AddedToWidget() override {
     views::View::AddedToWidget();

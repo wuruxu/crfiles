@@ -1,6 +1,9 @@
 // Copyright 2026 The Chromium Authors
 #include "crFiles/crfiles_file_access.h"
 #include "crFiles/crfiles_search.h"
+#include "crFiles/search/content_index.h"
+#include "crFiles/search/directory_catalog.h"
+#include "crFiles/crfiles_search_conditions.h"
 #include "crFiles/crfiles_search_content.h"
 #include <deque>
 #include <map>
@@ -8,6 +11,8 @@
 #include <set>
 #include <optional>
 #include "base/check.h"
+#include "base/memory/weak_ptr.h"
+#include "crFiles/search/match_cache.h"
 #include "base/command_line.h"
 #include "base/files/file_enumerator.h"
 #include "base/files/file_util.h"
@@ -42,11 +47,6 @@ bool Linked(const base::FilePath& path) {
   return base::IsLink(path);
 #endif
 }
-struct SearchEntry {
-  base::FilePath path;
-  bool directory = false, hidden = false, regular = true;
-  int64_t size = 0;
-};
 struct SearchJob {
   explicit SearchJob(mojom::SearchOptionsPtr value) : options(std::move(value)) {}
   mojom::SearchOptionsPtr options;
@@ -56,8 +56,14 @@ struct SearchJob {
   SearchControl control;
   bool initialized = false, failed = false, done = false, limited = false;
   std::u16string query;
+  std::optional<ContentIndex> index;
+  base::FilePath indexed_root;
+  std::atomic_bool revoked{false};
+  bool incomplete_walk = false;
+  uint64_t read_errors = 0, unsupported = 0, oversized = 0, inaccessible = 0;
+  uint64_t reused_folders = 0, unreadable = 0;
   std::deque<std::pair<base::FilePath, bool>> directories;
-  std::unique_ptr<base::FileEnumerator> enumerator;
+  std::unique_ptr<SearchDirectory> enumerator;
   std::optional<SearchEntry> pending;
   bool enumerating_root = false, inherited_hidden = false;
   uint64_t scanned = 0, skipped = 0, matches = 0;
@@ -71,12 +77,12 @@ mojom::SearchBatchPtr ReadBatch(const std::shared_ptr<SearchJob>& job) {
     auto root = base::FilePath::FromUTF8Unsafe(job->options->root);
     job->query = base::i18n::ToLower(base::UTF8ToUTF16(job->options->query));
     job->failed = (!job->options->scoped && (!root.IsAbsolute() || root.ReferencesParent() || Linked(root) || !base::DirectoryExists(root))) ||
-        job->options->roots.size() > 10000 || job->options->query.size() > 4096 || job->options->extensions.size() > 32 ||
+        job->options->roots.size() > 10000 || job->options->query.size() > SearchConditions::kMaxQueryBytes ||
+        job->options->extensions.size() > SearchConditions::kMaxExtensions ||
         (job->options->mode == mojom::SearchMode::kContent && job->query.empty());
     for (auto& extension : job->options->extensions) {
       extension = base::ToLowerASCII(extension);
-      if (extension.size() < 2 || extension.size() > 32 || extension.front() != '.' ||
-          extension.find_first_not_of(".abcdefghijklmnopqrstuvwxyz0123456789_-") != std::string::npos) job->failed = true;
+      if (!SearchConditions::ValidExtension(extension)) job->failed = true;
     }
     if (!job->failed && job->options->scoped) {
       // Normalize and prune nested roots before walking, so a tagged folder
@@ -106,8 +112,19 @@ mojom::SearchBatchPtr ReadBatch(const std::shared_ptr<SearchJob>& job) {
       }
     } else if (!job->failed) job->directories.emplace_back(root, false);
     if (job->failed) job->done = true;
+    else if (job->options->use_index && !job->options->scoped && !job->revoked &&
+             job->options->mode == mojom::SearchMode::kContent) {
+      job->index.emplace(root, job->query, job->options->hidden_only, job->options->refresh_index);
+      job->indexed_root = root;
+    }
   }
   const auto deadline = base::TimeTicks::Now() + base::Milliseconds(40);
+  if (job->index && !job->index->PrepareQuery(deadline, job->control)) {
+    result->paused = job->control.paused;
+    result->done = job->control.canceled;
+    return result;
+  }
+  if (job->revoked || (job->index && !job->index->available())) job->indexed_root.clear();
   size_t visited = 0;
   while (!job->done && !job->control.Interrupted() && result->hits.size() < 48 && visited < 256 && base::TimeTicks::Now() < deadline) {
     if (job->scanned >= 1000000 || job->matches >= 10000) { job->limited = true; job->done = true; break; }
@@ -115,52 +132,36 @@ mojom::SearchBatchPtr ReadBatch(const std::shared_ptr<SearchJob>& job) {
     if (job->pending) {
       entry = *job->pending;
     } else if (!job->roots.empty()) {
-      entry.path = job->roots.front(); job->roots.pop_front();
-      base::File::Info info;
-      if (Linked(entry.path) || !base::GetFileInfo(entry.path, &info)) {
-        ++job->scanned; ++job->skipped; ++visited; continue;
-      }
-      entry.directory = info.is_directory; entry.size = info.size;
-#if BUILDFLAG(IS_WIN)
-      entry.hidden = (GetFileAttributesW(entry.path.value().c_str()) & FILE_ATTRIBUTE_HIDDEN) != 0;
-#elif BUILDFLAG(IS_POSIX)
-      struct stat st;
-      entry.regular = stat(entry.path.value().c_str(), &st) == 0 && S_ISREG(st.st_mode);
-#endif
+      auto root_entry = SearchEntry::Read(job->roots.front());
+      job->roots.pop_front();
+      if (!root_entry) { ++job->inaccessible; ++job->scanned; ++job->skipped; ++visited; continue; }
+      entry = std::move(*root_entry);
     } else {
       if (!job->enumerator) {
         if (job->directories.empty()) { job->done = true; break; }
         auto [directory, hidden_directory] = job->directories.front(); job->directories.pop_front();
         job->inherited_hidden = hidden_directory;
-        if (Linked(directory)) { ++job->skipped; ++visited; continue; }
+        if (Linked(directory)) {
+          job->incomplete_walk = true; ++job->skipped; ++visited; continue;
+        }
         job->enumerating_root = !job->options->scoped && directory == base::FilePath::FromUTF8Unsafe(job->options->root);
-        int types = base::FileEnumerator::FILES | base::FileEnumerator::DIRECTORIES;
-#if BUILDFLAG(IS_POSIX) || BUILDFLAG(IS_FUCHSIA)
-        types |= base::FileEnumerator::SHOW_SYM_LINKS;
-#endif
-        job->enumerator = std::make_unique<base::FileEnumerator>(directory, false, types,
-            base::FilePath::StringType(), base::FileEnumerator::FolderSearchPolicy::ALL,
-            base::FileEnumerator::ErrorPolicy::STOP_ENUMERATION);
+        job->enumerator = std::make_unique<SearchDirectory>(directory, job->indexed_root, job->options->refresh_index);
+        if (job->enumerator->reused()) ++job->reused_folders;
       }
-      entry.path = job->enumerator->Next();
-      if (entry.path.empty()) {
-        if (job->enumerator->GetError() != base::File::FILE_OK) {
-          ++job->skipped;
+      auto next = job->enumerator->Next();
+      if (!next) {
+        if (job->enumerator->failed()) {
+          ++job->skipped; ++job->inaccessible;
+          job->incomplete_walk = true;
           if (job->enumerating_root) { job->failed = true; job->done = true; }
         }
         job->enumerator.reset(); ++visited; continue;
       }
-      const auto info = job->enumerator->GetInfo();
-      entry.directory = info.IsDirectory(); entry.size = info.GetSize();
-      entry.hidden = job->inherited_hidden;
-#if BUILDFLAG(IS_WIN)
-      entry.hidden |= (info.find_data().dwFileAttributes & FILE_ATTRIBUTE_HIDDEN) != 0;
-#elif BUILDFLAG(IS_POSIX)
-      entry.regular = S_ISREG(info.stat().st_mode);
-#endif
+      entry = std::move(*next);
+      entry.hidden |= job->inherited_hidden;
     }
     const auto& path = entry.path;
-    if (Linked(path)) { job->pending.reset(); ++job->scanned; ++job->skipped; ++visited; continue; }
+    if (entry.linked || (!job->index && Linked(path))) { job->pending.reset(); ++job->scanned; ++job->skipped; ++visited; continue; }
     std::string match;
     const auto filename = base::ToLowerASCII(path.BaseName().AsUTF8Unsafe());
     bool hidden = entry.hidden || filename.starts_with(".");
@@ -170,7 +171,7 @@ mojom::SearchBatchPtr ReadBatch(const std::shared_ptr<SearchJob>& job) {
     bool type_matches = job->options->extensions.empty();
     for (const auto& type : job->options->extensions)
       if (!entry.directory && filename.ends_with(type)) type_matches = true;
-    bool skipped = false;
+    ContentSearchInfo content;
 #if BUILDFLAG(IS_POSIX)
     // Never open named pipes, devices or sockets while searching content.
     if (!entry.directory && !entry.regular) {
@@ -181,24 +182,70 @@ mojom::SearchBatchPtr ReadBatch(const std::shared_ptr<SearchJob>& job) {
       if (job->options->mode == mojom::SearchMode::kPath) {
         if (job->query.empty()) match = path.AsUTF8Unsafe();
         else match = SearchFragment(path.AsUTF8Unsafe(), job->query);
-      } else if (!entry.directory) match = SearchFileContent(path, job->query, job->control, &skipped);
+      } else if (!entry.directory) {
+        if (job->index) {
+          match = job->index->Search(entry, job->query, job->control, content);
+        } else {
+          match = SearchFileContent(path, job->query, job->control, content);
+        }
+      }
     }
-    if (job->control.Interrupted()) { job->pending = entry; break; }
+    // A short pause can already have ended by the time XML parsing unwinds.
+    if (content.interrupted || job->control.Interrupted()) { job->pending = entry; break; }
     job->pending.reset(); ++job->scanned; ++visited;
-    if (skipped) ++job->skipped;
+    if (content.skipped) {
+      ++job->skipped; ++job->unreadable;
+      if (content.read_error) ++job->read_errors;
+      else if (content.unsupported) ++job->unsupported;
+      else if (content.oversized) ++job->oversized;
+    }
     if (entry.directory) {
       if (job->directories.size() < 10000) job->directories.emplace_back(path, hidden);
       else { job->limited = true; ++job->skipped; }
     }
     if (!match.empty()) {
       auto hit = mojom::SearchHit::New();
+      hit->second_detail = std::move(content.second_detail);
+      hit->occurrences = content.occurrences;
+      hit->partial = content.skipped;
+      hit->metadata = content.metadata;
+      hit->modified_us = entry.version.modified;
+      hit->page = content.page;
+      hit->paragraph = content.paragraph;
+      hit->line = content.line;
+      hit->sheet = std::move(content.sheet);
+      hit->cell = std::move(content.cell);
+      hit->offset = content.offset;
+      const auto name = base::i18n::ToLower(path.BaseName().AsUTF16Unsafe());
+      hit->rank = name == job->query ? 0 : name.starts_with(job->query) ? 1 :
+          name.contains(job->query) ? 2 : 3;
+      hit->slide_number = content.slide_number;
+      hit->slide_notes = content.slide_notes;
       hit->hidden = hidden;
-      hit->path = path.AsUTF8Unsafe(); hit->directory = entry.directory; hit->size = entry.size;
+      hit->path = path.AsUTF8Unsafe(); hit->directory = entry.directory; hit->size = entry.version.size;
       hit->detail = std::move(match); result->hits.push_back(std::move(hit)); ++job->matches;
     }
   }
+  bool cleaning = false;
+  if (job->index) {
+    // An extension-filtered, canceled or incomplete walk cannot prove that
+    // an unseen document was deleted. Hidden passes have their own records.
+    cleaning = job->index->FinishBatch(job->done && !job->failed && !job->limited && !job->incomplete_walk &&
+        !job->control.Interrupted() && job->options->extensions.empty(), job->done || job->control.Interrupted());
+    const auto stats = job->index->stats();
+    result->indexed = stats.excluded;
+    result->reused_documents = stats.reused;
+    result->updated_documents = stats.updated;
+    result->reused_folders = job->reused_folders;
+    result->index_fallback = stats.fallback;
+  }
+  result->read_errors = job->read_errors;
+  result->unsupported = job->unsupported;
+  result->oversized = job->oversized;
+  result->inaccessible = job->inaccessible;
+  result->unreadable = job->unreadable;
   result->scanned = job->scanned; result->skipped = job->skipped;
-  result->done = job->done || job->control.canceled.load(); result->paused = job->control.paused.load();
+  result->done = (job->done && !cleaning) || job->control.canceled.load(); result->paused = job->control.paused.load();
   result->failed = job->failed; result->limited = job->limited;
   return result;
 }
@@ -206,9 +253,15 @@ class SearchService : public mojom::SearchService {
  public:
   SearchService(mojo::PendingReceiver<mojom::SearchService> receiver, base::OnceClosure quit)
       : receiver_(this, std::move(receiver)), worker_(base::ThreadPool::CreateSequencedTaskRunner({base::MayBlock(), base::TaskPriority::USER_VISIBLE})) {
+    interactive_ = base::ThreadPool::CreateSequencedTaskRunner(
+        {base::MayBlock(), base::TaskPriority::USER_BLOCKING});
     receiver_.set_disconnect_handler(std::move(quit));
   }
-  ~SearchService() override { for (auto& [id, job] : jobs_) job->control.canceled = true; }
+  ~SearchService() override {
+    for (auto& [id, job] : jobs_) job->control.canceled = true;
+    for (auto& [id, request] : requests_) request->canceled = true;
+    worker_->PostTask(FROM_HERE, base::BindOnce(&SearchDirectory::Shutdown));
+  }
   void Start(uint64_t id, mojom::SearchOptionsPtr options) override {
     Cancel(id);
     if (jobs_.size() < 64) jobs_[id] = std::make_shared<SearchJob>(std::move(options));
@@ -218,8 +271,43 @@ class SearchService : public mojom::SearchService {
     if (found == jobs_.end()) { auto batch = mojom::SearchBatch::New(); batch->failed = true; batch->done = true; std::move(callback).Run(std::move(batch)); return; }
     worker_->PostTaskAndReplyWithResult(FROM_HERE, base::BindOnce(&ReadBatch, found->second), std::move(callback));
   }
+  void Locations(uint64_t request, mojom::SearchRootPtr file, int64_t size, int64_t modified_us,
+                 const std::string& query, uint32_t first, LocationsCallback callback) override {
+    if (requests_.size() >= 64 || requests_.contains(request)) {
+      auto page = mojom::SearchLocations::New();
+      page->failed = true;
+      std::move(callback).Run(std::move(page));
+      return;
+    }
+    auto control = std::make_shared<SearchControl>();
+    requests_.emplace(request, control);
+    interactive_->PostTaskAndReplyWithResult(FROM_HERE,
+        base::BindOnce(&MatchCache::Find, cache_, std::move(file), size, modified_us, query, first, control),
+        base::BindOnce(&SearchService::LocationsReady, weak_.GetWeakPtr(), request, std::move(callback)));
+  }
+  void LocationsReady(uint64_t request, LocationsCallback callback, mojom::SearchLocationsPtr page) {
+    requests_.erase(request);
+    std::move(callback).Run(std::move(page));
+  }
+  void ClearIndex(const std::string& root, ClearIndexCallback callback) override {
+    for (const auto& [id, job] : jobs_)
+      if (job->options->root == root) job->revoked = true;
+    worker_->PostTaskAndReplyWithResult(FROM_HERE,
+        base::BindOnce(&ContentIndex::Clear, base::FilePath::FromUTF8Unsafe(root)),
+        base::BindOnce(&SearchService::IndexCleared, weak_.GetWeakPtr(), std::move(callback)));
+  }
+  void IndexCleared(ClearIndexCallback callback, bool ok) {
+    // Drain previews that could still hold a reference to a revoked document
+    // before reporting completion to the browser.
+    interactive_->PostTaskAndReply(FROM_HERE, base::BindOnce(&MatchCache::Clear, cache_),
+        base::BindOnce(std::move(callback), ok));
+  }
   void SetPaused(uint64_t id, bool paused) override { auto found = jobs_.find(id); if (found != jobs_.end()) found->second->control.paused = paused; }
   void Cancel(uint64_t id) override {
+    if (auto request = requests_.find(id); request != requests_.end()) {
+      request->second->canceled = true;
+      return;
+    }
     auto found = jobs_.find(id);
     if (found != jobs_.end()) { found->second->control.canceled = true; jobs_.erase(found); }
   }
@@ -227,6 +315,10 @@ class SearchService : public mojom::SearchService {
   mojo::Receiver<mojom::SearchService> receiver_;
   scoped_refptr<base::SequencedTaskRunner> worker_;
   std::map<uint64_t, std::shared_ptr<SearchJob>> jobs_;
+  scoped_refptr<base::SequencedTaskRunner> interactive_;
+  std::shared_ptr<MatchCache> cache_ = std::make_shared<MatchCache>();
+  std::map<uint64_t, std::shared_ptr<SearchControl>> requests_;
+  base::WeakPtrFactory<SearchService> weak_{this};
 };
 }
 int RunSearchProcess() {

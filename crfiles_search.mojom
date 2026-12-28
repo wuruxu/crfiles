@@ -16,18 +16,61 @@ struct SearchOptions {
   SearchMode mode;
   bool show_hidden = false;
   bool hidden_only = false;
+  bool use_index = false;
+  bool refresh_index = false;
 };
 struct SearchHit {
   string path;
   bool directory;
   bool hidden;
   int64 size;
+  int64 modified_us;
   string detail;
+  // Only two excerpts cross IPC during enumeration. Positions are fetched
+  // on demand. 65 is a sentinel for more than 64 non-overlapping matches.
+  string second_detail;
+  uint32 occurrences;
+  bool partial;
+  bool metadata;
+  uint32 page;
+  uint32 paragraph;
+  uint32 line;
+  string sheet;
+  string cell;
+  uint32 offset;
+  // UTF-16 range in detail, populated for Locations only.
+  // Segment identity keeps adjacent pages, cells and paragraphs separate.
+  uint32 segment;
+  uint32 context_start;
+  uint32 context_length;
+  uint32 rank;
+  // One-based presentation position, zero for all other sources. The UI
+  // formats the location because the search child has no locale resources.
+  uint32 slide_number;
+  bool slide_notes;
+};
+const uint32 kLocationPageSize = 64;
+struct SearchLocations {
+  uint32 first;
+  uint32 total;
+  bool partial;
+  bool failed;
+  array<SearchHit> matches;
 };
 struct SearchBatch {
   array<SearchHit> hits;
   uint64 scanned;
   uint64 skipped;
+  uint64 unreadable;
+  uint64 read_errors;
+  uint64 unsupported;
+  uint64 oversized;
+  uint64 inaccessible;
+  uint64 indexed;
+  uint64 reused_documents;
+  uint64 updated_documents;
+  uint64 reused_folders;
+  bool index_fallback;
   bool done;
   bool paused;
   bool limited;
@@ -39,4 +82,7 @@ interface SearchService {
   Next(uint64 job) => (SearchBatch batch);
   SetPaused(uint64 job, bool paused);
   Cancel(uint64 job);
+  // Request IDs share the job namespace so Cancel also stops stale previews.
+  Locations(uint64 request, SearchRoot file, int64 size, int64 modified_us, string query, uint32 first) => (SearchLocations page);
+  ClearIndex(string root) => (bool ok);
 };

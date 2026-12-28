@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license in LICENSE.
 #include "crFiles/crfiles_cache_state.h"
 #include "crFiles/crfiles_image_preview.h"
+#include "crFiles/browser/thumbnail_scheduler.h"
 #include "crFiles/crfiles_decode_memory.h"
 #include "base/containers/span.h"
 #include "base/files/file.h"
@@ -135,7 +136,7 @@ void StoreThumbnail(ThumbnailCache& cache, const ThumbnailKey& key, const gfx::I
   const size_t bytes = sizeof(ThumbnailItem) + sizeof(ThumbnailKey) + 8 * sizeof(void*) +
       2 * path.value().capacity() * sizeof(base::FilePath::CharType) +
       image.GetRepresentation(1.f).GetBitmap().computeByteSize();
-  constexpr size_t kMaxBytes = 64 * 1024 * 1024;
+  constexpr size_t kMaxBytes = ThumbnailScheduler::kDecodedBytes;
   if (bytes > kMaxBytes) return;
   // Replace obsolete versions of this path instead of retaining every edit.
   auto item = cache.index.lower_bound(ThumbnailKey{path, std::numeric_limits<int64_t>::min(),

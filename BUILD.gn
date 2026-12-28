@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 import("//build/config/libcr.gni")
+import("//build/rust/rust_static_library.gni")
 import("//build/config/ui.gni")
 import("//build/util/process_version.gni")
 import("//crpdf/crpdf_sources.gni")
@@ -172,7 +173,50 @@ copy("file_icons") {
       [ "$root_out_dir/crfiles_resources/file_icons/{{source_file_part}}" ]
 }
 
+source_set("dav_xml_input") {
+  sources = [ "network/webdav/xml_input.h" ]
+  public_deps = [ "//build/rust:cxx_cppdeps" ]
+}
+
+rust_static_library("dav_xml") {
+  crate_root = "network/webdav/multistatus.rs"
+  sources = [ crate_root ]
+  cxx_bindings = [ crate_root ]
+  allow_unsafe = true  # Generated CXX bridge.
+  deps = [
+    ":dav_xml_input",
+    "//third_party/rust/cxx/v1:lib",
+    "//third_party/rust/xml/v1:lib",
+  ]
+}
+
 crfiles_sources = [
+  "network/remote_connection_bubble.cc",
+  "network/remote_connection_bubble.h",
+  "network/remote_location.cc",
+  "network/remote_location.h",
+  "network/smb/smb_provider.cc",
+  "network/smb/smb_provider.h",
+  "network/media_stream.cc",
+  "network/media_stream.h",
+  "network/credentials.cc",
+  "network/credentials.h",
+  "network/webdav/webdav_client.cc",
+  "network/webdav/webdav_client.h",
+  "network/webdav/webdav_provider.cc",
+  "network/webdav/webdav_provider.h",
+  "network/webdav/webdav_trust.cc",
+  "network/webdav/webdav_trust.h",
+  "crfiles_icons.cc",
+  "crfiles_icons.h",
+  "icons/artwork.h",
+  "icons/command_icons.cc",
+  "icons/device_icons.cc",
+  "icons/file_type_icons.cc",
+  "icons/icon_registry.cc",
+  "icons/icon_registry.h",
+  "icons/layers.h",
+  "icons/navigation_icons.cc",
   "crfiles_app_icon.cc",
   "crfiles_app_icon.h",
   "crfiles_archive.cc",
@@ -196,6 +240,12 @@ crfiles_sources = [
   "crfiles_file_icons.h",
   "crfiles_file_operations.cc",
   "crfiles_file_operations.h",
+  "operations/file_operation_bubble.cc",
+  "operations/file_operation_bubble.h",
+  "operations/file_operation_manager.cc",
+  "operations/file_operation_manager.h",
+  "operations/file_operation_progress.cc",
+  "operations/file_operation_progress.h",
   "crfiles_frame_view.cc",
   "crfiles_frame_view.h",
   "crfiles_heic_thumbnail.cc",
@@ -228,8 +278,30 @@ crfiles_sources = [
   "crfiles_network_transfer.cc",
   "crfiles_network_transfer.h",
   "crfiles_network_view.cc",
+  "search/content_index.cc",
+  "search/content_index.h",
+  "search/directory_catalog.cc",
+  "search/directory_catalog.h",
+  "search/match_cache.cc",
+  "search/match_cache.h",
+  "search/match_view.cc",
+  "search/match_view.h",
+  "search/ui/search_edge_indicator.cc",
+  "search/ui/search_edge_indicator.h",
+  "search/ui/search_match_list.cc",
+  "search/ui/search_match_list.h",
+  "search/ui/search_preview_panel.cc",
+  "search/ui/search_preview_panel.h",
+  "search/ui/search_result_row.cc",
+  "search/ui/search_result_row.h",
+  "search/ui/search_status_view.cc",
+  "search/ui/search_status_view.h",
+  "search/ui/search_toolbar.cc",
+  "search/ui/search_toolbar.h",
   "crfiles_search.cc",
   "crfiles_search.h",
+  "crfiles_search_conditions.cc",
+  "crfiles_search_conditions.h",
   "crfiles_search_content.cc",
   "crfiles_search_content.h",
   "crfiles_search_process.cc",
@@ -252,7 +324,21 @@ crfiles_sources = [
   "crfiles_video_thumbnail.h",
   "crfiles_video_thumbnail_client.cc",
   "crfiles_tab_model.inc",
+  "crfiles_tab_preview.cc",
+  "crfiles_tab_preview.h",
   "crfiles_window.cc",
+  "ui/scroll/animated_scroll_view.cc",
+  "ui/scroll/animated_scroll_view.h",
+  "browser/directory_model.h",
+  "browser/directory_snapshot.h",
+  "browser/directory_loader.cc",
+  "browser/directory_loader.h",
+  "browser/thumbnail_scheduler.cc",
+  "browser/thumbnail_scheduler.h",
+  "browser/file_list_view.inc",
+  "browser/file_state.h",
+  "browser/file_navigation.h",
+  "browser/file_navigation.cc",
   "crfiles_window.h",
   "sharing/connect_client.cc",
   "sharing/connect_client.h",
@@ -320,6 +406,9 @@ action("crfiles_buildtime") {
              "VERSION",
              "crfiles_strings.grd",
              "BUILD.gn",
+             "crfiles_app_icon_win.cc",
+             "crfiles_app_icon_win.h",
+             "crfiles_tray_win.cc",
              "crfiles_windows.cc",
              "crfiles_windows.h",
              "crfiles_exe.rc",
@@ -435,12 +524,14 @@ executable("crFiles") {
       ":crfiles_network_mojom",
       ":crfiles_office_thumbnail_mojom",
       "//crOffice:office_preview",
+      "//crOffice:office_text_extractor",
       ":crfiles_search_mojom",
       ":crfiles_strings",
       ":crfiles_version",
       ":crfiles_video_thumbnail_mojom",
       "//base",
       "//base:i18n",
+      "//third_party/icu",
       "//base/version_info",
       "//cc/paint",
       "//chrome/app/vector_icons",
@@ -448,6 +539,9 @@ executable("crFiles") {
       "//components/vector_icons",
       "//crypto",
       "//libcr",
+      "//libcr:icons",
+      "//libcr:pki",
+      "//libcr:webdav",
       "//libcr:tab_strip",
       "//libcr:svg",
       "//libcr:video_thumbnail_frame",
@@ -489,6 +583,8 @@ executable("crFiles") {
     ]
   }
   deps += [
+    ":dav_xml",
+    ":dav_xml_input",
     "//crpdf:launch_options",
     "//third_party/zstd:decompress",
   ]
@@ -514,6 +610,7 @@ executable("crFiles") {
   }
   if (is_linux) {
     configs += [ ":context_gio" ]
+    deps += [ "//third_party/libsecret" ]
     if (!enable_libcr_shared) {
       deps += [ "//third_party/fontconfig" ]
     }
@@ -552,6 +649,8 @@ executable("crFiles") {
   }
   if (is_win) {
     sources += [
+      "crfiles_app_icon_win.cc",
+      "crfiles_app_icon_win.h",
       "crfiles_exe.rc",
       "crfiles_tray_win.cc",
       "crfiles_windows.cc",
@@ -561,6 +660,7 @@ executable("crFiles") {
     ]
     inputs = [ "resources/win/crfiles_app_icon.ico" ]
     libs = [
+      "advapi32.lib",
       "iphlpapi.lib",
       "ws2_32.lib",
       "shell32.lib",

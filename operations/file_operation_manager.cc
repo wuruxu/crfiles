@@ -1,0 +1,349 @@
+// Copyright 2026 The Chromium Authors
+#include "crFiles/operations/file_operation_manager.h"
+
+#include <algorithm>
+#include <utility>
+#include "base/functional/bind.h"
+#include "base/files/file_util.h"
+#include "base/task/thread_pool.h"
+#include "base/task/bind_post_task.h"
+#include "build/build_config.h"
+#include "crFiles/crfiles_trash.h"
+#if BUILDFLAG(IS_WIN)
+#include <windows.h>
+#include "base/win/scoped_handle.h"
+#else
+#include <sys/stat.h>
+#endif
+
+namespace crfiles {
+namespace {
+bool AddDevice(const base::FilePath& path, std::set<uint64_t>& devices) {
+#if BUILDFLAG(IS_WIN)
+  base::win::ScopedHandle handle(CreateFileW(path.value().c_str(), 0,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+      FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+  BY_HANDLE_FILE_INFORMATION info;
+  if (!handle.is_valid() || !GetFileInformationByHandle(handle.get(), &info)) return false;
+  devices.insert(info.dwVolumeSerialNumber);
+#else
+  struct stat info;
+  if (stat(path.value().c_str(), &info) != 0) return false;
+  devices.insert(info.st_dev);
+#endif
+  return true;
+}
+std::set<uint64_t> ResolveDevices(std::shared_ptr<FileOperation> job) {
+  // Restore reads the original destination inside the trash lock. Serialize
+  // both trash operations, and all requests with unresolved mount points.
+  if (job->kind == OperationKind::kTrash || job->kind == OperationKind::kRestore) return {};
+  std::set<uint64_t> devices;
+  if (job->uses_cache) {
+    base::FilePath temp;
+    if (!base::GetTempDir(&temp) || !AddDevice(temp, devices)) return {};
+  }
+  if (!job->destination.empty() && !AddDevice(job->kind == OperationKind::kRename ? job->destination.DirName() :
+                 job->destination, devices)) return {};
+  for (const auto& source : job->sources) {
+    if (job->progress.canceled() || !AddDevice(source, devices) ||
+        !AddDevice(source.DirName(), devices)) return {};
+  }
+  return devices;
+}
+FileOperationResult RunOperation(std::shared_ptr<FileOperation> job) {
+  auto& progress = job->progress;
+  if (job->kind == OperationKind::kCopy || job->kind == OperationKind::kMove)
+    return TransferLocalFiles(job->sources, job->destination, job->kind == OperationKind::kMove,
+                              job->trigger, &progress);
+  progress.preparing = false;
+  FileOperationResult result;
+  for (size_t i = 0; i < job->sources.size(); ++i) {
+    if (!progress.Checkpoint()) break;
+    progress.current_source = i;
+    const auto& path = job->sources[i];
+    if (job->kind == OperationKind::kRename) {
+      result = RenameLocalFile(path, job->destination);
+      if (result.failed) result.failed_paths.push_back(path);
+      else ++progress.completed;
+      break;
+    }
+    base::FilePath restored;
+    const bool ok = job->kind == OperationKind::kRestore ?
+        RestoreFromTrash(path, restored, result.tags_failed) : MoveToTrash(path, result.tags_failed);
+    if (ok) {
+      result.removed.push_back(path);
+      if (!restored.empty()) result.changed.push_back(restored);
+      ++progress.completed;
+    } else {
+      result.failed_paths.push_back(path);
+      ++result.failed;
+    }
+  }
+  return result;
+}
+}
+
+FileOperation::FileOperation() = default;
+FileOperation::~FileOperation() = default;
+FileOperationManager::FileOperationManager(FinishedCallback finished, base::RepeatingClosure changed)
+    : finished_(std::move(finished)), changed_(std::move(changed)) {}
+FileOperationManager::~FileOperationManager() { Shutdown(); }
+void FileOperationManager::Shutdown() {
+  stopped_ = true;
+  weak_.InvalidateWeakPtrs();
+  for (const auto& job : jobs_) if (!job->finished()) {
+    job->progress.Cancel();
+    job->start_remote.Reset();
+    job->cancel_remote.Reset();
+  }
+}
+size_t FileOperationManager::active() const {
+  return std::ranges::count_if(jobs_, [](const Job& job) { return !job->finished(); });
+}
+FileOperationManager::Job FileOperationManager::Find(uint64_t id) {
+  for (const auto& job : jobs_) if (job->id == id) return job;
+  return {};
+}
+void FileOperationManager::Changed() {
+  ++revision_;
+  changed_.Run();
+}
+void FileOperationManager::Enqueue(OperationKind kind, std::vector<base::FilePath> sources,
+    base::FilePath destination, std::string trigger,
+    std::vector<std::shared_ptr<ArchivePreview>> keep_alive) {
+  if (stopped_ || sources.empty()) return;
+  auto job = std::make_shared<FileOperation>();
+  job->id = next_id_++;
+  job->kind = kind;
+  job->sources = std::move(sources);
+  job->destination = std::move(destination);
+  job->trigger = std::move(trigger);
+  job->keep_alive = std::move(keep_alive);
+  job->progress.ask = base::BindPostTaskToCurrentDefault(
+      base::BindRepeating(&FileOperationManager::Ask, weak_.GetWeakPtr(), job->id));
+  jobs_.push_back(job);
+  base::ThreadPool::PostTaskAndReplyWithResult(FROM_HERE,
+      {base::MayBlock(), base::TaskPriority::USER_VISIBLE},
+      base::BindOnce(&ResolveDevices, job),
+      base::BindOnce(&FileOperationManager::Resolved, weak_.GetWeakPtr(), job));
+  Changed();
+}
+std::weak_ptr<FileOperation> FileOperationManager::EnqueueRemote(OperationKind kind,
+    std::u16string title, std::set<std::string> servers, std::vector<base::FilePath> sources,
+    base::FilePath destination, bool uses_cache, base::OnceClosure start, base::OnceClosure cancel) {
+  if (stopped_) return {};
+  auto job = std::make_shared<FileOperation>();
+  job->id = next_id_++;
+  job->kind = kind;
+  job->remote_title = std::move(title);
+  job->start_remote = std::move(start);
+  job->cancel_remote = std::move(cancel);
+  job->servers = std::move(servers);
+  job->uses_cache = uses_cache;
+  job->sources = std::move(sources);
+  job->destination = std::move(destination);
+  job->progress.ask = base::BindPostTaskToCurrentDefault(
+      base::BindRepeating(&FileOperationManager::Ask, weak_.GetWeakPtr(), job->id));
+  jobs_.push_back(job);
+  if (uses_cache || !job->destination.empty() || !job->sources.empty()) {
+    base::ThreadPool::PostTaskAndReplyWithResult(FROM_HERE, {base::MayBlock()},
+        base::BindOnce(&ResolveDevices, job),
+        base::BindOnce(&FileOperationManager::Resolved, weak_.GetWeakPtr(), job));
+    Changed();
+  } else {
+    job->state = OperationState::kQueued;
+    Schedule();
+  }
+  return job;
+}
+void FileOperationManager::Publishing(uint64_t id) {
+  auto job = Find(id);
+  if (!job || job->finished()) return;
+  job->publishing = true;
+  Changed();
+}
+void FileOperationManager::FinishRemote(uint64_t id, int error) {
+  auto job = Find(id);
+  if (!job || job->finished()) return;
+  job->remote_error = error;
+  job->pause_remote.Reset();
+  job->pause_pending = false;
+  job->cancel_remote.Reset();
+  FileOperationResult result;
+  result.failed = error != 0;
+  result.skipped = job->result.skipped;
+  result.recovery_path = job->result.recovery_path;
+  Complete(job, std::move(result));
+}
+void FileOperationManager::Resolved(Job job, std::set<uint64_t> devices) {
+  if (job->finished()) return;
+  if (!job->servers.empty()) {
+    if (devices.empty()) job->servers.clear();  // Unknown mount. Keep exclusive dispatch.
+    job->sources.clear();
+    job->destination.clear();
+  }
+  job->devices = std::move(devices);
+  job->state = OperationState::kQueued;
+  Schedule();
+}
+void FileOperationManager::SetBlocked(bool blocked) {
+  blocked_ = blocked;
+  if (!blocked_) Schedule();
+}
+void FileOperationManager::Schedule() {
+  if (stopped_) return;
+  if (blocked_) { Changed(); return; }
+  size_t running = std::ranges::count_if(jobs_, [](const Job& job) {
+    return job->state == OperationState::kRunning;
+  });
+  // Earlier waiters reserve their devices too, preserving FIFO for conflicts.
+  std::set<uint64_t> reserved;
+  std::set<std::string> servers;
+  bool prior = false;
+  for (const auto& job : jobs_) {
+    if (job->finished()) continue;
+    if (running >= 2 || job->state == OperationState::kResolving) break;
+    const bool exclusive = job->devices.empty() && job->servers.empty();
+    const bool conflict = exclusive ? prior : std::ranges::any_of(job->devices,
+        [&](uint64_t device) { return reserved.contains(device); }) ||
+        std::ranges::any_of(job->servers, [&](const auto& name) { return servers.contains(name); });
+    if (job->state == OperationState::kQueued && !conflict && !job->progress.paused()) {
+      job->state = OperationState::kRunning;
+      ++running;
+      if (job->start_remote) {
+        std::move(job->start_remote).Run();
+      } else {
+        base::ThreadPool::PostTaskAndReplyWithResult(FROM_HERE,
+          {base::MayBlock(), base::WithBaseSyncPrimitives(), base::TaskPriority::USER_VISIBLE,
+           base::TaskShutdownBehavior::BLOCK_SHUTDOWN},
+          base::BindOnce(&RunOperation, job),
+          base::BindOnce(&FileOperationManager::Complete, weak_.GetWeakPtr(), job));
+      }
+    }
+    if (exclusive) break;
+    prior = true;
+    servers.insert(job->servers.begin(), job->servers.end());
+    reserved.insert(job->devices.begin(), job->devices.end());
+  }
+  Changed();
+}
+void FileOperationManager::Complete(Job job, FileOperationResult result) {
+  const bool started = job->state == OperationState::kRunning;
+  job->conflict.reset();
+  job->answer.Reset();
+  job->state = OperationState::kFinished;
+  job->result = std::move(result);
+  if (job->kind != OperationKind::kTrash && !job->result.changed.empty())
+    job->reveal_path = job->result.changed.front();
+  if (job->result.failed_paths.empty()) job->keep_alive.clear();
+  // Keep finished rows in completion order. A long-running job can finish
+  // after more than twenty short transfers on another volume.
+  std::erase(jobs_, job);
+  jobs_.push_back(job);
+  if (jobs_.size() - active() > 20)
+    jobs_.erase(std::ranges::find_if(jobs_, [](const Job& item) { return item->finished(); }));
+  Schedule();
+  if (started) finished_.Run(*job);
+  // The shell consumed the pane invalidations synchronously. Retain only
+  // failure details and the inputs necessary for retries.
+  std::vector<base::FilePath>().swap(job->result.changed);
+  std::vector<base::FilePath>().swap(job->result.removed);
+}
+void FileOperationManager::PausedRemote(uint64_t id) {
+  auto job = Find(id);
+  if (!job || job->finished() || !job->pause_pending) return;
+  job->pause_pending = false;
+  Changed();
+}
+void FileOperationManager::Pause(uint64_t id, bool paused) {
+  auto job = Find(id);
+  if (!job || job->finished() || job->progress.canceled()) return;
+  if (job->publishing) return;
+  job->progress.SetPaused(paused);
+  job->pause_pending = paused && job->pause_remote && job->state == OperationState::kRunning;
+  if (job->pause_remote) job->pause_remote.Run(paused);
+  if (!paused && job->resume_remote) std::move(job->resume_remote).Run();
+  Schedule();
+}
+void FileOperationManager::Ask(uint64_t id, FileConflict conflict, ConflictReply reply) {
+  auto job = Find(id);
+  if (!job || job->finished() || job->progress.canceled()) {
+    std::move(reply).Run(ConflictChoice::kCancel, false);
+    return;
+  }
+  if (job->remaining && (*job->remaining != ConflictChoice::kReplace || conflict.replaceable)) {
+    std::move(reply).Run(*job->remaining, true);
+    return;
+  }
+  ++job->question;
+  job->answer = std::move(reply);
+  job->conflict = std::move(conflict);
+  Changed();
+}
+void FileOperationManager::Answer(uint64_t id, uint64_t question, ConflictChoice choice, bool all) {
+  auto job = Find(id);
+  if (!job || job->question != question || !job->conflict || !job->answer) return;
+  if (choice == ConflictChoice::kCancel) { Cancel(id); return; }
+  if (choice == ConflictChoice::kReplace && !job->conflict->replaceable) return;
+  if (all) job->remaining = choice;
+  job->conflict.reset();
+  auto reply = std::move(job->answer);
+  Changed();
+  std::move(reply).Run(choice, all);
+}
+void FileOperationManager::PauseAll(bool paused) {
+  const auto snapshot = jobs_;
+  for (const auto& job : snapshot)
+    if (job->progress.paused() != paused) Pause(job->id, paused);
+}
+void FileOperationManager::Promote(uint64_t id) {
+  auto job = Find(id);
+  if (!job || job->state != OperationState::kQueued) return;
+  // Never move a waiter ahead of a running job's resource reservation.
+  std::stable_partition(jobs_.begin(), jobs_.end(), [](const Job& item) {
+    return item->state == OperationState::kRunning;
+  });
+  std::erase(jobs_, job);
+  jobs_.insert(std::ranges::find_if(jobs_, [](const Job& item) {
+    return item->state != OperationState::kRunning;
+  }), job);
+  Schedule();
+}
+void FileOperationManager::Cancel(uint64_t id) {
+  auto job = Find(id);
+  if (!job || job->finished() || job->progress.canceled()) return;
+  if (job->publishing) return;
+  job->progress.Cancel();
+  job->conflict.reset();
+  job->answer.Reset();
+  if (job->cancel_remote && !job->local_publish) {
+    std::move(job->cancel_remote).Run();
+    return;
+  }
+  if (job->state != OperationState::kRunning) Complete(job, {});
+  else Changed();
+}
+void FileOperationManager::ClearCompleted() {
+  if (std::erase_if(jobs_, [](const Job& job) { return job->finished(); })) Changed();
+}
+void FileOperationManager::Dismiss(uint64_t id) {
+  const auto job = Find(id);
+  if (!job || !job->finished()) return;
+  std::erase(jobs_, job);
+  Changed();
+}
+void FileOperationManager::Retry(uint64_t id, const base::FilePath& source) {
+  auto job = Find(id);
+  if (!job || !job->finished()) return;
+  if (job->retry_remote) {
+    std::move(job->retry_remote).Run();
+    return;
+  }
+  std::vector<base::FilePath> retry;
+  for (const auto& path : job->result.failed_paths) {
+    if ((source.empty() || path == source) && job->retried.insert(path).second) retry.push_back(path);
+  }
+  if (!retry.empty()) Enqueue(job->kind, std::move(retry), job->destination, job->trigger, job->keep_alive);
+  if (job->retried.size() == job->result.failed_paths.size()) job->keep_alive.clear();
+}
+}

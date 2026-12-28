@@ -1,6 +1,8 @@
 // Copyright 2026 The Chromium Authors
 // Use of this source code is governed by a BSD-style license in LICENSE.
 #include "crFiles/crfiles_file_icons.h"
+#include "crFiles/crfiles_icons.h"
+#include "crFiles/icons/icon_registry.h"
 #include "crFiles/crfiles_cache_state.h"
 #include <algorithm>
 #include <map>
@@ -20,7 +22,9 @@
 #include "base/path_service.h"
 #include "base/synchronization/lock.h"
 #include "libcr/svg_icon.h"
+#include "ui/gfx/image/image_skia_rep.h"
 #include "net/base/mime_util.h"
+#include "third_party/skia/include/core/SkBitmap.h"
 #include "third_party/skia/include/core/SkStream.h"
 #include "third_party/skia/modules/svg/include/SkSVGDOM.h"
 #if BUILDFLAG(IS_WIN)
@@ -35,13 +39,12 @@
 #include "base/logging.h"
 #include "base/time/time.h"
 #include "base/win/scoped_gdi_object.h"
-#include "ui/gfx/image/image_skia_rep.h"
 #include "ui/gfx/win/icon_util.h"
-#include "third_party/skia/include/core/SkBitmap.h"
 #endif
 namespace crfiles {
 namespace {
-using IconKey = std::pair<std::string, int>;
+// The resource names have static storage in the file design registry.
+using IconKey = std::pair<std::string_view, int>;
 base::Lock& IconLock() { static base::NoDestructor<base::Lock> lock; return *lock; }
 std::map<IconKey, gfx::ImageSkia>& IconCache() {
   // Bounded by the fixed asset set times the six supported sizes.
@@ -75,22 +78,31 @@ gfx::ImageSkia ReadIcon(std::string_view asset, int edge) {
   auto size = dom->containerSize();
   if (size.isEmpty()) size = SkSize::Make(48, 48);
   libcr::SvgIconCache renderer(std::move(svg), gfx::SizeF(size.width(), size.height()));
-  auto model = renderer.GetImageModel(gfx::Size(edge, edge));
-  if (!model.IsImage()) return {};
-  auto image = model.GetImage().AsImageSkia();
-  image.MakeThreadSafe();
+  // Keep Classic sharp on high-density screens. Both representations
+  // share the parsed DOM and are generated off the UI sequence.
+  gfx::ImageSkia image;
+  for (int scale : {1, 2}) {
+    const int pixels = edge * scale;
+    auto model = renderer.GetImageModel(gfx::Size(pixels, pixels));
+    if (model.IsImage())
+      image.AddRepresentation(gfx::ImageSkiaRep(model.GetImage().AsBitmap(), static_cast<float>(scale)));
+  }
+  if (!image.isNull()) image.MakeThreadSafe();
   return image;
 }
-gfx::ImageSkia LoadNamedIcon(std::string_view asset, int edge) {
-  const IconKey key{std::string(asset), edge};
+FileIcon LoadNamedIcon(std::string_view asset, int edge) {
+  const auto* design = icons::FindFileType(asset);
+  if (!design) return {};
+  const IconKey key{design->Resource(), edge};
   {
     base::AutoLock guard(IconLock());
     const auto found = IconCache().find(key);
-    if (found != IconCache().end()) return found->second;
+    if (found != IconCache().end()) return {found->second, design->type, edge};
   }
   auto image = ReadIcon(key.first, edge);
   base::AutoLock guard(IconLock());
-  return IconCache().try_emplace(key, std::move(image)).first->second;
+  const auto entry = IconCache().try_emplace(key, std::move(image)).first;
+  return {entry->second, design->type, edge};
 }
 #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC)
 // Only probe potential volume roots on the icon worker. Ordinary folders and
@@ -146,14 +158,27 @@ std::string_view VolumeAsset(const base::FilePath& path) {
 #endif
 }  // namespace
 
+ui::ImageModel FileIcon::Model(int display_edge) const {
+  return FileTypeImage(asset, display_edge > 0 ? display_edge : edge, pixels);
+}
+
 // Fixed, licensed project assets. No theme discovery or directory enumeration.
 std::string_view BundledFileIconAsset(const base::FilePath& path, std::string_view mime, bool directory) {
   if (directory) return "inode-directory";
+  std::string inferred;
+  if (mime.empty() || mime == "application/octet-stream") {
+    auto extension = path.FinalExtension();
+    if (!extension.empty()) {
+      extension.erase(0, 1);
+      if (net::GetWellKnownMimeTypeFromExtension(extension, &inferred)) mime = inferred;
+    }
+  }
   const auto basename = path.BaseName().AsUTF8Unsafe();
   const auto name = base::ToLowerASCII(basename);
   const std::string_view filename(name);
   const auto dot = filename.rfind('.');
   const auto ext = dot == filename.npos ? std::string_view() : filename.substr(dot);
+  if (ext == ".pdf" || mime == "application/pdf") return "application-pdf";
   const bool doc_suffix = ext.empty() || ext == ".md" || ext == ".txt" || ext == ".rst" ||
                           ext == ".markdown" || ext == ".adoc";
   if (doc_suffix) {
@@ -165,6 +190,11 @@ std::string_view BundledFileIconAsset(const base::FilePath& path, std::string_vi
     // The extensionless lowercase name is also used by the Unix install command.
     if (stem == "install" && (!ext.empty() || basename == "INSTALL")) return "text-x-install";
   }
+  if (ext == ".md" || ext == ".markdown" || ext == ".mdown" || ext == ".mkd" ||
+      mime == "text/markdown" || mime == "text/x-markdown") return "text-markdown";
+  if (ext == ".docx") return "x-office-document";
+  if (ext == ".xlsx") return "x-office-spreadsheet";
+  if (ext == ".pptx") return "x-office-presentation";
   if (ext == ".java" || mime == "text/x-java" || mime == "text/x-java-source") return "text-x-java-source";
   if (ext == ".php" || ext == ".phtml" || mime == "application/x-php" || mime == "text/x-php" ||
       mime == "application/x-httpd-php") return "application-x-php";
@@ -186,7 +216,7 @@ std::string_view BundledFileIconAsset(const base::FilePath& path, std::string_vi
   if (mime.starts_with("audio/")) return "audio-x-generic";
   if (mime.starts_with("video/")) return "video-x-generic";
   if (mime.starts_with("font/") || mime.find("font") != std::string::npos) return "font-x-generic";
-  if (mime.find("word") != std::string::npos || mime.find("opendocument.text") != std::string::npos || mime == "application/pdf") return "x-office-document";
+  if (mime.find("word") != std::string::npos || mime.find("opendocument.text") != std::string::npos) return "x-office-document";
   if (mime.find("spreadsheet") != std::string::npos || mime.find("excel") != std::string::npos) return "x-office-spreadsheet";
   if (mime.find("presentation") != std::string::npos || mime.find("powerpoint") != std::string::npos) return "x-office-presentation";
   if (mime.find("zip") != std::string::npos || mime.find("tar") != std::string::npos ||
@@ -198,32 +228,29 @@ std::string_view BundledFileIconAsset(const base::FilePath& path, std::string_vi
   // Use Adwaita's lined document for files without a dedicated type icon.
   return "text-x-generic";
 }
-std::optional<gfx::ImageSkia> FindCachedBundledIcon(std::string_view asset, int edge) {
+std::optional<FileIcon> FindCachedBundledIcon(std::string_view asset, int edge) {
+  const auto* design = icons::FindFileType(asset);
+  if (!design) return std::nullopt;
   base::AutoLock guard(IconLock());
-  auto found = IconCache().find({std::string(asset), edge});
+  auto found = IconCache().find({design->Resource(), edge});
   if (found == IconCache().end()) return std::nullopt;
-  return found->second;
+  return FileIcon{found->second, design->type, edge};
 }
-gfx::ImageSkia LoadBundledIcon(std::string_view asset, int edge) {
+FileIcon LoadBundledIcon(std::string_view asset, int edge) {
   if (std::ranges::find(kFileIconSizes, edge) == kFileIconSizes.end()) return {};
   return LoadNamedIcon(asset, edge);
 }
 
-gfx::ImageSkia LoadNetworkServerIcon(int edge) {
+FileIcon LoadNetworkServerIcon(int edge) {
   if (std::ranges::find(kFileIconSizes, edge) == kFileIconSizes.end()) return {};
   return LoadNamedIcon("network-server", edge);
 }
 
-gfx::ImageSkia LoadNetworkWorkgroupIcon(int edge) { return LoadNamedIcon("network-workgroup", edge); }
-gfx::ImageSkia LoadTrashIcon(bool full, int edge) { return LoadNamedIcon(full ? "user-trash-full" : "user-trash", edge); }
-gfx::ImageSkia LoadArchiveLockIcon() { return LoadNamedIcon("locked", 20); }
-gfx::ImageSkia LoadRemoteFileIcon(const std::string& name, bool directory, int edge) {
-  std::string mime;
-  const auto path = base::FilePath::FromUTF8Unsafe(name);
-  auto extension = path.Extension();
-  if (!extension.empty()) extension.erase(0, 1);
-  if (!directory) net::GetWellKnownMimeTypeFromExtension(extension, &mime);
-  return LoadBundledIcon(BundledFileIconAsset(path, mime, directory), edge);
+FileIcon LoadNetworkWorkgroupIcon(int edge) { return LoadNamedIcon("network-workgroup", edge); }
+FileIcon LoadTrashIcon(bool full, int edge) { return LoadNamedIcon(full ? "user-trash-full" : "user-trash", edge); }
+FileIcon LoadArchiveLockIcon() { return LoadNamedIcon("locked", 20); }
+FileIcon LoadRemoteFileIcon(const std::string& name, bool directory, int edge) {
+  return LoadBundledIcon(BundledFileIconAsset(base::FilePath::FromUTF8Unsafe(name), {}, directory), edge);
 }
 
 #if BUILDFLAG(IS_WIN)
@@ -243,7 +270,7 @@ bool IsDriveIconPath(const base::FilePath& path) {
 }
 using SystemIconKey = std::tuple<base::FilePath, bool, std::string, int>;
 struct CachedSystemIcon {
-  gfx::ImageSkia image;
+  FileIcon image;
   base::TimeTicks loaded_at;
   std::shared_ptr<FileCacheEpoch> epoch;
   uint64_t revision = 0;
@@ -255,7 +282,7 @@ template <typename Key>
 class BoundedIconCache {
  public:
   BoundedIconCache(size_t entries, size_t bytes) : max_entries_(entries), max_bytes_(bytes) {}
-  std::optional<gfx::ImageSkia> Get(const Key& key) {
+  std::optional<FileIcon> Get(const Key& key) {
     auto found = items_.Get(key);
     if (found == items_.end()) return std::nullopt;
     if (base::TimeTicks::Now() - found->second.loaded_at >= base::Seconds(30) ||
@@ -266,9 +293,9 @@ class BoundedIconCache {
     }
     return found->second.image;
   }
-  void Put(const Key& key, gfx::ImageSkia image, std::shared_ptr<FileCacheEpoch> epoch = {}, uint64_t revision = 0) {
+  void Put(const Key& key, FileIcon image, std::shared_ptr<FileCacheEpoch> epoch = {}, uint64_t revision = 0) {
     size_t bytes = 0;
-    for (const auto& rep : image.image_reps())
+    for (const auto& rep : image.pixels.image_reps())
       if (!rep.is_null()) bytes += rep.GetBitmap().computeByteSize();
     if (bytes > max_bytes_ || (epoch && !epoch->Matches(revision))) return;
     if (auto found = items_.Get(key); found != items_.end()) {
@@ -404,16 +431,16 @@ FileIconResult ReadSystemIcon(const base::FilePath& path, bool directory, int ed
   const bool retry = image.isNull();
   if (!retry) {
     base::AutoLock guard(IconLock());
-    SharedIconCache().Put(shared_key, image, epoch, revision);
+    SharedIconCache().Put(shared_key, FileIcon{image}, epoch, revision);
   }
   if (trace) LOG(INFO) << "[crFiles /] system_icon_result path=" << path.AsUTF8Unsafe() << " edge=" << edge
       << " index=" << index << " overlay=" << overlay << " image_empty=" << retry;
-  return {std::move(image), retry};
+  return {FileIcon{std::move(image)}, retry};
 }
 }  // namespace
 #endif
 
-std::optional<gfx::ImageSkia> FindCachedFileIcon(const base::FilePath& path, const std::string& mime, bool directory, int edge) {
+std::optional<FileIcon> FindCachedFileIcon(const base::FilePath& path, const std::string& mime, bool directory, int edge) {
 #if BUILDFLAG(IS_WIN)
   base::AutoLock guard(IconLock());
   return SystemIconCache().Get(SystemIconKey{path, directory, mime, edge});

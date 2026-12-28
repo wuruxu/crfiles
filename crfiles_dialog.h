@@ -4,6 +4,7 @@
 #define CRFILES_CRFILES_DIALOG_H_
 
 #include <memory>
+#include "base/callback_list.h"
 #include "ui/views/widget/widget.h"
 
 namespace views {
@@ -13,6 +14,9 @@ class Widget;
 }
 
 namespace crfiles {
+
+// Covers modal sheets that can suppress all parent pointer events.
+base::CallbackListSubscription ObserveCrFilesDialogs(base::RepeatingClosure changed);
 
 // UI-thread-only hit test for visible bubbles, including nested popups.
 bool IsInsideCrFilesBubble(const gfx::Point& screen_point);

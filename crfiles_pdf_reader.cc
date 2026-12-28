@@ -96,7 +96,7 @@ LaunchedReader LaunchReader(base::CommandLine command, base::LaunchOptions optio
 // of crFiles shutdown; closing our process handles does not terminate them.
 class ReaderProcesses {
  public:
-  void Add(base::OnceClosure on_error, LaunchedReader launched) {
+  void Add(base::OnceClosure on_error, uint32_t page, std::string query, LaunchedReader launched) {
     if (!launched.process.IsValid()) {
       LOG(ERROR) << "Unable to launch crFiles in PDF reader mode";
       if (on_error) std::move(on_error).Run();
@@ -110,6 +110,7 @@ class ReaderProcesses {
       // Launching is asynchronous. Catch changes made since the command line
       // was captured, before registering the reader for subsequent updates.
       reader->controller->SetTheme(ReaderTheme(GetCrFilesThemeMode()));
+      if (page) reader->controller->Locate(page, query);
       reader->controller.reset_on_disconnect();
     }
     readers_.push_back(std::move(reader));
@@ -154,11 +155,11 @@ ReaderProcesses& GetReaderProcesses() {
   return *readers;
 }
 
-void StartReader(base::CommandLine command, base::OnceClosure on_error,
+void StartReader(base::CommandLine command, base::OnceClosure on_error, uint32_t page, std::string query,
                  base::LaunchOptions options) {
   base::ThreadPool::PostTaskAndReplyWithResult(FROM_HERE, {base::MayBlock()},
       base::BindOnce(&LaunchReader, std::move(command), std::move(options)),
-      base::BindOnce(&ReaderProcesses::Add, base::Unretained(&GetReaderProcesses()), std::move(on_error)));
+      base::BindOnce(&ReaderProcesses::Add, base::Unretained(&GetReaderProcesses()), std::move(on_error), page, std::move(query)));
 }
 }  // namespace
 
@@ -170,7 +171,7 @@ void UpdateCrFilesPdfReaderTheme(libcr::ThemeMode mode) {
   GetReaderProcesses().SetTheme(mode);
 }
 
-void OpenCrFilesPdf(const base::FilePath& path, base::OnceClosure on_error) {
+void OpenCrFilesPdf(const base::FilePath& path, base::OnceClosure on_error, uint32_t page, std::string query) {
   base::CommandLine command(base::CommandLine::NO_PROGRAM);
   command.AppendSwitch(crpdf::kCrFilesReaderSwitch);
   command.AppendSwitchPath("pdf", path);
@@ -183,9 +184,9 @@ void OpenCrFilesPdf(const base::FilePath& path, base::OnceClosure on_error) {
   command.CopySwitchesFrom(*base::CommandLine::ForCurrentProcess(), kDisplaySwitches);
 #if BUILDFLAG(IS_LINUX)
   base::nix::CreateLaunchOptionsWithXdgActivation(
-      base::BindOnce(&StartReader, std::move(command), std::move(on_error)));
+      base::BindOnce(&StartReader, std::move(command), std::move(on_error), page, std::move(query)));
 #else
-  StartReader(std::move(command), std::move(on_error), base::LaunchOptions());
+  StartReader(std::move(command), std::move(on_error), page, std::move(query), base::LaunchOptions());
 #endif
 }
 }  // namespace crfiles

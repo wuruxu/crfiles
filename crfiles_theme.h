@@ -7,6 +7,7 @@
 #include "base/values.h"
 #include "base/functional/callback_forward.h"
 #include "libcr/theme_mode.h"
+#include "libcr/icons/icon_style.h"
 namespace crfiles {
 using CrFilesThemeMode = libcr::ThemeMode;
 struct NearbySharingPreferences {
@@ -39,6 +40,11 @@ bool SetSplitSelectionStyle(SplitSelectionStyle style);
 // macOS titlebar preference, applied when the main window is created.
 bool GetWindowsTitlebarStyleEnabled();
 bool SetWindowsTitlebarStyleEnabled(bool enabled);
+bool UsesContentIndex(const std::string& root);
+bool SetContentIndex(const std::string& root, bool enabled);
+base::DictValue SavedNetworkLocations();
+bool EditNetworkLocation(const std::string& previous, const std::string& url, const std::string& name);
+bool SaveNetworkLocation(const std::string& url, const std::string& user, const std::string& domain, bool save);
 bool GetSmbEnabledPreference();
 bool SetSmbEnabledPreference(bool enabled);
 bool IsSmbEnabledForSession();
@@ -61,8 +67,11 @@ bool SetHistoryPreferences(const HistoryPreferences& preferences);
 base::DictValue GetCrFilesBookmarks();
 bool SetCrFilesBookmarks(base::DictValue bookmarks);
 base::DictValue GetCrFilesWorkspace();
+base::DictValue GetCrFilesWorkspaceBackup();
 // Returns whether the write was queued. Completion reports disk errors.
 bool SetCrFilesWorkspace(base::DictValue workspace, base::OnceCallback<void(bool)> reply);
+libcr::IconStyle GetFilesIconStyle();
+bool SetFilesIconStyle(libcr::IconStyle style);
 void InitializeCrFilesTheme();
 CrFilesThemeMode GetCrFilesThemeMode();
 void SetCrFilesThemeMode(CrFilesThemeMode mode);

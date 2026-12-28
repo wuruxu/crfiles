@@ -3,10 +3,13 @@
 // found in the LICENSE file.
 
 #include "crFiles/crfiles_network_discovery.h"
+#include "base/command_line.h"
+#include "libcr/webdav/webdav_common.h"
 #include "base/strings/string_number_conversions.h"
 
 #include <algorithm>
 #include <map>
+#include <string_view>
 #include <set>
 #include <utility>
 
@@ -74,10 +77,10 @@ class InterfaceSockets : public net::MDnsSocketFactory {
       if (error == net::OK) error = socket->Listen(net::dns_util::GetMdnsReceiveEndPoint(net::ADDRESS_FAMILY_IPV4));
       if (error == net::OK) error = socket->JoinGroup(net::dns_util::GetMdnsGroupEndPoint(net::ADDRESS_FAMILY_IPV4).address());
       if (error != net::OK) {
-        LOG(WARNING) << "SMB mDNS socket failed: interface=" << index << " error=" << error;
+        LOG(WARNING) << "Network mDNS socket failed: interface=" << index << " error=" << error;
         continue;
       }
-      LOG(INFO) << "SMB mDNS listening: interface=" << index;
+      LOG(INFO) << "Network mDNS listening: interface=" << index;
       sockets->push_back(std::move(socket));
     }
   }
@@ -88,7 +91,7 @@ class InterfaceSockets : public net::MDnsSocketFactory {
 class Browser : public net::MDnsListener::Delegate {
  public:
   Browser(std::set<uint32_t> interfaces, InterfaceAddresses networks,
-          std::set<net::IPAddress> local_addresses, SmbDiscovery::Callback callback)
+          std::set<net::IPAddress> local_addresses, RemoteDiscovery::Callback callback)
       : callback_(std::move(callback)), sockets_(std::move(interfaces)),
         networks_(std::move(networks)), local_addresses_(std::move(local_addresses)) {}
   ~Browser() override {
@@ -102,10 +105,10 @@ class Browser : public net::MDnsListener::Delegate {
     client_ = net::MDnsClient::CreateDefault();
     const int error = client_->StartListening(&sockets_);
     if (error != net::OK) {
-      LOG(WARNING) << "SMB mDNS listen failed: error=" << error;
+      LOG(WARNING) << "Network mDNS listen failed: error=" << error;
       return false;
     }
-    LOG(INFO) << "SMB discovery started: Chromium mDNS, IPv4, SMB services";
+    LOG(INFO) << "Network discovery started: Chromium mDNS, IPv4";
     Reconcile();
     refresh_.Start(FROM_HERE, base::Seconds(15), this, &Browser::Refresh);
     return true;
@@ -139,7 +142,7 @@ class Browser : public net::MDnsListener::Delegate {
     bool reachable = false;
   };
   struct Candidate {
-    SmbPeer peer;
+    RemotePeer peer;
     std::vector<Endpoint> endpoints;
   };
   bool OnLink(const net::IPAddress& address) const {
@@ -159,7 +162,7 @@ class Browser : public net::MDnsListener::Delegate {
     probe.pending = false;
     const bool reachable = result == net::OK;
     if (probe.checked.is_null() || probe.reachable != reachable) {
-      LOG(INFO) << "SMB discovery TCP probe: address=" << endpoint.first.ToString()
+      LOG(INFO) << "Network discovery TCP probe: address=" << endpoint.first.ToString()
                 << " port=" << endpoint.second << " reachable=" << reachable
                 << " error=" << result;
     }
@@ -208,7 +211,7 @@ class Browser : public net::MDnsListener::Delegate {
           net::AddressList::CreateFromIPAddress(endpoint.first, endpoint.second),
           nullptr, nullptr, nullptr, net::NetLogSource(), net::handles::kInvalidNetworkHandle);
       probe.pending = true;
-      // Only connect to the advertised TCP port: no SMB login or file IO.
+      // Only connect to the advertised TCP port: no login or file IO.
       const int result = probe.socket->Connect(base::BindOnce(
           &Browser::ProbeFinished, base::Unretained(this), endpoint));
       if (result == net::ERR_IO_PENDING) {
@@ -219,20 +222,25 @@ class Browser : public net::MDnsListener::Delegate {
         ProbeFinished(endpoint, result);
       }
     }
-    std::vector<SmbPeer> peers;
+    std::vector<RemotePeer> peers;
+    std::set<uint16_t> local_dav_ports;
     for (auto& candidate : candidates) {
       for (const auto& endpoint : candidate.endpoints) {
         if (!desired.contains(endpoint)) continue;
         const auto& probe = probes_.at(endpoint);
         if (probe.reachable) {
           candidate.peer.address = endpoint.first.ToString();
+          // crShare publishes a separate instance on each local interface.
+          // Pick a stable reachable address for each local WebDAV port.
+          if (!candidate.peer.dav_path.empty() && local_addresses_.contains(endpoint.first) &&
+              !local_dav_ports.insert(endpoint.second).second) break;
           peers.push_back(std::move(candidate.peer));
           break;
         }
       }
     }
     // DNS cache iteration order must not reorder the UI on every refresh.
-    std::ranges::sort(peers, {}, &SmbPeer::instance);
+    std::ranges::sort(peers, {}, &RemotePeer::instance);
     if (peers != peers_) {
       peers_ = peers;
       callback_.Run(std::move(peers));
@@ -289,10 +297,14 @@ class Browser : public net::MDnsListener::Delegate {
     std::vector<Candidate> candidates;
     size_t instances = 0;
     size_t local_services = 0;
-    for (const char* service : {kService}) {
+    for (const char* service : {kService, libcr::webdav::kService}) {
+      const bool dav = std::string_view(service) == libcr::webdav::kService;
+      const auto* command = base::CommandLine::ForCurrentProcess();
+      if (command->HasSwitch("crfiles-smb-discover") ? dav :
+          (!dav && !command->HasSwitch("crfiles-discover-smb"))) continue;
       for (const auto* ptr : Read(net::dns_protocol::kTypePTR, service)) {
         if (++instances > kMaxPeers) break;
-        SmbPeer peer;
+        RemotePeer peer;
         peer.instance = ptr->rdata<net::PtrRecordRdata>()->ptrdomain();
         if (peer.instance.ends_with('.')) peer.instance.pop_back();
         const std::string suffix = std::string(".") + service;
@@ -306,21 +318,34 @@ class Browser : public net::MDnsListener::Delegate {
         peer.host = Canonical(data->target());
         peer.port = data->port();
         if (!peer.port || !peer.host.ends_with(".local") || peer.host.size() > 253) continue;
-        const auto addresses = Read(net::dns_protocol::kTypeA, peer.host);
-        // Suppress the entire local service, including its other advertised
-        // addresses. Capture all local interfaces, not just those we browse.
-        if (std::ranges::any_of(addresses, [this](const net::RecordParsed* record) {
-              return local_addresses_.contains(record->rdata<net::ARecordRdata>()->address());
-            })) {
-          ++local_services;
-          continue;
+        if (dav) {
+          peer.dav_path = "/";
+          for (const auto* record : Read(net::dns_protocol::kTypeTXT, peer.instance)) {
+            for (const auto& field : record->rdata<net::TxtRecordRdata>()->texts()) {
+              if (field.starts_with("path=/") && libcr::webdav::DecodePath(field.substr(5)))
+                peer.dav_path = field.substr(5);
+              if (field.starts_with("u=") && libcr::webdav::ValidSegment(field.substr(2)))
+                peer.user = field.substr(2);
+            }
+          }
+          peer.name += " · WebDAV";
         }
+        const auto addresses = Read(net::dns_protocol::kTypeA, peer.host);
+        // Only show local WebDAV targets matching crShare's per-interface
+        // name. Never use a mixed local/remote record as a remote fallback.
+        // The HTTPS client authenticates the selected address independently.
+        const bool local = std::ranges::any_of(addresses, [this](const net::RecordParsed* record) {
+          return local_addresses_.contains(record->rdata<net::ARecordRdata>()->address());
+        });
         std::vector<Endpoint> endpoints;
         for (const auto* record : addresses) {
           const auto& address = record->rdata<net::ARecordRdata>()->address();
           if (!PrivateIPv4(address)) continue;
+          if (local && (!dav || !local_addresses_.contains(address) ||
+                        peer.host != libcr::webdav::CrShareDiscoveryHost(address.ToString()))) continue;
           endpoints.emplace_back(address, peer.port);
         }
+        if (local && endpoints.empty()) ++local_services;
         // Prefer the local subnet; retain routed private addresses as fallback.
         // Use a stable tie-breaker rather than mDNS response arrival order.
         std::ranges::sort(endpoints, [this](const Endpoint& a, const Endpoint& b) {
@@ -333,14 +358,14 @@ class Browser : public net::MDnsListener::Delegate {
       }
     }
     if (local_services != local_services_) {
-      LOG(INFO) << "SMB discovery local services hidden: count=" << local_services;
+      LOG(INFO) << "Network discovery local services hidden: count=" << local_services;
       local_services_ = local_services;
     }
     std::erase_if(watches_, [this](const auto& entry) { return !desired_.contains(entry.first); });
     PublishReachable(std::move(candidates));
   }
 
-  SmbDiscovery::Callback callback_;
+  RemoteDiscovery::Callback callback_;
   InterfaceSockets sockets_;
   InterfaceAddresses networks_;
   std::set<net::IPAddress> local_addresses_;
@@ -349,7 +374,7 @@ class Browser : public net::MDnsListener::Delegate {
   std::map<Key, Watch> watches_;
   std::set<Key> desired_;
   std::vector<const net::RecordParsed*> cache_results_;
-  std::vector<SmbPeer> peers_;
+  std::vector<RemotePeer> peers_;
   size_t local_services_ = 0;
   base::RepeatingTimer refresh_;
   base::OneShotTimer reconcile_;
@@ -357,14 +382,14 @@ class Browser : public net::MDnsListener::Delegate {
 #endif
 }  // namespace
 
-class SmbDiscovery::Backend {
+class RemoteDiscovery::Backend {
  public:
   explicit Backend(Callback callback) : callback_(std::move(callback)) {
 #if BUILDFLAG(ENABLE_MDNS)
     PollInterfaces();
     timer_.Start(FROM_HERE, base::Seconds(5), this, &Backend::PollInterfaces);
 #else
-    LOG(WARNING) << "SMB discovery unavailable: ENABLE_MDNS is disabled";
+    LOG(WARNING) << "Network discovery unavailable: ENABLE_MDNS is disabled";
 #endif
   }
   void Refresh() {
@@ -378,14 +403,14 @@ class SmbDiscovery::Backend {
   void PollInterfaces() {
     net::NetworkInterfaceList networks;
     if (!net::GetNetworkList(&networks, net::EXCLUDE_HOST_SCOPE_VIRTUAL_INTERFACES)) {
-      LOG(WARNING) << "SMB discovery could not enumerate network interfaces";
+      LOG(WARNING) << "Network discovery could not enumerate network interfaces";
       return;
     }
     // Some virtual interfaces are intentionally excluded from browsing, but
     // their addresses still identify this machine's own advertisements.
     net::NetworkInterfaceList all_networks;
     if (!net::GetNetworkList(&all_networks, net::INCLUDE_HOST_SCOPE_VIRTUAL_INTERFACES)) {
-      LOG(WARNING) << "SMB discovery could not enumerate local addresses";
+      LOG(WARNING) << "Network discovery could not enumerate local addresses";
       return;
     }
     std::set<net::IPAddress> local_addresses;
@@ -401,7 +426,7 @@ class SmbDiscovery::Backend {
     // No NetworkChangeNotifier is installed by this standalone application.
     // Poll off the UI thread; address/index changes invalidate the DNS-SD cache.
     if (current != interfaces_ || local_addresses != local_addresses_) {
-      LOG(INFO) << "SMB discovery interface count=" << current.size();
+      LOG(INFO) << "Network discovery interface count=" << current.size();
       browser_.reset();
       interfaces_ = std::move(current);
       local_addresses_ = std::move(local_addresses);
@@ -414,41 +439,41 @@ class SmbDiscovery::Backend {
           base::BindRepeating(&Backend::Publish, base::Unretained(this)));
       if (browser->Start()) browser_ = std::move(browser);
     }
-    if (interfaces_.empty()) LOG(WARNING) << "SMB discovery has no eligible local IPv4 interface";
+    if (interfaces_.empty()) LOG(WARNING) << "Network discovery has no eligible local IPv4 interface";
   }
-  void Publish(std::vector<SmbPeer> peers) {
+  void Publish(std::vector<RemotePeer> peers) {
     if (peers == published_) return;
-    LOG(INFO) << "SMB discovery server count=" << peers.size();
+    LOG(INFO) << "Network discovery server count=" << peers.size();
     published_ = peers;
     callback_.Run(std::move(peers));
   }
   InterfaceAddresses interfaces_;
   std::set<net::IPAddress> local_addresses_;
   std::unique_ptr<Browser> browser_;
-  std::vector<SmbPeer> published_;
+  std::vector<RemotePeer> published_;
   base::RepeatingTimer timer_;
 #endif
   Callback callback_;
 };
 
-SmbDiscovery::SmbDiscovery(Callback callback) {
+RemoteDiscovery::RemoteDiscovery(Callback callback) {
   started_ = thread_.StartWithOptions(base::Thread::Options(base::MessagePumpType::IO, 0));
   if (started_) thread_.task_runner()->PostTask(FROM_HERE,
-      base::BindOnce(&SmbDiscovery::StartOnIO, base::Unretained(this), std::move(callback)));
-  else LOG(WARNING) << "SMB discovery IO thread could not start";
+      base::BindOnce(&RemoteDiscovery::StartOnIO, base::Unretained(this), std::move(callback)));
+  else LOG(WARNING) << "Network discovery IO thread could not start";
 }
-SmbDiscovery::~SmbDiscovery() {
+RemoteDiscovery::~RemoteDiscovery() {
   if (!started_) return;
   thread_.task_runner()->PostTask(FROM_HERE,
-      base::BindOnce(&SmbDiscovery::StopOnIO, base::Unretained(this)));
+      base::BindOnce(&RemoteDiscovery::StopOnIO, base::Unretained(this)));
   thread_.Stop();
 }
-void SmbDiscovery::StartOnIO(Callback callback) { backend_ = std::make_unique<Backend>(std::move(callback)); }
-void SmbDiscovery::StopOnIO() { backend_.reset(); }
-void SmbDiscovery::Refresh() {
+void RemoteDiscovery::StartOnIO(Callback callback) { backend_ = std::make_unique<Backend>(std::move(callback)); }
+void RemoteDiscovery::StopOnIO() { backend_.reset(); }
+void RemoteDiscovery::Refresh() {
   if (started_) thread_.task_runner()->PostTask(FROM_HERE,
-      base::BindOnce(&SmbDiscovery::RefreshOnIO, base::Unretained(this)));
+      base::BindOnce(&RemoteDiscovery::RefreshOnIO, base::Unretained(this)));
 }
-void SmbDiscovery::RefreshOnIO() { if (backend_) backend_->Refresh(); }
+void RemoteDiscovery::RefreshOnIO() { if (backend_) backend_->Refresh(); }
 
 }  // namespace crfiles

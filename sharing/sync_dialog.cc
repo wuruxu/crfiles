@@ -1,6 +1,7 @@
 // Copyright 2026 The Chromium Authors
 // Use of this source code is governed by a BSD-style license.
 #include "crFiles/sharing/sync_dialog.h"
+#include "crFiles/crfiles_icons.h"
 #include <map>
 #include <optional>
 #include <utility>
@@ -53,6 +54,7 @@ views::ImageButton* IconButton(views::View* parent, base::RepeatingClosure callb
     const gfx::VectorIcon& icon, int title, ui::ColorId color = ui::kColorSysOnSurface) {
   auto button = views::CreateVectorImageButtonWithNativeTheme(std::move(callback), icon, 20,
       color, ui::kColorIconDisabled, color);
+  SetFilesButtonIcon(button.get(), icon, 20, color);
   button->SetPreferredSize(gfx::Size(36, 36));
   button->SetTooltipText(Text(title)); button->GetViewAccessibility().SetName(Text(title));
   return parent->AddChildView(std::move(button));

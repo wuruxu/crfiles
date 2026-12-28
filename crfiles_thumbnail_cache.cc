@@ -80,6 +80,13 @@ std::string CacheKey(const base::FilePath& path, const base::File::Info& info, i
   if (path.MatchesExtension(FILE_PATH_LITERAL(".pptx"))) key.WriteString("pptx-preview-v2");
   return base::HexEncode(crypto::hash::Sha256(key.AsBytes())) + ".thumb";
 }
+scoped_refptr<base::SequencedTaskRunner> DiskWriter();
+void SaveIndexSoon();
+void ReconcileIndex(base::FilePath directory);
+bool ValidThumbnail(std::string_view name) {
+  return name.size() == 70 && name.ends_with(".thumb") &&
+      std::ranges::all_of(name.substr(0, 64), [](char c) { return base::IsHexDigit(c); });
+}
 struct DiskItem { std::string name; size_t bytes; base::Time touched; };
 // Disk IO is serialized separately from the memory cache. No UI thread or
 // decoder holds this lock. The index is built once, not on every thumbnail.
@@ -96,6 +103,8 @@ class DiskCache {
   std::map<std::string, std::list<DiskItem>::iterator> index;
   size_t bytes = 0;
   bool initialized = false;
+  bool save_pending = false;
+  bool scanning = true;
 };
 DiskCache::DiskCache() = default;
 DiskCache::~DiskCache() = default;
@@ -106,29 +115,32 @@ bool DiskCache::Initialize() {
 #if BUILDFLAG(IS_POSIX)
   if (!base::SetPosixFilePermissions(directory, 0700)) { directory.clear(); return false; }
 #endif
-  std::vector<DiskItem> entries;
-  base::FileEnumerator files(directory, false, base::FileEnumerator::FILES);
-  for (auto path = files.Next(); !path.empty(); path = files.Next()) {
-    if (!path.MatchesExtension(FILE_PATH_LITERAL(".thumb"))) continue;
-    const auto name = path.BaseName().AsUTF8Unsafe();
-    if (name.size() != 70 || !std::ranges::all_of(std::string_view(name).substr(0, 64),
-        [](char c) { return base::IsHexDigit(c); })) continue;
-    const auto info = files.GetInfo();
-    if (info.GetSize() <= 0 || info.GetSize() > static_cast<int64_t>(kMaximumFileBytes)) {
-      base::DeleteFile(path); continue;
+  std::string data;
+  if (base::ReadFileToStringWithMaxSize(directory.AppendASCII("index-v1"), &data, 512 * 1024)) {
+    auto reader = base::PickleIterator::WithData(base::as_byte_span(data));
+    int count = 0;
+    if (reader.ReadInt(&count) && count > 0 && count <= static_cast<int>(kMaximumItems)) {
+      for (int i = 0; i < count; ++i) {
+        std::string name;
+        int size = 0;
+        int64_t touched = 0;
+        if (!reader.ReadString(&name) || !ValidThumbnail(name) || index.contains(name) ||
+            !reader.ReadInt(&size) || size <= 0 || size > static_cast<int>(kMaximumFileBytes) ||
+            !reader.ReadInt64(&touched)) break;
+        recent.push_back({name, static_cast<size_t>(size), base::Time::FromDeltaSinceWindowsEpoch(base::Microseconds(touched))});
+        index.emplace(name, std::prev(recent.end()));
+        bytes += size;
+      }
     }
-    entries.push_back({name, static_cast<size_t>(info.GetSize()), info.GetLastModifiedTime()});
   }
-  std::ranges::sort(entries, std::greater<>(), &DiskItem::touched);
-  for (auto& item : entries) {
-    bytes += item.bytes; recent.push_back(std::move(item));
-    index.emplace(recent.back().name, std::prev(recent.end()));
-  }
-  Trim(0);
+  // A missing or stale manifest never blocks a cache hit. Reconcile after
+  // startup on the single writer sequence so concurrent stores survive.
+  DiskWriter()->PostTask(FROM_HERE, base::BindOnce(&ReconcileIndex, directory));
   return true;
 }
 bool DiskCache::Erase(std::list<DiskItem>::iterator item) {
   if (!base::DeleteFile(directory.AppendASCII(item->name))) return false;
+  SaveIndexSoon();
   bytes -= item->bytes; index.erase(item->name); recent.erase(item); return true;
 }
 bool DiskCache::Trim(size_t incoming) {
@@ -137,6 +149,61 @@ bool DiskCache::Trim(size_t incoming) {
   return true;
 }
 DiskCache& Cache() { static base::NoDestructor<DiskCache> cache; return *cache; }
+// Called with the cache lock held. No disk writes under the lock.
+void SaveIndexSoon() {
+  if (Cache().save_pending) return;
+  Cache().save_pending = true;
+  DiskWriter()->PostDelayedTask(FROM_HERE, base::BindOnce([] {
+    base::Pickle data;
+    base::FilePath path;
+    {
+      auto& cache = Cache();
+      base::AutoLock guard(cache.lock);
+      cache.save_pending = false;
+      path = cache.directory.AppendASCII("index-v1");
+      data.WriteInt(static_cast<int>(cache.recent.size()));
+      for (const auto& item : cache.recent) {
+        data.WriteString(item.name);
+        data.WriteInt(static_cast<int>(item.bytes));
+        data.WriteInt64(item.touched.ToDeltaSinceWindowsEpoch().InMicroseconds());
+      }
+    }
+    base::ImportantFileWriter::WriteFileAtomically(path, data.AsStringView());
+  }), base::Seconds(2));
+}
+void ReconcileIndex(base::FilePath directory) {
+  std::list<DiskItem> recent;
+  base::FileEnumerator files(directory, false, base::FileEnumerator::FILES);
+  for (auto path = files.Next(); !path.empty(); path = files.Next()) {
+    auto name = path.BaseName().AsUTF8Unsafe();
+    if (!ValidThumbnail(name)) continue;
+    const auto info = files.GetInfo();
+    if (info.GetSize() <= 0 || info.GetSize() > static_cast<int64_t>(kMaximumFileBytes)) {
+      base::DeleteFile(path); continue;
+    }
+    recent.push_back({std::move(name), static_cast<size_t>(info.GetSize()), info.GetLastModifiedTime()});
+  }
+  recent.sort([](const auto& a, const auto& b) { return a.touched > b.touched; });
+  std::map<std::string, std::list<DiskItem>::iterator> index;
+  size_t bytes = 0;
+  for (auto it = recent.begin(); it != recent.end();) {
+    if ((index.size() >= kMaximumItems || bytes + it->bytes > kMaximumBytes) &&
+        base::DeleteFile(directory.AppendASCII(it->name))) {
+      it = recent.erase(it);
+    } else {
+      bytes += it->bytes;
+      index.emplace(it->name, it);
+      ++it;
+    }
+  }
+  auto& cache = Cache();
+  base::AutoLock guard(cache.lock);
+  cache.recent.swap(recent);
+  cache.index.swap(index);
+  cache.bytes = bytes;
+  cache.scanning = false;
+  SaveIndexSoon();
+}
 gfx::ImageSkia DecodeCache(std::string_view encoded, int edge) {
   auto reader = base::PickleIterator::WithData(base::as_byte_span(encoded));
   int version = 0, width = 0, height = 0;
@@ -166,14 +233,15 @@ gfx::ImageSkia ReadDiskThumbnail(const base::FilePath& path, const base::File::I
     base::AutoLock guard(cache.lock);
     if (Stopped(canceled) || !cache.Initialize()) return {};
     const auto found = cache.index.find(name);
-    if (found == cache.index.end()) return {};
+    if (found == cache.index.end() && !cache.scanning) return {};
     file = cache.directory.AppendASCII(name);
     const auto now = base::Time::Now();
-    if (now - found->second->touched >= base::Minutes(1)) {
+    if (found != cache.index.end() && now - found->second->touched >= base::Minutes(1)) {
       found->second->touched = now;
       should_touch = true;
+      SaveIndexSoon();
     }
-    cache.recent.splice(cache.recent.begin(), cache.recent, found->second);
+    if (found != cache.index.end()) cache.recent.splice(cache.recent.begin(), cache.recent, found->second);
   }
   if (Stopped(canceled)) return {};
   if (!base::ReadFileToStringWithMaxSize(file, &encoded, kMaximumFileBytes)) {
@@ -254,6 +322,7 @@ void StoreDiskThumbnail(const base::FilePath& path, const base::File::Info& info
   if (!upgrade && Stopped(canceled) && base::DeleteFile(target_file)) return;
   cache.recent.push_front({name, encoded.AsBytes().size(), base::Time::Now()});
   cache.index.emplace(name, cache.recent.begin()); cache.bytes += encoded.AsBytes().size();
+  SaveIndexSoon();
 }
 }
 void WriteDiskThumbnail(const base::FilePath& path, const base::File::Info& info,

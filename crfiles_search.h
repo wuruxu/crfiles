@@ -21,6 +21,8 @@ class SearchConnection {
   void Next(uint64_t job, mojom::SearchService::NextCallback callback);
   void Pause(uint64_t job, bool paused);
   void Cancel(uint64_t job);
+  uint64_t Locations(const mojom::SearchHit& hit, const std::string& query, uint32_t first, mojom::SearchService::LocationsCallback callback);
+  void ClearIndex(const std::string& root, mojom::SearchService::ClearIndexCallback callback);
  private:
   bool Connect();
   void Disconnected();

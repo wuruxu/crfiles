@@ -43,6 +43,18 @@ void FilesTabModel::Attach(views::View* root) {
 }
 void FilesTabModel::OnWidgetActivationChanged(views::Widget*,bool active) {
   if (!active) FinishSwitch(false);
+  shell_->ScheduleHoverCheck();
+}
+void FilesTabModel::OnWidgetVisibilityChanged(views::Widget*, bool visible) {
+  if (visible) shell_->ScheduleHoverCheck();
+  else shell_->footer_pointer_timer_.Stop();
+}
+void FilesTabModel::OnWidgetShowStateChanged(views::Widget* widget) {
+  if (widget->IsMinimized()) shell_->footer_pointer_timer_.Stop();
+  else shell_->ScheduleHoverCheck();
+}
+void FilesTabModel::OnWidgetBoundsChanged(views::Widget*, const gfx::Rect&) {
+  shell_->ScheduleHoverCheck();
 }
 void FilesTabModel::OnWidgetDestroyed(views::Widget*) { observation_.Reset(); }
 void FilesTabModel::CreateCards() {
@@ -151,7 +163,7 @@ std::vector<libcr::TabModel::Entry> FilesTabModel::TabEntries() const {
     const auto path=base::FilePath::FromUTF8Unsafe(*it->FindString("tab_path"));
     entries.push_back({static_cast<uint64_t>(*it->FindInt("tab_id")),
         base::UTF8ToUTF16(*it->FindString("tab_title")),path.LossyDisplayName(),path,
-        ui::ImageModel::FromVectorIcon(vector_icons::kFolderOpenIcon,ui::kColorSysOnSurfaceSecondary,20),
+        FilesIconImage(vector_icons::kFolderOpenIcon,ui::kColorSysOnSurfaceSecondary,20),
         {},-1,false,true});
   }
   return entries;
@@ -335,7 +347,7 @@ void FilesTabModel::CloseMany(const std::vector<int>& ids) {
 ui::ImageModel FilesTabModel::GroupActionIcon(int id) const {
   const auto& icon=id==IDS_CRFILES_TAB_GROUP_NEW_TAB?vector_icons::kAdd2Icon:
       id==IDS_CRFILES_TAB_GROUP_DISSOLVE?kUngroupIcon:kCloseIcon;
-  return ui::ImageModel::FromVectorIcon(icon,ui::kColorMenuIcon,16);
+  return FilesIconImage(icon,ui::kColorMenuIcon,16);
 }
 void FilesTabModel::TabMenu(size_t index,gfx::Point screen,bool keyboard) {
   if (index>=positions_.size() || (menu_runner_ && menu_runner_->IsRunning())) return;
@@ -366,7 +378,6 @@ void FilesTabModel::TabMenu(size_t index,gfx::Point screen,bool keyboard) {
   if (tab.collection) add(IDS_CRFILES_TAB_REMOVE_GROUP);
   menu_.AddSeparator(ui::NORMAL_SEPARATOR);
   add(IDS_CRFILES_COPY_PATH);
-  add(IDS_CRFILES_INFO_OPEN_FOLDER);
   menu_.AddSeparator(ui::NORMAL_SEPARATOR);
   add(IDS_CRFILES_CLOSE);
   add(IDS_CRFILES_CLOSE_OTHER_TABS);
@@ -383,10 +394,9 @@ bool FilesTabModel::IsCommandIdEnabled(int command) const {
   const auto& tabs=shell_->tabs_;
   auto it=std::ranges::find(tabs,context_id_,&Tab::id);
   if (it==tabs.end()) return false;
-  if (command==IDS_CRFILES_COPY_PATH || command==IDS_CRFILES_INFO_OPEN_FOLDER) {
+  if (command==IDS_CRFILES_COPY_PATH) {
     auto path=Path(*it);
-    return !path.empty() && !IsDrivesLocation(path) && path!=TrashRoot() &&
-        (command==IDS_CRFILES_COPY_PATH || path.DirName()!=path);
+    return !path.empty() && !IsDrivesLocation(path) && path!=TrashRoot();
   }
   if (command==IDS_CRFILES_CLOSE_OTHER_TABS || command==IDS_CRFILES_TAB_CLOSE_RIGHT)
     return std::any_of(command==IDS_CRFILES_TAB_CLOSE_RIGHT?it+1:tabs.begin(),tabs.end(),
@@ -417,12 +427,10 @@ void FilesTabModel::RunCommand(int id,int command) {
     NewAt(before,it->collection);
     return;
   }
-  if (command==IDS_CRFILES_COPY_PATH || command==IDS_CRFILES_INFO_OPEN_FOLDER) {
+  if (command==IDS_CRFILES_COPY_PATH) {
     auto path=Path(*it);
     if (path.empty() || IsDrivesLocation(path) || path==TrashRoot()) return;
-    if (command==IDS_CRFILES_COPY_PATH)
-      ui::ScopedClipboardWriter(ui::ClipboardBuffer::kCopyPaste).WriteText(path.AsUTF16Unsafe());
-    else if (path.DirName()!=path) shell_->NewTab(path.DirName());
+    ui::ScopedClipboardWriter(ui::ClipboardBuffer::kCopyPaste).WriteText(path.AsUTF16Unsafe());
     return;
   }
   if (command==IDS_CRFILES_PIN || command==IDS_CRFILES_UNPIN) {
@@ -453,38 +461,120 @@ void FilesTabModel::RunCommand(int id,int command) {
   Changed();
 }
 
-// A bounded preview of the existing directory model. Never instantiate a
-// deferred pane, enumerate a directory or schedule thumbnails on hover.
-gfx::ImageSkia FilesTabModel::Preview(const Tab& tab) const {
-  const auto* pane=tab.active_pane.get();
-  if (!pane || !pane->ShowsFileList() || pane->order_pending_ || pane->Current().loading ||
-      pane->displayed_entries_.empty()) return {};
-  const auto& source=pane->Current();
-  const auto count=std::min<size_t>(5,pane->displayed_entries_.size());
-  gfx::Canvas canvas(gfx::Size(248,static_cast<int>(count)*26),1.f,false);
-  const auto* colors=shell_->GetColorProvider();
-  const gfx::FontList font;
-  for (size_t i=0;i<count;++i) {
-    const size_t index=pane->displayed_entries_[i];
-    if (index>=source.entries.size()) return {};
-    const auto& item=source.entries[index];
-    const auto visual=source.visuals.find(item.path);
-    gfx::ImageSkia icon;
-    if (visual!=source.visuals.end()) icon=visual->second.thumbnail_display;
-    if (icon.isNull()) icon=ui::ImageModel::FromVectorIcon(
-        item.directory?vector_icons::kFolderOpenIcon:vector_icons::kDescriptionIcon,
-        ui::kColorSysOnSurfaceSecondary,18).Rasterize(colors);
-    const int top=static_cast<int>(i)*26;
-    if (!icon.isNull()) canvas.DrawImageInt(icon,0,0,icon.width(),icon.height(),2,top+4,18,18,true);
-    canvas.DrawStringRectWithFlags(EntryName(item.path),font,colors->GetColor(ui::kColorSysOnSurface),
-        {28,top,218,26},gfx::Canvas::TEXT_ALIGN_LEFT);
+// Hover and Ctrl+Tab are read-only consumers of the existing visual caches.
+// FileImage() can schedule archive decoding, so it must not be used here.
+ui::ImageModel TabItemImage(const Tab& source,const Entry& item,bool archive) {
+  const int edge=source.options.icons?48:18;
+  auto icon=[&](const gfx::VectorIcon& glyph,ui::ColorId color) {
+    return FilesIconImage(glyph,color,edge);
+  };
+  if (item.tag>0) return icon(kTagFolderIcon,ui::kColorSysOnSurface);
+  if (item.mime=="inode/symlink") return icon(vector_icons::kLinkIcon,ui::kColorSysOnSurfaceSecondary);
+  const auto index=source.options.icon_index;
+  const auto visual=source.visuals.find(item.path);
+  if (visual!=source.visuals.end()) {
+    const auto& data=visual->second;
+    if (!data.thumbnail_display.isNull()) return ui::ImageModel::FromImageSkia(data.thumbnail_display);
+    if (!data.thumbnail.isNull()) return ui::ImageModel::FromImageSkia(data.thumbnail);
+    if (!data.images[index].isNull()) return data.images[index].Model(edge);
   }
-  return gfx::ImageSkia::CreateFrom1xBitmap(canvas.GetBitmap());
+  if (!archive) {
+    if (!item.directory) {
+      auto cached=FindMemoryThumbnail(item.path,item.size,item.modified,kFileIconSizes.back());
+      if (!cached.isNull()) return ui::ImageModel::FromImageSkia(cached);
+    }
+    if (auto cached=FindCachedFileIcon(item.path,item.mime,item.directory,kFileIconSizes[index]);
+        cached && !cached->isNull()) return cached->Model(edge);
+  }
+  const auto asset=BundledFileIconAsset(item.path,item.mime,item.directory);
+  if (auto cached=FindCachedBundledIcon(asset,archive?kFileIconSizes[index]:kFileIconSizes[1]);
+      cached && !cached->isNull()) return cached->Model(edge);
+  if (IsDriveRoot(item.path)) return icon(vector_icons::kDatabaseIcon,ui::kColorSysOnSurfaceSecondary);
+  return FileTypeImage(asset,edge);
+}
+
+libcr::TabHoverCard::PreviewContent FilesTabModel::Preview(const Tab& tab) const {
+  if (!tab.active_pane || !tab.pane_host || tab.pane_host->children().empty()) return {};
+  auto* tree=tab.pane_host->children().front().get();
+  std::vector<TabPreviewPane> panes;
+  auto snapshot=[&](auto& self,views::View* node,gfx::Rect bounds)->void {
+    if (bounds.IsEmpty()) return;
+    if (auto* split=views::AsViewClass<PaneSplit>(node)) {
+      // Follow the actual divider, including minimum pane size constraints.
+      const bool vertical=split->vertical();
+      const int extent=vertical?bounds.height():bounds.width();
+      if (extent<6) return;
+      auto span=[&](views::View* view) {return vertical?view->height():view->width();};
+      const int first=span(split->first()),total=first+span(split->second());
+      const double ratio=total>0?double(first)/total:split->ratio();
+      const int offset=std::clamp(static_cast<int>(std::round((extent-4)*ratio)),1,extent-5);
+      auto left=bounds,right=bounds;
+      if (vertical) {
+        left.set_height(offset);
+        right.Inset(gfx::Insets::TLBR(offset+4,0,0,0));
+      } else {
+        left.set_width(offset);
+        right.Inset(gfx::Insets::TLBR(0,offset+4,0,0));
+      }
+      self(self,split->first(),left);
+      self(self,split->second(),right);
+      return;
+    }
+    auto* pane=views::AsViewClass<FilesView>(node);
+    if (!pane) return;
+    auto& preview=panes.emplace_back();
+    preview.bounds=bounds;
+    preview.split=node!=tree;
+    preview.active=pane==tab.active_pane.get();
+    if (preview.split) preview.title=base::UTF8ToUTF16(pane->PaneName());
+    if (!pane->BrowsingArchive() && pane->network_view_) {
+      NetworkTabPreview(pane->network_view_, preview);
+      return;
+    }
+    if (pane->search_view_) {
+      SearchTabPreview(pane->search_view_, preview);
+      return;
+    }
+    // A cached directory may still be revalidating in the background.
+    if (!pane->ShowsFileList() || pane->tabs_.empty() || pane->order_pending_ || pane->tag_loading_) return;
+    const auto& source=pane->Current();
+    if (source.loading || source.error) return;
+    preview.icons=source.options.icons;
+    const size_t count=pane->displayed_entries_.size();
+    if (!count && !source.sorted_mode) return;
+    preview.summary=l10n_util::GetPluralStringFUTF16(IDS_CRFILES_TAB_PREVIEW_ITEMS,
+        static_cast<int>(std::min<size_t>(count,std::numeric_limits<int>::max())));
+    const size_t limit=preview.Capacity();
+    if (!count || !limit || !pane->files_ || !pane->files_->contents()) return;
+    auto* layout=views::AsViewClass<FileListView>(pane->files_->contents());
+    if (!layout) return;
+    auto viewport=pane->files_->GetVisibleRect();
+    if (viewport.IsEmpty()) viewport=gfx::Rect(0,source.scroll,pane->files_->width(),pane->files_->height());
+    if (pane->pending_scroll_)
+      viewport.set_y(std::clamp(*pane->pending_scroll_,0,std::max(0,layout->height()-viewport.height())));
+    const auto [begin,end]=layout->ItemsInRect(viewport);
+    for (size_t i=begin;i<std::min(count,end) && preview.items.size()<limit;++i) {
+      if (preview.icons && !layout->ItemBounds(i).Intersects(viewport)) continue;
+      const size_t index=pane->displayed_entries_[i];
+      if (index>=source.entries.size()) continue;
+      const auto& item=source.entries[index];
+      if (source.removed.contains(item.path)) continue;
+      auto name=item.tag>0?base::UTF8ToUTF16(item.tag_name):EntryName(item.path);
+      preview.items.push_back({std::move(name),TabItemImage(source,item,pane->BrowsingArchive()),
+                               source.selected.contains(item.path)});
+    }
+  };
+  snapshot(snapshot,tree,gfx::Rect(0,0,TabPreviewPane::kWidth,TabPreviewPane::kHeight));
+  return CreateFileTabPreview(std::move(panes));
 }
 void FilesTabModel::ShowCard(libcr::TabHoverCard* card,const Tab& tab,gfx::Point screen,bool fast) {
   auto detail=Detail(tab);
-  if (tab.collection) detail=CollectionName(tab.collection)+(detail.empty()?u"":u" · "+detail);
-  card->ShowPreview(screen,Title(tab),std::move(detail),Preview(tab),fast);
+  ui::ImageModel marker;
+  if (tab.collection) {
+    marker=CollectionIcon(tab.collection,shell_->GetColorProvider());
+    detail=CollectionName(tab.collection)+(detail.empty()?u"":u" · "+detail);
+  }
+  card->ShowPreview(screen,Title(tab),std::move(detail),Preview(tab),fast,std::move(marker));
 }
 void FilesTabModel::HideTabHover() {
   hover_delay_.Stop();

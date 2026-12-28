@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include "crFiles/crfiles_icons.h"
 #include "crFiles/crfiles_frame_view.h"
 #include <algorithm>
 #include <vector>
@@ -65,6 +66,7 @@
 #include <windows.h>
 #include <cmath>
 #include "base/time/time.h"
+#include "crFiles/crfiles_app_icon_win.h"
 #include "ui/display/win/screen_win.h"
 #endif
 #if BUILDFLAG(IS_WIN)
@@ -154,25 +156,32 @@ class OptionsMenuView : public libcr::OptionsMenuView {
                                      : kMenuCommandThemeDark);
             },
             callback_));
+    auto add_item = [this](base::RepeatingClosure action, std::u16string_view label,
+                           std::u16string_view shortcut, const gfx::VectorIcon* icon) {
+      auto* item = AddMenuItem(std::move(action), label, shortcut, icon);
+      for (auto state : {views::Button::STATE_NORMAL, views::Button::STATE_HOVERED, views::Button::STATE_PRESSED})
+        item->SetImageModel(state, FilesIconImage(*icon, state == views::Button::STATE_NORMAL ?
+            ui::kColorIcon : ui::kColorIconHovered, libcr::kOptionsMenuIconSize));
+    };
     AddMenuSeparator();
-    AddMenuItem(base::BindRepeating([](base::RepeatingCallback<void(int)> callback) {
+    add_item(base::BindRepeating([](base::RepeatingCallback<void(int)> callback) {
           callback.Run(kMenuCommandHistory);
         }, callback_), l10n_util::GetStringUTF16(IDS_CRFILES_HISTORY),
-        std::u16string_view(), &kListAltIcon);
-    AddMenuItem(base::BindRepeating([](base::RepeatingCallback<void(int)> callback) {
+        std::u16string_view(), &vector_icons::kHistoryIcon);
+    add_item(base::BindRepeating([](base::RepeatingCallback<void(int)> callback) {
           callback.Run(kMenuCommandTrustedDevices);
         }, callback_), l10n_util::GetStringUTF16(IDS_CRFILES_NEARBY_TRUSTED_DEVICES),
         std::u16string_view(), &vector_icons::kDevicesIcon);
-    AddMenuItem(base::BindRepeating([](base::RepeatingCallback<void(int)> callback) {
+    add_item(base::BindRepeating([](base::RepeatingCallback<void(int)> callback) {
           callback.Run(kMenuCommandSharingFolders);
         }, callback_), l10n_util::GetStringUTF16(IDS_CRFILES_SHARING_FOLDERS),
         std::u16string_view(), &vector_icons::kFolderOpenIcon);
-    AddMenuItem(base::BindRepeating([](base::RepeatingCallback<void(int)> callback) {
+    add_item(base::BindRepeating([](base::RepeatingCallback<void(int)> callback) {
           callback.Run(kMenuCommandSyncing);
         }, callback_), l10n_util::GetStringUTF16(IDS_CRFILES_SYNCING),
         std::u16string_view(), &vector_icons::kSyncIcon);
     AddMenuSeparator();
-    AddMenuItem(base::BindRepeating(
+    add_item(base::BindRepeating(
                     [](base::RepeatingCallback<void(int)> callback) {
                       callback.Run(kMenuCommandSettings);
                     },
@@ -180,7 +189,7 @@ class OptionsMenuView : public libcr::OptionsMenuView {
                 l10n_util::GetStringUTF16(IDS_CRFILES_SETTINGS),
                 std::u16string_view(), &vector_icons::kSettingsIcon);
     AddMenuSeparator();
-    AddMenuItem(base::BindRepeating(
+    add_item(base::BindRepeating(
                     [](base::RepeatingCallback<void(int)> callback) {
                       callback.Run(kMenuCommandAbout);
                     },
@@ -188,7 +197,7 @@ class OptionsMenuView : public libcr::OptionsMenuView {
                 l10n_util::GetStringUTF16(IDS_CRFILES_ABOUT),
                 std::u16string_view(), &kInfoIcon);
 #if BUILDFLAG(IS_LINUX)
-    AddMenuItem(base::BindRepeating(
+    add_item(base::BindRepeating(
                     [](base::RepeatingCallback<void(int)> callback) {
                       callback.Run(kMenuCommandInstallOnDevice);
                     },
@@ -394,8 +403,13 @@ class FilesFrameView : public views::FrameView, public views::WidgetObserver,
     titlebar_click_handler_.reset();
     views::FrameView::RemovedFromWidget();
   }
-  void OnWidgetDestroying(views::Widget*) override {
+  void OnDeviceScaleFactorChanged(float old_scale, float new_scale) override {
+    views::FrameView::OnDeviceScaleFactorChanged(old_scale, new_scale);
+    if (GetWidget() && !widget_->IsClosed()) UpdateCrFilesWindowIcons(widget_);
+  }
+  void OnWidgetDestroying(views::Widget* widget) override {
     titlebar_click_handler_.reset();
+    ClearCrFilesTaskbar(widget);
   }
 #endif
   int ShadowMargin() const {

@@ -21,6 +21,7 @@
 #include "mojo/public/cpp/bindings/remote.h"
 #include "mojo/public/cpp/platform/platform_channel.h"
 #include "mojo/public/cpp/system/invitation.h"
+#include "mojo/public/cpp/system/message_pipe.h"
 #include "third_party/skia/include/core/SkBitmap.h"
 #include "third_party/skia/include/core/SkPixmap.h"
 
@@ -102,7 +103,10 @@ class Connection {
       if (!Connect()) return Finish(true);
       deadline_ = base::TimeTicks::Now() + base::Seconds(8);
       poll_.Start(FROM_HERE,base::Milliseconds(50),this,&Connection::Poll);
+      mojo::MessagePipe cancellation;
+      cancellation_=std::move(cancellation.handle0);
       remote_->Render(std::move(active_->file),active_->kind,active_->edge,
+          std::move(cancellation.handle1),
           base::BindOnce(&Connection::Received,base::Unretained(this),active_));
       return;
     }
@@ -110,9 +114,12 @@ class Connection {
   }
   void Poll() {
     const auto now = base::TimeTicks::Now();
-    // Let short in-flight jobs finish during scrolling. Received discards
-    // their pixels. Keep the original hard deadline for stuck decoders.
-    if (active_->Stopped()) deadline_ = std::min(deadline_,now + base::Milliseconds(150));
+    // A blocked synchronous render cannot service a second Mojo method.
+    // Closing its peer is visible at the next parser or decoder checkpoint.
+    if (active_->Stopped()) {
+      cancellation_.reset();
+      deadline_ = std::min(deadline_,now + base::Milliseconds(150));
+    }
     if (now >= deadline_) Finish(true);
   }
   void Received(std::shared_ptr<Request> request, mojom::PreviewStatus status, mojom::OfficeBitmapPtr image) {
@@ -143,6 +150,7 @@ class Connection {
   }
   void Finish(bool failed) {
     poll_.Stop();
+    cancellation_.reset();
     if (failed) Stop();
     auto request = std::move(active_);
     if (request) request->done.Signal();
@@ -151,6 +159,7 @@ class Connection {
   std::deque<std::shared_ptr<Request>> queue_;
   std::shared_ptr<Request> active_;
   mojo::Remote<mojom::OfficePreview> remote_;
+  mojo::ScopedMessagePipeHandle cancellation_;
   base::Process child_;
   uint64_t generation_ = 0;
   base::TimeTicks deadline_;

@@ -101,6 +101,7 @@
 
 #if BUILDFLAG(IS_WIN)
 #include <windows.h>
+#include "crFiles/crfiles_app_icon_win.h"
 #include "ui/base/win/scoped_ole_initializer.h"
 #endif
 
@@ -191,6 +192,14 @@ void InitializeResources(const std::string& locale) {
 
 class CrFilesViewsDelegate : public views::ViewsDelegate {
  public:
+#if BUILDFLAG(IS_WIN)
+  HICON GetDefaultWindowIcon() const override {
+    return crfiles::GetCrFilesWindowsIcon(crfiles::WindowsIconSize::kLarge);
+  }
+  HICON GetSmallWindowIcon() const override {
+    return crfiles::GetCrFilesWindowsIcon(crfiles::WindowsIconSize::kSmall);
+  }
+#endif
   void OnBeforeWidgetInit(
       views::Widget::InitParams* params,
       views::internal::NativeWidgetDelegate* delegate) override {
@@ -273,6 +282,7 @@ int RunApplication() {
   crfiles::InitializeCrFilesApplicationMac();
 #endif
 #if BUILDFLAG(IS_WIN)
+  crfiles::InitializeCrFilesWindowsIdentity();
   ui::ScopedOleInitializer ole_initializer;
   // BLE/GATT WinRT calls share the existing STA UI apartment.
   const HRESULT winrt_result = RoInitialize(RO_INIT_SINGLETHREADED);
@@ -505,7 +515,7 @@ int CrFilesEntry(int argc, char** argv) {
   if (launch->GetProgram().BaseName().value() == "crFiles Helper" &&
       !launch->HasSwitch(crfiles::kArchiveProcessSwitch) &&
       !launch->HasSwitch(crfiles::kSearchProcessSwitch) &&
-      !launch->HasSwitch(crfiles::kSmbProcessSwitch) &&
+      !launch->HasSwitch(crfiles::kRemoteProcessSwitch) &&
       !launch->HasSwitch(crfiles::kSmbDiscoverySwitch)) return 1;
 #endif
   base::i18n::InitializeICU();
@@ -518,9 +528,9 @@ int CrFilesEntry(int argc, char** argv) {
     base::FeatureList::InitInstance("", "");
     return crfiles::RunSearchProcess();
   }
-  if (base::CommandLine::ForCurrentProcess()->HasSwitch(crfiles::kSmbProcessSwitch)) {
+  if (base::CommandLine::ForCurrentProcess()->HasSwitch(crfiles::kRemoteProcessSwitch)) {
     base::FeatureList::InitInstance("", "");
-    return crfiles::RunSmbProcess();
+    return crfiles::RunRemoteProcess();
   }
   if (base::CommandLine::ForCurrentProcess()->HasSwitch(crfiles::kSmbDiscoverySwitch)) {
     base::FeatureList::InitInstance("", "");

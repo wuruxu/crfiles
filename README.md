@@ -185,10 +185,26 @@ controls, menu, SVG renderer, themes and Viz compositor.
   Sort by exposes every saved sort mode and marks the current choice; it works
   in both list and icon views. Select All selects all displayed entries, including
   offscreen rows. Terminal and Properties target the current directory.
+- Settings → Interface → Icon style previews the same four actions in Minimal,
+  Spectrum and Classic. Spectrum is the default for new and existing profiles
+  without an explicit setting. Changing the style refreshes open windows and
+  panes without reloading directories. Minimal uses rounded monochrome outlines
+  and solid marks. Spectrum layers the Chrome blue, red, yellow and green palette
+  with theme-aware strokes. Classic uses shaded controls and bundled desktop
+  file artwork. Forced colors and increased contrast use monochrome artwork.
+  Tab group colors and actual thumbnails are independent.
+- The shared renderer in `//libcr:icons` selects layers by logical size before
+  scaling for the display. Compact icons up to 20 DIP simplify small details.
+  Standard icons use 21–47 DIP and large icons use 48 DIP and above. Register
+  new designs in `crFiles/icons/icon_registry.cc` and define layers alongside
+  the related navigation, command, file type or device artwork. PDF and Markdown
+  have distinct symbols in Minimal and Spectrum. Classic shares the original
+  document and text bitmaps. Special names such as README.md retain their
+  dedicated symbols.
 - On Windows, file, folder and drive icons prefer the system Shell icon for the
   actual path, including executable icons, shortcut overlays and customized
-  folders. Failed queries and generic unknown-file icons fall back to the bundled
-  SVG selected by file name and MIME type. Transient Shell query or conversion failures
+  folders. Failed queries and generic unknown-file icons fall back to the styled
+  icon selected by file name and MIME type. Transient Shell query or conversion failures
   keep the fallback visible and retry up to three times, after 250 ms, 1 s and
   3 s. Successful retries update the current view without navigation. Changing
   directories cancels pending retries; generic unknown-file icons do not retry.
@@ -202,8 +218,8 @@ controls, menu, SVG renderer, themes and Viz compositor.
   Both levels expire after 30 seconds and validate their source cache epochs.
   Transient
   failures are not cached. A bounded path cache expires after 30 seconds so later
-  refreshes can pick up changed associations. Other platforms retain the bundled
-  SVG icons and existing macOS application icons. Image, PDF and video thumbnails
+  refreshes can pick up changed associations. Other platforms use the selected
+  style and retain existing macOS application icons. Image, PDF and video thumbnails
   retain priority. Attribution is in `resources/file_icons/COPYRIGHT`.
   Lightweight vector placeholders appear while icons load; system queries and
   SVG rendering run outside the shared cache lock.
@@ -296,18 +312,21 @@ controls, menu, SVG renderer, themes and Viz compositor.
   for the next 16 ms tick. Each update evicts at most 32 old rows.
   Viewport callbacks coalesce row and icon scheduling; visible gaps advance
   pending prefetch work to an immediate task outside event/layout dispatch.
-  Windows and Linux folder views use critically damped vertical wheel motion,
+  On Windows and Linux, folders, search results, network pages and History
+  share critically damped vertical wheel motion,
   preserving velocity across consecutive inputs and moving content and thumb
   together without stopping/restarting the animation on each wheel event.
   New inputs extend the settling deadline; reversing direction clears velocity.
   Wheel motion and thumb rebound use compositor frames, with the
   default timer retained as a fallback without a compositor.
-  When the target is a boundary, the viewport snaps once its leading
-  edge reaches the first file row or its trailing edge reaches the last file row
-  (a whole tile row in icon mode). The vertical thumb then rebounds inward and
-  returns over 220 ms without moving content. New input cancels the rebound,
-  and reduced-motion settings disable it. Touchpad input keeps its native path, and direct manipulation cancels
-  wheel animation.
+  In folders, wheel scrolling snaps to the edge when the first or last row
+  enters the viewport. Touchpad scrolling keeps its native movement and
+  inertia. The vertical thumb rebounds inward when scrolling reaches either
+  end, including during inertial movement. The content stays in place.
+  Rebound lasts 220 ms, moves at most 8 DIP and is rate-limited to once
+  every 350 ms. Holding against the edge does not repeat the animation.
+  Changing direction, pressing a key or dragging the thumb cancels the effect.
+  Reduced motion disables it. macOS retains native scrolling and thumbs.
   Completed buffered ranges update incrementally: overlapping rows keep their
   geometry, and the ordered slot index finds outgoing rows and missing entries.
   Interrupted batches continue filling their gaps. Model, geometry and external
@@ -345,7 +364,7 @@ controls, menu, SVG renderer, themes and Viz compositor.
 | Alt+Left / Alt+Right | Back / forward |
 | F5 | Refresh |
 | F11 | Toggle fullscreen |
-| A–Z in a focused folder view | Select the next file or folder starting with that letter; press again to continue, wrapping at the end |
+| Type in a focused folder view | Match a name prefix or Chinese pinyin initials. Repeat a letter to cycle through matches |
 
 ## Android Quick Share (Linux, Windows and macOS)
 
@@ -528,9 +547,10 @@ bundles were checked statically; this change has not been compiled or run.
 
 Pane names, stable UUIDs, directory paths, split orientation/ratios, active tabs
 and panes, view options, column widths, sidebar state and scroll positions are
-saved in the crFiles settings workspace. Normal startup restores the workspace;
-explicit folder arguments open those folders instead. Invalid or missing paths
-show a read error; missing shared paths are not silently redirected elsewhere.
+saved in `workspace.json`. Startup validates tab trees independently, accepts
+up to 128 panes and tries `workspace.backup.json` if no usable tabs remain.
+Explicit folder arguments open those folders instead of the workspace.
+Invalid or missing paths show a read error. Missing shared paths keep their original addresses.
 
 The footer Share toggle advertises a named receive target through the existing
 mDNS device service and its TLS identity catalog. Shares are registered by directory
@@ -579,6 +599,54 @@ into a source's descendants and no-op drops back into its existing parent are
 rejected. Destination identity and the viewed directory are captured at drop time
 and checked again before background file operations start.
 
+Right-click a folder breadcrumb to copy its path, open a tab or a split, or
+revisit a recent location. Select a divider to list child folders (up to 128,
+from the first listing page for remote connections). Drag files onto a folder
+breadcrumb to copy them. Hover for 750 ms to enter an ancestor during a drag.
+
+## Local file operations
+
+Open **File operations** from the folder toolbar to manage local copies,
+moves, renames, moves to Trash and restores. The shell owns the queue. Closing
+the panel or its originating tab keeps jobs running. Quitting cancels pending
+work and releases paused workers. The panel keeps the last 20 completed tasks
+for this session. History remains available separately.
+
+The panel groups jobs needing attention, active jobs, queued jobs and collapsed
+completed jobs. Pause or resume the queue together, or promote a waiting job.
+A promoted job still respects running jobs' device and server reservations.
+
+On a name collision, compare sizes and modification times, then skip, keep both
+or cancel. Apply a choice to the remaining eligible conflicts in that job.
+For distinct regular local files, Replace saves the previous file privately,
+checks its identity, size and modification time, then publishes exclusively.
+A failed rollback reports the recovery directory. Existing directories are
+never merged. Same-volume moves first try an exclusive root rename without
+enumerating descendants. Only a failed rename needs a full copy plan.
+
+Jobs sharing a volume run in queue order. Up to
+two jobs can run on independent volumes. Trash operations and requests with
+unknown volume identities run exclusively. A paused job retains its place.
+Network transfers reserve relevant servers and local volumes. They own independent
+workers and can continue after a pane closes. Pause takes effect between
+items. Retry is available for connection failures before the first write.
+Archive and nearby transfers use their existing progress controls.
+
+Copies scan the selection for item and byte totals. Transfer speed and time
+remaining appear as data is copied. Pause and cancel take effect at the next
+checkpoint. Rename and Trash can finish an in-flight filesystem operation.
+Cancel discards the current unpublished copy and keeps completed items.
+Retry an individual failed selection or all failures. A failed directory copy
+restarts that directory. A move that published a copy and kept its source is
+reported separately and is excluded from retry.
+
+After a successful local rename or move, crFiles updates explicit tags on the
+item and all descendants in one SQLite transaction. Copies leave source tags
+in place. Trash hides those associations under the private entry until restore
+or permanent deletion. A tag database error is reported separately from file
+transfer errors. The filesystem and SQLite have separate commits. Changes made
+outside crFiles are not tracked.
+
 ## File operation history
 
 Titlebar → History opens a dedicated tab, sorted newest first. Each row includes
@@ -614,11 +682,12 @@ and during journal reads/writes (cleanup is throttled to once per hour). Existin
 records are retained when an action is unchecked, subject to retention.
 About uses the crFiles icon and the optional /tmp/crFiles_buildtime.h build stamp.
 
-Footer hover is sampled by one window-owned timer every 50 ms against the fixed
-bounds of each split pane. Switching tabs settles the destination toolbar's
-opacity and position before showing the pane and through its first layout;
-hover and auto-hide transitions retain their animations. Item and toolbar enter/exit events never
-change visibility, preventing child transitions from restarting the animation. Tab close
+Pointer, keyboard, viewport and window events schedule a window-wide hover
+check. Events within 24 ms share one check against the bounds of each split
+pane. A housekeeping tick catches missed native exits. Hidden and minimized
+windows skip hover checks. Switching tabs settles the destination toolbar's
+opacity and position before showing the pane and through its first layout.
+Tab close
 controls use vector icons with reserved layout space. History hides the sidebar
 without changing the saved preference for file tabs. Successful local moves
 remove source rows in place; moving into a subfolder of the same view preserves
@@ -713,6 +782,11 @@ Its ImageSkia representations are reused across paints and display scales;
 changing icon size or replacing the source thumbnail rebuilds that display
 image. Removing the row releases the display cache with the other pane images.
 
+Thumbnail requests share eight slots, including up to four for network reads.
+Hover previews take priority over visible items, prefetch and background tabs.
+A waiter bypassed eight times gets priority for the next eligible slot.
+A bounded manifest lets cache lookups start before background reconciliation.
+
 Folder thumbnails also have a persistent cache of at most 4096 entries / 256 MiB.
 It covers images, SVG, PDF and video thumbnails up to 128 px; hover previews
 remain memory-only. Cache keys include the path, size, modification/creation
@@ -725,6 +799,25 @@ Writes use atomic replacement and eviction follows recent use. Linux stores reco
 `~/.cache/crFiles/thumbnails-v1`); Windows uses
 `%LOCALAPPDATA%/crFiles/Cache/thumbnails-v1`. Cache lookup and IO run on workers.
 
+
+## File navigation and transfer recovery
+
+Type a filename prefix to select a file. The prefix expires after 800 ms.
+Repeated single letters cycle through matches. Backspace edits the prefix
+and Escape clears it. IME commits use the same matcher. Literal matches
+take priority over Chinese pinyin initials from the ICU Chinese index.
+Double-click a column separator to fit the loaded rows. Right-click a column
+header to configure the visible columns.
+
+In File operations, open a completed local target in its containing folder
+or dismiss an individual finished job. Retry on a failed download can reuse
+the private staging handle and previously staged files while the job remains
+in the current session. SMB checks size and modification time. WebDAV checks
+the range response and validator, including Last-Modified for weak ETags.
+Missing range support or version information requires restarting the file.
+A worker crash or timeout with uncertain writer ownership requires fresh
+staging. No partial remote mutations are replayed. Removing the job or
+exiting releases its staging area.
 
 ## Virtual file views
 
@@ -830,14 +923,24 @@ Selections, deletion markers and visible image state stay private to each pane.
 Live updates compare snapshots and build path/position indices on workers; the
 UI applies the diff to existing rows, retaining selection, focus and scroll
 anchors. Request tokens and model generations reject obsolete comparisons.
-Large snapshots and diff indices are also released on workers. Per-pane sorted
-indices and final view/layout bookkeeping remain on the UI thread.
+Large snapshots and diff indices are also released on workers. A sorted
+snapshot includes inverse positions and cumulative file totals every 128
+items. Select all and simple Shift ranges of 128 or more items keep a range
+on that snapshot. A later arrival cannot join it automatically. The menu
+uses the count directly. Copy, cut, copy path and Trash can expand these
+ranges on workers. Native file drags still require synchronous paths.
 
-Workspace saves keep the existing debounce and serialize JSON/write files on a
-background sequence. Superseded queued snapshots are skipped; a shared write
-lock prevents older workspace saves from overwriting explicit Settings changes.
-The final close snapshot uses a shutdown-blocking task, and save failures are
-reported to the live window or logged during shutdown.
+On Linux, watcher batches identifying up to 64 direct children can reload
+just those entries. Windows and macOS can receive directory-only events.
+They compare enumerated metadata with the snapshot and merge up to 64 changes
+into the previous order. Windows takes hidden attributes from the enumeration.
+Ambiguous changes, unsupported links and larger batches trigger full reads.
+
+Preferences, bookmarks, saved servers and the workspace have separate JSON
+files. Legacy sections migrate independently from `settings.json`. Debounced
+workspace snapshots run on a shutdown-blocking sequence, skip superseded
+writes and maintain a backup. Appearance and language changes use the same
+sequence. Settings that report success synchronously still wait for the write.
 
 Cache validity is independent of History. Scoped mutations cover local transfer
 batches, Trash/restore, folder creation and inbound sharing, including error and
@@ -942,29 +1045,46 @@ Directory search
 ----------------
 
 Use **Search** in a folder pane's bottom toolbar to open a dedicated search tab
-for that folder and its descendants. The capsule input follows the History page
-layout. Its filter icon offers **Search by Path** (default),
+for that folder and its descendants. Use the scope button beside the field
+to switch to the original folder or tag, home, Downloads, an ancestor or the
+folder of a selected result. Switching scope reruns the current criteria and
+updates the tab and saved workspace. The filter icon offers **Search by Path** (default),
 **Search by Content**, and an unchecked **Hidden File** checkbox after a
 separator. Hidden files and directories are excluded unless enabled; Windows
 hidden attributes are respected in addition to dot-prefixed names. Toggling this
-option preserves ordinary results and their existing rows. When enabled, a
+option preserves ordinary results. When enabled, a
 supplemental hidden-only pass runs after the ordinary pass, enumerating folders
 but not rereading ordinary file contents. Turning it off filters hidden matches
 from the list; turning it back on reuses matches already collected. A running
 hidden pass may finish into the bounded result cache even while its results are
 hidden. Typing a query or changing file types prepares a new search; Enter starts
-it. Switching a filter menu option starts a search immediately when query text
-or a query chip is present.
+it. Changing the search mode reruns an existing query. IME composition owns
+Enter and Backspace until commit. Backspace in an empty field removes a chip.
 
 Type an extension followed by Space, for example `.pdf ` or `.jpg `, to create a
 removable type chip. Multiple types are alternatives; `.jpg .png Canon` searches
 both image types for `Canon` when content mode is selected. Path mode can use
 only type chips; content mode also requires a query. Matching is case-insensitive.
 
+Each open search pane saves its editable query or committed keyword, extension
+chips, search mode and hidden-file preference in the local workspace in
+`workspace.json`. These conditions also survive reopening a closed tab. Restored
+panes start idle. Press Enter or Refresh to run the search again. A tag scope
+resolves the current members of the tag at that point. Search results, file
+contents and running jobs are never serialized. Workspaces without saved
+conditions continue to open with an empty search field.
+
 Content sources currently include:
 
 - UTF-8 text and UTF-16 text with a byte-order mark.
 - Embedded PDF text, through the bundled PDFium library.
+- DOCX paragraphs, including text in tables, and referenced headers and footers.
+  Formatting changes within a paragraph do not interrupt a match.
+- XLSX worksheet names, shared and inline strings, and stored cell values,
+  including cached formula results. Cell hits include the sheet name and
+  address. Numeric values use the stored representation.
+- PPTX slide text, tables and speaker notes. The slide number follows the
+  presentation order, even when slides have been rearranged.
 - JPEG EXIF, XMP and comments; PNG eXIf, tEXt, zTXt and iTXt;
   WebP EXIF/XMP; and EXIF fields in small TIFF files.
 - MP4, M4V and MOV container metadata, including common title, description,
@@ -977,25 +1097,34 @@ Content sources currently include:
 - Recognized EXIF values include camera/lens make and model, capture dates,
   author, description, copyright, exposure, ISO, Windows XP text fields and GPS.
 
-This is metadata/text matching, not OCR, image recognition, a geographic query
-engine or an Office document parser. Images without matching embedded metadata
-will not match content queries. Scanned PDFs without text are not OCR-processed.
+Images without matching embedded metadata will not match content queries.
+Scanned PDFs without text are not OCR-processed.
+
+The search child calls `//crOffice:office_text_extractor` directly. This
+portable reader shares `//crOffice:ooxml_engine` with previews, streams
+worksheet rows and collects up to two excerpts during the initial pass.
+Counting stops at 65 non-overlapping occurrences. Index creation can read
+additional segments to complete a record. The reader
+requires no renderer, fonts or editor process. It does not run macros,
+recalculate formulas or access external links. Limits include 64 MiB each
+for the input, cumulative inflated parts and emitted text, 16 MiB per XML
+part (32 MiB per worksheet), 500 slides and 512 sheets. Malformed,
+encrypted or over-budget documents may count as skipped or partially
+searched. A paused read resumes by retrying the current file.
 
 A lazily started `--crfiles-search-process` child handles enumeration and parsing
 through the generated `crfiles_search.mojom` interface. Tabs share the process;
-parsing runs on one worker sequence. Pull-based batches apply backpressure, and
+a scan sequence owns SQLite and a separate interactive sequence handles
+match previews. PDFium access is serialized. Pull-based batches apply backpressure, and
 job/generation IDs discard stale results after editing or canceling. The tab
 shows a spinning indicator while searching, a pause icon when paused and a check
 when complete; canceled and failed searches also have distinct icons.
-**Pause/Resume** is an icon on the left of the centered root-path capsule and
-is hidden when no task is active. Typing keeps the query editable; only Enter
-starts the search and turns the query into a chip in the search
-field. Removing that chip stops the search; Escape also cancels
-the task. There is no separate Cancel button. Enter starts searches without a
-separate Search button. The result folder action has a
-rounded background with animated hover and press feedback. Pause/cancel are cooperative: a native
-file read or PDF parsing call already in progress must return first. Closing the
-last search tab releases the child process. This process separation does not
+**Pause/Resume** appears next to the scope button during a search. Click a
+keyword chip to edit it or use its close button to remove it. Ctrl+F (Command+F
+on macOS) focuses the input. Enter submits the query. Escape dismisses a docked
+preview first and otherwise cancels the search from the input. Pausing and
+canceling take effect after an in-progress native read or PDF call returns.
+Closing the last search tab releases the child process. This process separation does not
 constitute an OS security sandbox.
 
 The UI keeps at most 10,000 results in a continuously scrolling virtual list.
@@ -1004,15 +1133,48 @@ offscreen rows are released, except for a focused row retained for keyboard
 continuity. New batches append to the visible index without rescanning old hits.
 List updates are coalesced at 100 ms and progress labels at 250 ms; completion,
 pause and cancel statuses update immediately. Highlighted text caches its
-RenderText until bounds, font, theme or display scale changes. Path
-search shows one line per result, with matching path text highlighted in color
-using regular font weight. Content
-search shows the filename on the first line and the highlighted matching excerpt
-on the second line. Long lines are elided; hover to see the full text. Double-click
-a result to open it; files use the system default application. Each result also
-provides an **Open containing folder** icon that selects and scrolls to the
-result in its parent directory. Restored search tabs retain
-their root folder, but do not automatically rerun previous queries.
+RenderText until bounds, font, theme or display scale changes. The whole row
+shows selection and hover feedback. Path results show a filename and parent.
+Content results show up to two lines of highlighted text above the location.
+The current folder is omitted when the location already identifies the hit.
+
+Search results use the same 12 DIP edge fades and thumb feedback as folders.
+
+While a search runs, reaching the bottom of a scrollable list shows a small
+moving line in place of the bottom rebound. The line stays still when paused
+or when motion is disabled. Appending results leaves the viewport in place.
+Sorting, regrouping and changing hidden-file visibility preserve the first
+visible result and its offset when possible. If that file disappears, the
+next surviving result is preferred, then the preceding one. A list at the
+top stays at the top so newly sorted leading results remain visible.
+
+When a new query is being edited, the status identifies results from the
+previous search. Removing the last content keyword clears those results,
+their selection and the preview. A warning opens details of partial coverage.
+
+Use Space on a content result or click its match count to toggle a preview
+of the extracted text. Drag the divider to change the preview width. Below
+740 DIP the preview moves under the list. Each search tab saves its preferred
+width and whether previews should follow selection in the workspace.
+
+The result list shows 64+ when the initial scan finds more than 64 matches.
+The preview and match viewer count occurrences within the extraction limits
+and load 64 at a time. The worker keeps up to three adjacent pages for
+the last file and can reuse a complete parsed document up to 512 KiB.
+Each request verifies read access and the file version. Changing the file
+or page cancels obsolete work. A plus indicates incomplete coverage.
+Nearby overlapping excerpts in the same source segment share a row with
+separate highlights. Show more expands one excerpt at a time. F3 and
+Shift+F3 scroll to the next or previous occurrence across pages. In the
+docked preview these shortcuts also continue into adjacent results.
+Opening a media result still opens the original file. Path results retain
+the existing file preview where supported.
+
+Enter or double-click opens a path result, the match viewer for text and
+Office documents, or the PDF reader at the first matching page. Opening a PDF
+from the preview uses the currently displayed page. Ctrl+Enter or Command+Enter
+reveals the file in its parent. The folder button performs the same action.
+Restored tabs retain their scope and wait for the next search.
 
 Limits keep resource usage bounded: 1,000,000 scanned entries, 10,000 queued
 folders, 16 MiB per text file, 64 MiB per PDF, and the first 512 PDF pages with a
@@ -1020,10 +1182,49 @@ three-second cooperative extraction budget. Image metadata has 4 MiB encoded
 and decoded budgets and a two-second cooperative scan budget. Whole-file TIFF
 metadata reading is limited to 4 MiB. Video box traversal is limited to 4,096
 boxes, 4 MiB of metadata and two seconds per file. Symlinks, Windows reparse
-points and POSIX special files are skipped. The status line reports skipped/partially searched
-files and limits; results can therefore be incomplete for unsupported, protected,
-unreadable or oversized files. No persistent content index is created.
+points and POSIX special files are skipped. The status line flags partial
+coverage and search limits. Open Search details for separate counts of access
+and read errors, unsupported content, incomplete scans and excluded paths,
+plus elapsed time and index statistics.
 
+Foreground searches request another batch immediately when there are no hits.
+Busy or hidden tabs pull less frequently. Use the filter menu to sort completed
+results by relevance, name, size or modification time and group by type or
+parent directory. Use Shift or Ctrl/Command to select multiple entries. Results
+support copy, copy path, rename, Trash, preview, properties and file drag.
+
+A persistent content index is off by default. Enable it for an individual local
+folder from the search menu. Content searches populate the index on demand.
+Tag and multi-root searches bypass it. Enter reuses the index. Refresh rereads
+source files within the current search scope. The status tooltip reports files
+ruled out, documents and folders reused, index updates and fallback scans.
+
+The search worker stores hashed root and file paths, file versions, hidden
+search scope and individual character and adjacent pair postings in
+`SearchIndex/terms-v1.sqlite3`. Postings can reveal parts of sensitive text.
+The previous schema is discarded on upgrade and rebuilt as you search.
+Disabling or clearing the index removes the selected root's records and
+invalidates its caches. There is no background crawl.
+
+SQLite reuses prepared statements and estimates frequencies for up to eight
+query terms. A posting list with at most 2,048 documents can seed the
+intersection. Broader queries check terms per document. Version checks use
+512-row pages, releasing the read lock between pages. Small index updates
+can accumulate across scan batches. The worker flushes at eight documents,
+16,384 terms, the first batch boundary after 160 ms or the end of the scan.
+Searches still walk the selected
+scope to find new and changed files. Only a complete, unfiltered walk can
+prune missing entries. The worker can reuse parsed text and locations for
+plain text including Markdown, PDF, DOCX, XLSX and PPTX. It checks file
+access and version before reusing a document. This in-memory cache has a
+32 MiB budget, up to 2,048 documents and 512 KiB per document. Uncached
+candidates are parsed again. Image and video metadata are read on demand.
+
+On Linux the worker can reuse watched directory listings for up to one
+minute, with a 16 MiB budget and up to 256 folders. File changes invalidate
+individual versions or the affected listing. Other platforms enumerate
+folders on each search. Use Refresh if filesystem notifications are delayed
+or an external edit preserves the file version.
 
 ## HEIC and HEIF thumbnails
 
@@ -1411,20 +1612,101 @@ limits, conflict behavior, restart recovery, and the checks still requiring a bu
 and two-device validation.
 
 
+## WebDAV network browsing
+
+Open **Network** or press Ctrl+L and enter `webdavs://host:port/dav/` for
+crShare. Other servers can use their own collection paths. The default port
+is 443. The client uses HTTPS with anonymous access or Basic authentication.
+It rejects embedded credentials, redirects and invalid certificates. Use a
+name or IP covered by the server certificate.
+
+When the local step-ca profile is installed, crFiles uses the public files
+in `~/.config/crshare/pki` for local WebDAV connections. It verifies the
+device public key, certificate chain, signed revocation list and the requested
+hostname or IP. A changed revocation list causes the next request to establish
+a new TLS connection. See `libcr/pki/README.md` for deployment and recovery.
+
+For an unmanaged local address, crFiles automatically reads the current user's public
+crShare root certificate from `~/.config/crshare/https_ca_certificate.der`
+or `%LOCALAPPDATA%\crShare\https_ca_certificate.der` on Windows. The extra
+trust applies only to the selected WebDAV host in crFiles. It does not
+change the OS trust store. Renewing a server certificate under the same CA
+requires no client changes.
+
+For a managed remote host, securely deploy only `root.der`, `issuer.der`,
+`device.id` and `crl.der` into `~/.config/crFiles/webdav-roots/<host>/`.
+Keep the signed CRL current. The local enrollment service only listens on
+loopback. Never use the generic private CA import below for a managed device.
+
+For another unmanaged machine, obtain its public CA certificate through a trusted
+channel. Never copy its private key. Deploy the root (DER or PEM) under
+the exact DNS name or IPv4 address used to connect, without the port.
+On Linux, use the following commands for `webdavs://192.168.22.188:8443/dav/`.
+
+```sh
+install -d -m 700 "$HOME/.config/crFiles/webdav-roots"
+install -m 600 /trusted/path/https_ca_certificate.der "$HOME/.config/crFiles/webdav-roots/192.168.22.188.crt"
+```
+
+Windows uses `%LOCALAPPDATA%\crFiles\webdav-roots`. macOS uses the Linux
+path unless sandboxed. If the sandbox prevents access to crShare's CA,
+deploy the file in `Library/Application Support/crFiles/webdav-roots` in
+the crFiles container. Reconnect after adding, replacing or removing a root.
+Deploy a new file when the host or issuing root changes.
+
+Network discovery looks for `_webdavs._tcp.local` on private IPv4 interfaces.
+It also shows local crShare advertisements once per reachable port.
+Discovery never supplies trusted certificates.
+DNS-SD path and username fields are suggestions. Verify the address in the
+sign-in bubble before submitting credentials. **Remember password** stores
+one login per collection in Secret Service on Linux, Keychain on macOS or
+Credential Manager on Windows. Linux needs libsecret and an available vault.
+Clear the checkbox and sign in successfully to remove a saved login.
+Workspace restore saves the address and requires confirmation to reconnect.
+
+Directory reads use Depth 1 PROPFIND, parse XML incrementally in 256-entry
+batches and stop at 100,000 entries or 128 MiB of XML. Each worker reuses
+its HTTPS context. Returning to a small directory can reuse a six-second
+cache. Explicit refresh bypasses it. A worker caches OPTIONS by directory for
+up to three minutes and clears it on login, mutations and failed PROPFIND.
+Visible WebDAV directories start with a 30-second poll interval. Changes
+reduce the interval to 15 seconds and unchanged listings back off to two
+minutes. Incomplete background reads keep the previous complete listing.
+Icon view loads visible JPEG, PNG and WebP thumbnails up to 4 MiB each and
+keeps up to 96 decoded thumbnails per connection in memory. Each pane has
+at most two isolated thumbnail readers. Cache hits can paint while a reader
+is busy.
+
+Copy and paste or drag files between local, WebDAV and SMB panes. A drag
+within one server and login can move items. Hold Ctrl (Option on macOS) to
+copy. Cross-protocol transfers use private temporary storage and retain
+the originals. New uploads require an absent target. COPY and MOVE disable
+overwrite. A strong ETag enables If-Match. Weak tags use the modification
+time when available, so same-second changes can escape detection. A failed
+batch can leave completed items on the server. Locked items report an error.
+The client does not acquire or release WebDAV locks.
+
+Double-click downloads a private local copy for the usual viewer. Changes
+to the copy stay local. For supported audio and video, **Stream in browser**
+uses a dedicated helper to serve a single file on a random loopback URL.
+The server must support byte ranges and return a stable version identifier.
+Seeking requests new byte ranges. The URL expires after 15 idle minutes,
+on replacement or when the connection closes. The browser receives no
+WebDAV credentials. Codec support depends on the browser.
+
 ## SMB network browsing
 
 Samba (SMB) support is off by default. Enable it in **Settings → Experimental**
-and restart crFiles to use **Network** and `smb://` addresses. Disabling it also
-takes effect on restart. Existing network panes then open the home directory,
-and saved SMB receive targets stay inactive.
+and restart crFiles to use `smb://` addresses. When disabled, saved SMB
+receive targets stay inactive. WebDAV and **Network** remain available.
 
 **Network**, above **Trash**, opens an independent network tab. It discovers
 IPv4 SMB servers advertising `_smb._tcp.local` on local private interfaces.
 Discovery depends on the server publishing DNS-SD and multicast being allowed;
 this is not a subnet scan or a WS-Discovery/NetBIOS browser. Discovered devices
 reuse the ordinary file grid, rows and icon/filename cells, including icon/list
-switching and icon-size shortcuts. Devices use the bundled
-`resources/file_icons/network-server.svg` on every platform. A single click on a
+switching and icon-size shortcuts. Devices use the selected network server
+design with `resources/file_icons/network-server.svg` in Classic. A single click on a
 device (or Enter on the focused device) opens a credentials bubble with its arrow
 anchored to the device name label. Discovery stays visible until authentication
 succeeds; the authenticated worker and listing are then handed to a new device
@@ -1440,10 +1722,13 @@ open for correction. Closing the bubble or leaving the page cancels the pending
 authentication. After dismissal, re-entering the address or refreshing allows
 retrying in the same tab. Credentials can also be supplied after a file operation
 is denied; the operation itself is not replayed automatically.
-Connection messages use theme colors: primary for Connecting, error for failures,
-and secondary text for informational messages. Editing the username, password or
-domain clears the previous error; retrying shows the connection progress again.
-Errors retain their explanatory text without marking the password field invalid.
+The password eye switches between masked and visible text. Switching away
+from the bubble or starting a connection masks the password again. Switching
+input methods keeps the form open. Clicking elsewhere in the same window
+dismisses it. **Advanced options** reveals the optional SMB domain and opens
+automatically for saved nonempty domains. Collapsing it keeps the entered value.
+During sign-in the Connect button shows progress. An error appears below the
+form and clears when you edit a field. A rejected login clears the password.
 Successful authentication closes the bubble without an extra success message.
 A direct share also works when the server forbids listing its shares.
 The main address bar accepts SMB URLs and the breadcrumbs, back/forward buttons
@@ -1453,11 +1738,16 @@ returns to the existing discovery tab (or opens it if closed), retaining the
 device tab and its connection. Going up from a device root also returns to
 discovery; going up inside a share follows the remote directory hierarchy.
 Visible shared directories subscribe to SMB CHANGE_NOTIFY on an independent
-connection. Changes to names, sizes, attributes and modification times, including
-notification overflow, trigger a coalesced directory reload. Reloads wait for
-active file operations, menus and drags. Hiding a page or leaving the directory
-releases its subscription. Shares that decline notifications refresh every
-30 seconds while visible; a disconnected watcher retries after 15 seconds.
+connection. The page groups changes for 500 ms and looks up at most 32 names
+per batch. Notification overflow, ambiguous results and incomplete listings
+trigger a full reload. Updates wait for active operations, menus and drags.
+Hiding the page releases its subscription. Servers without notification
+support use polling. A disconnected watcher retries after 15 seconds.
+
+On connection loss the page keeps the last listing visible and disables file
+actions. It attempts to reconnect after 2, 4 and 8 seconds. Retry or press F5
+to reconnect manually. Reconnection only lists the directory again. Interrupted
+writes and deletions are never replayed automatically.
 
 Remote folders and share lists reuse the ordinary file grid, rows and filename
 cells, with icon/list switching and icon-size shortcuts. List mode shows names
@@ -1469,7 +1759,7 @@ the built-in extension-to-MIME table. Modification and creation times come from
 the server, with missing or invalid dates left unavailable rather than inferred.
 Size, Type and Last modified are enabled by default; Created is optional. Layout,
 icon size, sort order, hidden-file and column preferences are included in workspace restoration.
-Folder and file-type icons use the bundled assets without
+Folder and file-type icons use the selected artwork without
 querying local paths or the Windows Shell for remote names. Opening follows the
 ordinary folder single/double-click preference; files open on double-click or
 Enter. There is no New folder/Upload toolbar above the file list or per-row action
@@ -1479,9 +1769,9 @@ folder name and statistics labels, theme colors, spacing and flexible layout:
 folder name, visible item count, selection count and selected file size. Sizes
 come from the existing SMB listing, with no additional network request; totals
 saturate at the local footer's size limit. Like the local footer, a single folder
-does not show a size, and multi-selection sums regular files only (folder-only
-multi-selection shows zero). No recursive folder-size calculation is performed.
-Empty directories show the folder name and Empty. Long text is elided with the
+does not show a size, and multi-selection sums regular files only. Folder-only
+selections omit size. No recursive folder-size calculation is performed.
+Empty directories show an empty state within the list. Long text is elided with the
 full information and SMB URL available on hover. Progress, errors and other
 operation messages remain centered, with Cancel on the right during page
 operations; equal-width side areas keep messages centered. The list reserves
@@ -1556,24 +1846,30 @@ trees within crFiles. Local file clipboard entries from other applications are
 also accepted for SMB paste. Remote clipboard credentials stay in process memory;
 the system clipboard only receives SMB URLs, and a sequence token prevents stale
 remote clipboard entries from being reused after the clipboard changes. Cut is
-not offered for remote entries. Separate worker processes and a modal progress
-dialog own each copy job; ordinary cancellation stops its SMB workers. A final
-local publication cannot be interrupted. Existing targets are never overwritten
-or merged. Errors stop remote uploads at the failed item; already completed
+not offered for remote entries. The file operation center owns each copy job.
+Cancellation stops its SMB workers. Publication to a local folder uses the
+local conflict controls. For an existing remote root, skip its entire subtree,
+keep both under a different name, or cancel. Remote publication never overwrites
+an existing target or merges folders. Errors stop remote uploads at the failed item; already completed
 items remain. Copies using the same server address and login request SMB server-side copy
 for each regular file, including copies between shares. If the server declines
 the operation or cannot use the source key across shares,
 the worker relays one file at a time through a bounded memory buffer. Both paths
 verify the source and flush a temporary remote file before publishing it.
-Other remote sources use a private local staging directory, cleaned after the job.
+Copies between different servers or accounts stage one file at a time in a
+private local directory, check available space and remove each file after upload.
+The task center schedules up to two jobs with disjoint devices and server names.
+SMB transfers pause at block boundaries after pending requests finish. A paused
+job keeps its resource reservations. Progress includes both legs of staged
+copies. Server-side copies do not contribute to client throughput.
 
 SMB file grids and lists support dragging selected files or folders between
 split panes (and other shared-directory pages in the same crFiles process).
 Drop on empty space to use that directory, or on a folder to use that folder.
 The destination folder is highlighted; the cursor and bottom toolbar identify
 Move or Copy and the destination URL. Discovery and server share roots do not
-accept file drops. Local/external application drag-and-drop is not part of this
-SMB flow; use copy/paste for local-to-SMB and SMB-to-local transfers.
+accept file drops. Dropping local files on a remote folder uploads copies. Dropping remote
+items on a local crFiles pane downloads copies.
 
 Matching server addresses, shares and login credentials default to a direct
 server-side rename. Files and whole folders move without downloading their
@@ -1598,14 +1894,18 @@ filesystem root. In a device tab, `/share/path` is relative to that server root;
 the local filesystem path pipeline. Device roots identify the server in the
 breadcrumb and tab title, and each device tab has an independent connection.
 Leave the username empty for guest access, or enter a username, password and
-optional domain. Credentials are kept in memory by the current connection and
-remote clipboard snapshot so new tabs, splits and copy workers can authenticate.
-They are never written to settings, workspace state, system clipboard contents
-or process arguments.
+optional domain. **Save location** keeps the address, username and domain
+in `network_locations.json`. The Network page groups saved SMB and WebDAV
+locations separately from discovered devices. Up to 64 locations can be saved.
+Add or edit an address and alias even when discovery is unavailable. Removing a
+location leaves credentials alone. A separate command forgets the password.
+A missing advertisement does not establish that a server is offline.
+**Remember password** is independent and uses the system credential store for the exact URL. Clear
+that checkbox and reconnect successfully to remove a previously loaded login.
+Passwords never go into settings, workspace state, clipboard or command lines.
 
-The same crFiles executable starts with `--crfiles-smb-process`; no separate SMB
-executable or system `smbclient` installation is needed. The process owns mDNS
-and libsmb2 sessions. Library calls and file writes use its blocking sequence,
+The same crFiles executable starts with `--crfiles-network-process`; no separate SMB
+executable or system `smbclient` installation is needed. Each worker handles discovery, an SMB session or a WebDAV session. Library calls and file writes use its blocking sequence,
 separate from discovery/IPC and the file-browser UI. A canceled operation,
 unresponsive worker or closed tab terminates that worker. Reconnect to retry.
 This provides crash isolation, not an additional OS sandbox on Linux/Windows.
@@ -1627,14 +1927,29 @@ copy/paste, and downloading a temporary copy before opening it with the
 existing PDF/image/system handlers. Inside a share, users can create folders,
 copy file trees, rename entries and permanently delete selected files and
 folders recursively after confirmation. Server/account permissions determine which operations
-succeed; the client no longer imposes read-only access. Share roots cannot be
-created, renamed or deleted through these file operations.
-Ordinary copies support files larger than 2 GiB. Temporary open/preview copies and
-nearby reception each retain a 2 GiB per-file limit. The worker transfers data
-continuously and sends throttled progress updates to the UI.
+succeed. Creating files and creating directories have separate access checks.
+An inconclusive probe leaves the operation available for the server to decide.
+Rename and delete depend on the individual object. Share roots cannot be
+created, renamed or deleted through these operations. The worker compares
+available file identifiers and timestamps before destructive changes and
+checks source metadata when copying. Path checks cannot prevent another
+client from replacing an object between validation and mutation.
+
+Ordinary copies support files larger than 2 GiB. Opening a temporary local
+copy and nearby reception each retain a 2 GiB per-file limit. SMB uploads
+and downloads use up to two outstanding requests of up to 512 KiB each,
+subject to server limits. Downloads commit blocks in file order.
+
+In icon view, visible JPEG, PNG and WebP files up to 4 MiB can show thumbnails.
+Use **Alt+P** or the context menu for a single image, PDF, DOCX, XLSX, PPTX
+or Markdown preview up to 64 MiB. The preview uses a temporary download.
+Supported audio and video can play in the browser over a temporary loopback
+URL with byte-range support. Closing the tab ends playback.
+
 Directory browsing displays the first SMB query results while reading subsequent
-pages. The completed listing is sorted across up to 100,000 entries and displayed
-in pages of 512 rows. The server's share list shows up to 1,000 shares.
+pages. Sorting runs on a worker across up to 100,000 entries. The same
+virtual file view presents local, archive, SMB and WebDAV rows in one
+continuous scroll area. The server's share list shows up to 1,000 shares.
 Copy and recursive deletion enumerate complete directories, with a 100,000-entry
 and 4,096-byte relative-path limit. Unsupported entries or exceeding a limit
 fail recursive operations. Recursive deletion reports enumeration and deletion
@@ -1645,12 +1960,12 @@ targets are never replaced. Normal errors attempt to remove the temporary file;
 a killed worker, network loss or denied cleanup can leave a `.crFiles-upload-*`
 file on the server. Refresh to confirm the result after an interrupted operation.
 Editing an opened local copy does not automatically write back to the server.
-The implementation does not follow remote symlinks, persist passwords, or
-provide Kerberos/SMB1. Remote deletion does not use a recycle bin.
+The implementation does not follow remote symlinks or provide Kerberos/SMB1. Remote deletion does not use a recycle bin.
 Downloads use private staging directories and only publish completed copies.
 Cached copies use the system temporary directory; copies older than seven days
-are pruned on a later download. Workspace restoration returns to discovery and
-never automatically reconnects using saved credentials.
+are pruned on a later download. Workspace restoration retains the validated URL and
+scroll offset. The restored pane asks for a connection before listing the
+folder and restoring scroll. No passwords are stored in workspace files.
 
 The bundled library is [libsmb2 6.3](https://github.com/sahlberg/libsmb2/tree/libsmb2-6.3).
 Its source, desktop configuration and license are in `third_party/libsmb2`;

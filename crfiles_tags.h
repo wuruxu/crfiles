@@ -27,7 +27,9 @@ TagWriteResult DeleteFileTags(std::vector<int64_t> ids);
 // The six-tag limit is checked for every path inside a single transaction.
 TagWriteResult EditFileTags(std::vector<base::FilePath> paths,
                            std::vector<int64_t> add, std::vector<int64_t> remove);
-void RemoveFileTagsUnderPath(const base::FilePath& path);
+// After a successful no-overwrite move, migrate the entire subtree atomically.
+bool RelocateFileTags(const base::FilePath& source, const base::FilePath& destination);
+bool RemoveFileTagsUnderPath(const base::FilePath& path);
 uint64_t FileTagsVersion();
 struct TagSize {
   uint64_t bytes = 0;

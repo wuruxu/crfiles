@@ -45,42 +45,107 @@ base::FilePath SettingsPath() {
   return path.AppendASCII("crFiles").AppendASCII("settings.json");
 }
 base::Lock& SettingsLock() { static base::NoDestructor<base::Lock> lock; return *lock; }
-base::DictValue ReadSettings() {
+constexpr size_t kSettingsLimit = 16 * 1024 * 1024;
+constexpr char kWorkspace[] = "workspace.json";
+constexpr char kBackup[] = "workspace.backup.json";
+constexpr char kBookmarks[] = "bookmarks.json";
+constexpr char kLocations[] = "network_locations.json";
+constexpr char kSettings[] = "settings.json";
+std::optional<base::DictValue> ReadSection(const char* file) {
   std::string json;
-  base::ReadFileToStringWithMaxSize(SettingsPath(), &json, 1024 * 1024);
-  return base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC).value_or(base::DictValue());
+  if (!base::ReadFileToStringWithMaxSize(SettingsPath().DirName().AppendASCII(file), &json, kSettingsLimit))
+    return std::nullopt;
+  auto data = base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC);
+  if (std::string_view(file).starts_with("workspace.") && data &&
+      (data->FindInt("version") != 1 || !data->FindList("tabs") || data->FindList("tabs")->empty()))
+    return std::nullopt;
+  return data;
 }
-base::DictValue& Settings() {
-  static base::NoDestructor<base::DictValue> settings(ReadSettings());
-  return *settings;
+bool WriteSection(const char* file, const base::DictValue& data) {
+  const auto json = base::WriteJson(data);
+  const auto directory = SettingsPath().DirName();
+  return json && json->size() <= kSettingsLimit && base::CreateDirectory(directory) &&
+      base::ImportantFileWriter::WriteFileAtomically(directory.AppendASCII(file), *json);
 }
-// Serialize all writes, including explicit synchronous Settings changes, so
-// an older workspace task can never overwrite a newer preferences snapshot.
-base::Lock& SettingsWriteLock() { static base::NoDestructor<base::Lock> lock; return *lock; }
-std::atomic<uint64_t> settings_version{0};
-bool WriteSettings(const base::DictValue& settings) {
-  auto json = base::WriteJson(settings);
-  return json && base::CreateDirectory(SettingsPath().DirName()) &&
-      base::ImportantFileWriter::WriteFileAtomically(SettingsPath(), *json);
-}
-bool Save() {
-  base::AutoLock write_lock(SettingsWriteLock());
-  if (!WriteSettings(Settings())) return false;
-  ++settings_version;
-  return true;
-}
-scoped_refptr<base::SequencedTaskRunner> WorkspaceWriter() {
+scoped_refptr<base::SequencedTaskRunner> SettingsWriter() {
   static base::NoDestructor<scoped_refptr<base::SequencedTaskRunner>> runner(
       base::ThreadPool::CreateSequencedTaskRunner({base::MayBlock(), base::TaskPriority::USER_VISIBLE,
           base::TaskShutdownBehavior::BLOCK_SHUTDOWN}));
   return *runner;
 }
-bool WriteWorkspaceSnapshot(base::DictValue settings, uint64_t version) {
-  base::AutoLock write_lock(SettingsWriteLock());
-  if (settings_version.load() != version) return true;
-  const bool saved = WriteSettings(settings);
-  if (!saved) LOG(ERROR) << "Cannot save crFiles workspace";
-  return saved || settings_version.load() != version;
+struct Sections {
+  Sections();
+  ~Sections();
+  base::DictValue settings, workspace, bookmarks, locations;
+};
+Sections::Sections() : settings(ReadSection(kSettings).value_or(base::DictValue())) {
+  // Migrate each section independently. Keep its legacy copy if publication
+  // fails, and prefer the dedicated file on every subsequent launch.
+  auto load = [&](const char* key, const char* file, base::DictValue& section) {
+    auto data = ReadSection(file);
+    if (!data && std::string_view(file) == kWorkspace) data = ReadSection(kBackup);
+    if (data) section = std::move(*data);
+    else if (auto* legacy = settings.FindDict(key)) {
+      section = legacy->Clone();
+      if (!WriteSection(file, section)) return;
+    }
+    settings.Remove(key);
+  };
+  load("workspace", kWorkspace, workspace);
+  load("bookmarks", kBookmarks, bookmarks);
+  load("smb_locations", kLocations, locations);
+}
+Sections::~Sections() = default;
+Sections& Data() { static base::NoDestructor<Sections> sections; return *sections; }
+base::DictValue& Settings() { return Data().settings; }
+std::atomic<uint64_t> workspace_version{0};
+std::atomic_bool preserve_workspace_backup{false};
+bool WriteWorkspaceSnapshot(base::DictValue snapshot, uint64_t version) {
+  if (workspace_version.load() != version) return true;
+  if (!preserve_workspace_backup.load()) {
+    if (auto old = ReadSection(kWorkspace); old && !WriteSection(kBackup, *old)) {
+      LOG(ERROR) << "Cannot back up the crFiles workspace";
+      return false;
+    }
+  }
+  if (!WriteSection(kWorkspace, snapshot)) {
+    LOG(ERROR) << "Cannot save the crFiles workspace";
+    return false;
+  }
+  preserve_workspace_backup = false;
+  return true;
+}
+// Callers that roll back on failure need the result of the actual write.
+// Never let a queued appearance change overwrite a later committed setting.
+base::Lock& PreferenceWriteLock() {
+  static base::NoDestructor<base::Lock> lock;
+  return *lock;
+}
+uint64_t preference_version = 0;
+bool Save() {
+  base::AutoLock write_lock(PreferenceWriteLock());
+  if (!WriteSection(kSettings, Settings())) return false;
+  ++preference_version;
+  return true;
+}
+void QueuePreferences() {
+  base::AutoLock write_lock(PreferenceWriteLock());
+  SettingsWriter()->PostTask(FROM_HERE, base::BindOnce([](base::DictValue snapshot, uint64_t version) {
+    base::AutoLock guard(PreferenceWriteLock());
+    if (preference_version == version && !WriteSection(kSettings, snapshot))
+      LOG(ERROR) << "Cannot save crFiles preferences";
+  }, Settings().Clone(), ++preference_version));
+}
+// Accessed by the UI sequence, including ImageModel generators during paint.
+libcr::IconStyle& ActiveIconStyle() {
+  static libcr::IconStyle style = [] {
+    base::AutoLock lock(SettingsLock());
+    const auto* saved = Settings().FindString("icon_style");
+    if (saved && *saved == "minimal") return libcr::IconStyle::kMinimal;
+    if (saved && *saved == "classic") return libcr::IconStyle::kClassic;
+    return libcr::IconStyle::kSpectrum;
+  }();
+  return style;
 }
 void ApplyThemeMode(CrFilesThemeMode theme_mode, bool notify) {
   ui::NativeTheme* native_theme = ui::NativeTheme::GetInstanceForNativeUi();
@@ -119,6 +184,24 @@ void ApplyThemeMode(CrFilesThemeMode theme_mode, bool notify) {
 }
 
 }
+libcr::IconStyle GetFilesIconStyle() { return ActiveIconStyle(); }
+bool SetFilesIconStyle(libcr::IconStyle style) {
+  if (style == ActiveIconStyle()) return true;
+  {
+    base::AutoLock lock(SettingsLock());
+    auto previous = Settings().Clone();
+    Settings().Set("icon_style", style == libcr::IconStyle::kMinimal ? "minimal" :
+        style == libcr::IconStyle::kClassic ? "classic" : "spectrum");
+    if (!Save()) {
+      Settings() = std::move(previous);
+      return false;
+    }
+  }
+  ActiveIconStyle() = style;
+  // All open widgets re-resolve their image generators, including hidden panes.
+  ui::NativeTheme::GetInstanceForNativeUi()->NotifyOnNativeThemeUpdated();
+  return true;
+}
 CrFilesThemeMode GetCrFilesThemeMode() {
   base::AutoLock lock(SettingsLock());
   auto* theme = Settings().FindString("theme");
@@ -134,7 +217,7 @@ void SetCrFilesThemeMode(CrFilesThemeMode mode) {
     base::AutoLock lock(SettingsLock());
     Settings().Set("theme", mode == CrFilesThemeMode::kDark ? "dark" :
         mode == CrFilesThemeMode::kLight ? "light" : "system");
-    Save();
+    QueuePreferences();
   }
   ApplyThemeMode(mode, true);
   UpdateCrFilesPdfReaderTheme(mode);
@@ -147,7 +230,7 @@ std::string GetCrFilesLanguageSetting() {
 void SetCrFilesLanguageSetting(std::string language) {
   base::AutoLock lock(SettingsLock());
   Settings().Set("language", std::move(language));
-  Save();
+  QueuePreferences();
 }
 NearbySharingPreferences GetNearbySharingPreferences() {
   base::AutoLock lock(SettingsLock());
@@ -233,6 +316,52 @@ bool GetWindowsTitlebarStyleEnabled() {
   base::AutoLock lock(SettingsLock());
   return Settings().FindBool("windows_titlebar_style").value_or(true);
 }
+bool UsesContentIndex(const std::string& root) {
+  base::AutoLock lock(SettingsLock());
+  auto* roots = Settings().FindDict("content_index");
+  return roots && roots->FindBool(root).value_or(false);
+}
+bool SetContentIndex(const std::string& root, bool enabled) {
+  base::AutoLock lock(SettingsLock());
+  auto previous = Settings().Clone();
+  auto* roots = Settings().EnsureDict("content_index");
+  if (enabled) roots->Set(root, true);
+  else roots->Remove(root);
+  if (Save()) return true;
+  Settings() = std::move(previous);
+  return false;
+}
+base::DictValue SavedNetworkLocations() {
+  base::AutoLock lock(SettingsLock());
+  return Data().locations.Clone();
+}
+bool EditNetworkLocation(const std::string& previous, const std::string& url, const std::string& name) {
+  base::AutoLock lock(SettingsLock());
+  auto next = Data().locations.Clone();
+  if (previous != url && next.contains(url)) return false;
+  if (!previous.empty() && previous != url) next.Remove(previous);
+  if (!next.contains(url) && next.size() >= 64) return false;
+  next.EnsureDict(url)->Set("alias", name);
+  if (!WriteSection(kLocations, next)) return false;
+  Data().locations = std::move(next);
+  return true;
+}
+bool SaveNetworkLocation(const std::string& url, const std::string& user, const std::string& domain, bool save) {
+  base::AutoLock lock(SettingsLock());
+  auto previous = Data().locations.Clone();
+  auto* saved = &Data().locations;
+  if (save) {
+    if (!saved->contains(url) && saved->size() >= 64) return false;
+    base::DictValue entry;
+    if (const auto* existing = saved->FindDict(url)) entry = existing->Clone();
+    entry.Set("user", user);
+    entry.Set("domain", domain);
+    saved->Set(url, std::move(entry));
+  } else saved->Remove(url);
+  if (WriteSection(kLocations, *saved)) return true;
+  Data().locations = std::move(previous);
+  return false;
+}
 bool GetSmbEnabledPreference() {
   base::AutoLock lock(SettingsLock());
   return Settings().FindBool("smb_enabled").value_or(false);
@@ -306,27 +435,32 @@ bool SetHistoryPreferences(const HistoryPreferences& preferences) {
 }
 base::DictValue GetCrFilesBookmarks() {
   base::AutoLock lock(SettingsLock());
-  const auto* bookmarks = Settings().FindDict("bookmarks");
-  return bookmarks ? bookmarks->Clone() : base::DictValue();
+  return Data().bookmarks.Clone();
 }
 bool SetCrFilesBookmarks(base::DictValue bookmarks) {
   base::AutoLock lock(SettingsLock());
-  auto previous = Settings().Clone();
-  Settings().Set("bookmarks", std::move(bookmarks));
-  if (Save()) return true;
-  Settings() = std::move(previous); return false;
+  if (!WriteSection(kBookmarks, bookmarks)) return false;
+  Data().bookmarks = std::move(bookmarks);
+  return true;
 }
 base::DictValue GetCrFilesWorkspace() {
   base::AutoLock lock(SettingsLock());
-  const auto* workspace = Settings().FindDict("workspace");
-  return workspace ? workspace->Clone() : base::DictValue();
+  return Data().workspace.Clone();
+}
+base::DictValue GetCrFilesWorkspaceBackup() {
+  // The primary JSON parsed but none of its tab trees passed validation.
+  // Keep the last readable backup until a new workspace is committed.
+  preserve_workspace_backup = true;
+  return ReadSection(kBackup).value_or(base::DictValue());
 }
 bool SetCrFilesWorkspace(base::DictValue workspace, base::OnceCallback<void(bool)> reply) {
   base::AutoLock lock(SettingsLock());
-  Settings().Set("workspace", std::move(workspace));
-  const uint64_t version = ++settings_version;
-  return WorkspaceWriter()->PostTaskAndReplyWithResult(FROM_HERE,
-      base::BindOnce(&WriteWorkspaceSnapshot, Settings().Clone(), version), std::move(reply));
+  const auto* tabs = workspace.FindList("tabs");
+  if (!tabs || tabs->empty()) return false;
+  Data().workspace = workspace.Clone();
+  const uint64_t version = ++workspace_version;
+  return SettingsWriter()->PostTaskAndReplyWithResult(FROM_HERE,
+      base::BindOnce(&WriteWorkspaceSnapshot, std::move(workspace), version), std::move(reply));
 }
 
 }

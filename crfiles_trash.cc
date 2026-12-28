@@ -58,7 +58,7 @@ bool TrashHasItems() {
   }
   return false;
 }
-bool MoveToTrash(const base::FilePath& path) {
+bool MoveToTrash(const base::FilePath& path, bool& tags_failed) {
   ScopedFileCacheMutation mutation({path, TrashRoot()});
   FileOperationLog log("trash", "menu", path.AsUTF8Unsafe(), TrashRoot().AsUTF8Unsafe());
   if (!log.valid()) return false;
@@ -73,7 +73,7 @@ bool MoveToTrash(const base::FilePath& path) {
   if (!base::ImportantFileWriter::WriteFileAtomically(item.AppendASCII("origin"), path.AsUTF8Unsafe())) return false;
   log.SetDestination(files.Append(path.BaseName()).AsUTF8Unsafe());
   if (!base::Move(path, files.Append(path.BaseName()))) return false;
-  RemoveFileTagsUnderPath(path);
+  if (!RelocateFileTags(path, files.Append(path.BaseName()))) tags_failed = true;
   log.Succeed(); return true;
 }
 bool EmptyTrash() {
@@ -93,13 +93,13 @@ bool EmptyTrash() {
     // Never delete the trash root or unrelated files outside its UUID entries.
     if (!base::Uuid::ParseLowercase(entry.BaseName().AsUTF8Unsafe()).is_valid()) { ok = false; continue; }
     if (!base::DeletePathRecursively(entry)) ok = false;
-    else RemoveFileTagsUnderPath(entry);
+    else if (!RemoveFileTagsUnderPath(entry)) ok = false;
   }
   ok &= entries.GetError() == base::File::FILE_OK;
   if (ok) log.Succeed();
   return ok;
 }
-bool RestoreFromTrash(const base::FilePath& path) {
+bool RestoreFromTrash(const base::FilePath& path, base::FilePath& restored, bool& tags_failed) {
   FileOperationLog log("restore", "menu", path.AsUTF8Unsafe(), {});
   if (!log.valid()) return false;
   base::AutoLock lock(TrashLock());
@@ -119,7 +119,8 @@ bool RestoreFromTrash(const base::FilePath& path) {
   base::DeleteFile(item.AppendASCII("origin"));
   base::DeleteFile(path.DirName());
   base::DeleteFile(item);
-  RemoveFileTagsUnderPath(path);
+  restored = destination;
+  if (!RelocateFileTags(path, destination)) tags_failed = true;
   log.Succeed(); return true;
 }
 }

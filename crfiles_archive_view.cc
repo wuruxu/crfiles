@@ -27,7 +27,7 @@ struct ArchiveView::ExportJob {
   std::vector<ArchiveRow> rows;
   std::optional<size_t> anchor_index;
   Files files;
-  gfx::ImageSkia lock_icon;
+  FileIcon lock_icon;
   std::shared_ptr<ArchiveProgress> progress = std::make_shared<ArchiveProgress>();
   base::OnceCallback<void(Files)> ready;
   bool background = true;
@@ -181,7 +181,7 @@ void ArchiveView::ShowPassword() {
     const auto prompt = l10n_util::GetStringUTF16(IDS_CRFILES_ARCHIVE_PASSWORD_REQUIRED);
     password_delegate_->SetTitle(prompt);
     if (!export_job_->lock_icon.isNull()) {
-      password_delegate_->SetIcon(ui::ImageModel::FromImageSkia(export_job_->lock_icon));
+      password_delegate_->SetIcon(export_job_->lock_icon.Model());
       password_delegate_->SetShowIcon(true);
     }
     password_delegate_->set_frame_margins({.contents = gfx::Insets::TLBR(6, 12, 10, 12),

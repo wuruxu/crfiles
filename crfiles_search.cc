@@ -6,6 +6,8 @@
 #include "base/functional/bind.h"
 #include "base/no_destructor.h"
 #include "base/path_service.h"
+#include "base/task/bind_post_task.h"
+#include "mojo/public/cpp/bindings/callback_helpers.h"
 #include "base/process/launch.h"
 #include "base/process/kill.h"
 #include "mojo/public/cpp/platform/platform_channel.h"
@@ -62,5 +64,25 @@ void SearchConnection::Next(uint64_t job, mojom::SearchService::NextCallback cal
   if (service_.is_bound()) service_->Next(job, std::move(callback));
 }
 void SearchConnection::Pause(uint64_t job, bool paused) { if (service_.is_bound()) service_->SetPaused(job, paused); }
+uint64_t SearchConnection::Locations(const mojom::SearchHit& hit, const std::string& query, uint32_t first,
+                                 mojom::SearchService::LocationsCallback callback) {
+  if (!Connect()) { std::move(callback).Run({}); return 0; }
+  auto file = mojom::SearchRoot::New();
+  file->path = hit.path;
+  file->access_bookmark = CreateFileAccessBookmark(base::FilePath::FromUTF8Unsafe(hit.path));
+  const auto request = ++next_job_;
+  service_->Locations(request, std::move(file), hit.size, hit.modified_us, query, first,
+      mojo::WrapCallbackWithDefaultInvokeIfNotRun(std::move(callback), mojom::SearchLocationsPtr()));
+  return request;
+}
+void SearchConnection::ClearIndex(const std::string& root, mojom::SearchService::ClearIndexCallback callback) {
+  if (!Connect()) { std::move(callback).Run(false); return; }
+  // Closing the last search tab must not kill the worker during deletion.
+  auto done = base::BindPostTaskToCurrentDefault(base::BindOnce(
+      [](std::shared_ptr<SearchConnection>, mojom::SearchService::ClearIndexCallback reply, bool ok) {
+        std::move(reply).Run(ok);
+      }, Get(), std::move(callback)));
+  service_->ClearIndex(root, mojo::WrapCallbackWithDefaultInvokeIfNotRun(std::move(done), false));
+}
 void SearchConnection::Cancel(uint64_t job) { jobs_.erase(job); if (service_.is_bound()) service_->Cancel(job); }
 }

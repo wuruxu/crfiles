@@ -31,6 +31,11 @@ std::vector<DialogRecord>& Dialogs() {
   return *dialogs;
 }
 
+base::RepeatingClosureList& DialogChanges() {
+  static base::NoDestructor<base::RepeatingClosureList> callbacks;
+  return *callbacks;
+}
+
 void PruneBubbles() {
   std::erase_if(Bubbles(), [](const auto& widget) {
     // IsClosed() can become true before asynchronous native teardown ends.
@@ -68,6 +73,10 @@ class DialogOwner {
 };
 
 }  // namespace
+
+base::CallbackListSubscription ObserveCrFilesDialogs(base::RepeatingClosure changed) {
+  return DialogChanges().Add(std::move(changed));
+}
 
 bool IsInsideCrFilesBubble(const gfx::Point& screen_point) {
   PruneBubbles();
@@ -127,6 +136,7 @@ std::unique_ptr<views::Widget> CreateCrFilesBubble(
                        views::Widget::ClosedCallback close,
                        views::Widget::ClosedReason reason) {
                       if (widget) std::move(close).Run(reason);
+                      DialogChanges().Notify();
                     }, *lifetime, std::move(close), reason));
           }, lifetime, std::move(close)));
   *lifetime = widget->GetWeakPtr();
@@ -156,9 +166,11 @@ void ShowCrFilesDialog(std::unique_ptr<views::DialogDelegate> delegate,
   widget->MakeCloseSynchronous(base::BindOnce(
       [](std::unique_ptr<DialogOwner> owner, views::Widget::ClosedReason) {
         owner.reset();
+        DialogChanges().Notify();
       },
       std::move(owner)));
   widget->Show();
+  DialogChanges().Notify();
 }
 
 }  // namespace crfiles

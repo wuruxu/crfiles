@@ -1,5 +1,6 @@
 // Copyright 2026 The Chromium Authors
 // Use of this source code is governed by a BSD-style license in LICENSE.
+#include "crFiles/crfiles_icons.h"
 #include "crFiles/crfiles_file_access.h"
 #include "crFiles/single_button_row_layout.h"
 #if BUILDFLAG(IS_MAC)
@@ -513,9 +514,10 @@ END_METADATA
 class StylePreviewButton : public views::LabelButton {
   METADATA_HEADER(StylePreviewButton, views::LabelButton)
  public:
+  enum class Kind { kIcons, kNavigation, kSplit };
   StylePreviewButton(PressedCallback callback, const std::u16string& text,
-                     bool split, int style)
-      : views::LabelButton(std::move(callback), text), split_(split), style_(style) {
+                     Kind kind, int style)
+      : views::LabelButton(std::move(callback), text), kind_(kind), style_(style) {
     SetPreferredSize(gfx::Size(140, 106));
     SetBorder(views::CreateEmptyBorder(gfx::Insets::TLBR(58, 8, 8, 8)));
     SetHorizontalAlignment(gfx::ALIGN_CENTER);
@@ -562,7 +564,23 @@ class StylePreviewButton : public views::LabelButton {
       canvas->DrawRoundRect(gfx::RectF(left, top, wide, high), radius, flags);
     };
     box(x, y, w, h, surface, 5.f);
-    if (!split_) {
+    if (kind_ == Kind::kIcons) {
+      constexpr const gfx::VectorIcon* samples[] = {
+          &vector_icons::kHomeIcon, &vector_icons::kFolderOpenIcon,
+          &vector_icons::kDownloadIcon, &vector_icons::kSearchIcon};
+      const int step = std::min(32, (width() - 20) / 4);
+      const int edge = std::min(23, step - 3);
+      if (edge < 8) return;
+      int left = (width() - 4 * step) / 2 + (step - edge) / 2;
+      for (const auto* glyph : samples) {
+        auto image = FilesIconImage(*glyph, ui::kColorSysOnSurface, edge,
+            static_cast<libcr::IconStyle>(style_)).Rasterize(provider);
+        if (!image.isNull()) canvas->DrawImageInt(image, GetMirroredXWithWidthInView(left, edge), 32 - edge / 2);
+        left += step;
+      }
+      return;
+    }
+    if (kind_ == Kind::kNavigation) {
       // Render the example /tmp/crFiles with the same root disk, current
       // segment colors, separators and raised/connected shapes as the path bar.
       constexpr float kPreviewWidth = 178.f;
@@ -678,7 +696,7 @@ class StylePreviewButton : public views::LabelButton {
             ui::kColorSysStateHoverOnSubtle : ui::kColorSysSurface1, 10));
     SchedulePaint();
   }
-  const bool split_;
+  const Kind kind_;
   const int style_;
   bool selected_ = false;
 };
@@ -771,6 +789,7 @@ class Settings : public views::DialogDelegate, public ui::SelectFileDialog::List
     // before the controls are destroyed, including references in containers.
     pages_.fill(nullptr);
     navigation_.fill(nullptr);
+    icon_styles_.fill(nullptr);
     navigation_styles_.fill(nullptr);
     split_selection_styles_.fill(nullptr);
     checks_.fill(nullptr);
@@ -899,6 +918,21 @@ class Settings : public views::DialogDelegate, public ui::SelectFileDialog::List
         &Settings::WindowsTitlebarStyleChanged, weak_.GetWeakPtr()));
     Label(page.get(), Text(IDS_CRFILES_TITLEBAR_RESTART));
 #endif
+    Label(page.get(), Text(IDS_CRFILES_ICON_STYLE));
+    auto* icons = page->AddChildView(std::make_unique<views::View>());
+    auto* icon_layout = icons->SetLayoutManager(std::make_unique<views::BoxLayout>(
+        views::BoxLayout::Orientation::kHorizontal, gfx::Insets(), 8));
+    constexpr std::array names = {IDS_CRFILES_ICON_STYLE_MINIMAL, IDS_CRFILES_ICON_STYLE_SPECTRUM,
+                                  IDS_CRFILES_ICON_STYLE_CLASSIC};
+    for (size_t i = 0; i < names.size(); ++i) {
+      const auto style = static_cast<libcr::IconStyle>(i);
+      auto* button = icons->AddChildView(std::make_unique<StylePreviewButton>(
+          base::BindRepeating(&Settings::IconStyleChanged, base::Unretained(this), style),
+          Text(names[i]), StylePreviewButton::Kind::kIcons, static_cast<int>(i)));
+      icon_styles_[i] = button;
+      button->SetChecked(GetFilesIconStyle() == style);
+      icon_layout->SetFlexForView(button, 1);
+    }
     Label(page.get(), Text(IDS_CRFILES_NAVIGATION_STYLE));
     constexpr std::array labels = {IDS_CRFILES_NAVIGATION_MINIMAL, IDS_CRFILES_NAVIGATION_UNDERLINE, IDS_CRFILES_NAVIGATION_RAISED, IDS_CRFILES_NAVIGATION_CONNECTED};
     const auto selected = GetNavigationStyle();
@@ -910,7 +944,7 @@ class Settings : public views::DialogDelegate, public ui::SelectFileDialog::List
         const size_t i = row * 2 + column;
         auto* button = group->AddChildView(std::make_unique<StylePreviewButton>(
             base::BindRepeating(&Settings::NavigationStyleChanged, base::Unretained(this),
-                static_cast<NavigationStyle>(i)), Text(labels[i]), false, static_cast<int>(i)));
+                static_cast<NavigationStyle>(i)), Text(labels[i]), StylePreviewButton::Kind::kNavigation, static_cast<int>(i)));
         navigation_styles_[i] = button;
         button->SetChecked(static_cast<NavigationStyle>(i) == selected);
         layout->SetFlexForView(button, 1);
@@ -925,7 +959,7 @@ class Settings : public views::DialogDelegate, public ui::SelectFileDialog::List
     for (size_t i = 0; i < split_labels.size(); ++i) {
       auto* button = group->AddChildView(std::make_unique<StylePreviewButton>(
           base::BindRepeating(&Settings::SplitSelectionStyleChanged, base::Unretained(this),
-              static_cast<SplitSelectionStyle>(i)), Text(split_labels[i]), true, static_cast<int>(i)));
+              static_cast<SplitSelectionStyle>(i)), Text(split_labels[i]), StylePreviewButton::Kind::kSplit, static_cast<int>(i)));
       split_selection_styles_[i] = button;
       button->SetChecked(static_cast<SplitSelectionStyle>(i) == split_style);
       layout->SetFlexForView(button, 1);
@@ -939,6 +973,12 @@ class Settings : public views::DialogDelegate, public ui::SelectFileDialog::List
     for (size_t i = 0; i < split_selection_styles_.size(); ++i)
       split_selection_styles_[i]->SetChecked(static_cast<SplitSelectionStyle>(i) == selected);
     if (saved) ApplyCrFilesViewSettings();
+  }
+  void IconStyleChanged(libcr::IconStyle style) {
+    const bool saved = SetFilesIconStyle(style);
+    error_->SetVisible(!saved);
+    for (size_t i = 0; i < icon_styles_.size(); ++i)
+      icon_styles_[i]->SetChecked(static_cast<libcr::IconStyle>(i) == GetFilesIconStyle());
   }
   void NavigationStyleChanged(NavigationStyle style) {
     const bool saved = SetNavigationStyle(style);
@@ -1031,7 +1071,7 @@ class Settings : public views::DialogDelegate, public ui::SelectFileDialog::List
     quick_interface_refresh_ = interface_header->AddChildView(std::make_unique<views::ImageButton>(
         base::BindRepeating(&Settings::RefreshQuickInterfaces, base::Unretained(this))));
     quick_interface_refresh_->SetImageModel(views::Button::STATE_NORMAL,
-        ui::ImageModel::FromVectorIcon(vector_icons::kRefreshIcon, ui::kColorSysOnSurface, 20));
+        FilesIconImage(vector_icons::kRefreshIcon, ui::kColorSysOnSurface, 20));
     quick_interface_refresh_->SetBorder(views::CreateEmptyBorder(gfx::Insets(8)));
     quick_interface_refresh_->SetTooltipText(Text(IDS_CRFILES_REFRESH));
     quick_interface_refresh_->SetAccessibleName(Text(IDS_CRFILES_REFRESH));
@@ -1220,6 +1260,7 @@ class Settings : public views::DialogDelegate, public ui::SelectFileDialog::List
       if (quick_share) browse = base::BindRepeating(&Settings::BrowseQuickFolder, base::Unretained(this));
 #endif
       auto* button = input->AddChildView(views::ImageButton::CreateIconButton(std::move(browse), vector_icons::kFolderFilledIcon, Text(IDS_CRFILES_RECEIVE_DIRECTORY)));
+      SetFilesButtonIcon(button, vector_icons::kFolderFilledIcon);
 #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
       if (quick_share) quick_folder_ = button;
       else
@@ -1287,9 +1328,9 @@ class Settings : public views::DialogDelegate, public ui::SelectFileDialog::List
       button->SetFocusBehavior(views::View::FocusBehavior::NEVER);
       const bool custom = index == NearbySharing::kAvatarCount;
       button->SetImageModel(views::Button::STATE_NORMAL, custom ?
-          ui::ImageModel::FromVectorIcon(vector_icons::kAdd2Icon, ui::kColorSysOnSurface, 48) : AvatarImage(index, 48));
+          FilesIconImage(vector_icons::kAdd2Icon, ui::kColorSysOnSurface, 48) : AvatarImage(index, 48));
       if (custom) for (auto state : {views::Button::STATE_HOVERED, views::Button::STATE_PRESSED})
-        button->SetImageModel(state, ui::ImageModel::FromVectorIcon(vector_icons::kAdd2Icon, ui::kColorSysPrimary, 48));
+        button->SetImageModel(state, FilesIconImage(vector_icons::kAdd2Icon, ui::kColorSysPrimary, 48));
       button->SetAccessibleName(custom ? Text(IDS_CRFILES_AVATAR) : Text(IDS_CRFILES_AVATAR) + u" " + base::NumberToString16(index + 1));
       button->SetTooltipText(Text(IDS_CRFILES_AVATAR));
     }
@@ -1490,6 +1531,7 @@ class Settings : public views::DialogDelegate, public ui::SelectFileDialog::List
 #endif
   std::array<raw_ptr<views::View>, kPageCount> pages_ = {};
   std::array<raw_ptr<NavigationButton>, kPageCount> navigation_ = {};
+  std::array<raw_ptr<StylePreviewButton>, 3> icon_styles_ = {};
   std::array<raw_ptr<StylePreviewButton>, 4> navigation_styles_ = {};
   std::array<raw_ptr<StylePreviewButton>, 3> split_selection_styles_ = {};
   std::array<raw_ptr<views::Checkbox>, 6> checks_ = {};

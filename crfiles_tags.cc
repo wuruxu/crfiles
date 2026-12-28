@@ -86,6 +86,7 @@ TagsSnapshot ReadFileTags() {
   TagsSnapshot result;
   auto* db = DB();
   if (!db) return result;
+  const auto trash = TrashRoot();
   Query tags(db, "SELECT id,name FROM tags ORDER BY name_key,id");
   int state;
   while ((state = tags.Step()) == SQLITE_ROW) {
@@ -93,8 +94,10 @@ TagsSnapshot ReadFileTags() {
     Query paths(db, "SELECT path FROM paths WHERE tag_id=? ORDER BY path");
     paths.Id(1, tag.id);
     int path_state;
-    while ((path_state = paths.Step()) == SQLITE_ROW)
-      tag.paths.push_back(base::FilePath::FromUTF8Unsafe(paths.String(0)));
+    while ((path_state = paths.Step()) == SQLITE_ROW) {
+      auto path = base::FilePath::FromUTF8Unsafe(paths.String(0));
+      if (trash.empty() || !trash.IsParent(path)) tag.paths.push_back(std::move(path));
+    }
     if (path_state != SQLITE_DONE) return {};
     result.tags.push_back(std::move(tag));
   }
@@ -154,30 +157,45 @@ TagWriteResult EditFileTags(std::vector<base::FilePath> paths,
   Exec(db, "ROLLBACK");
   return result == TagWriteResult::kOk ? TagWriteResult::kError : result;
 }
-void RemoveFileTagsUnderPath(const base::FilePath& original) {
-  const auto root = Key(original);
-  if (!root.IsAbsolute() || root.ReferencesParent()) return;
+namespace {
+// Use the binary path index for an exact match and the range starting with
+// root + separator. '%' and '_' are literal filename characters, not patterns.
+bool RewriteTags(sqlite3* db, const base::FilePath& root, const base::FilePath& target) {
+  const auto prefix = root.AsEndingWithSeparator().AsUTF8Unsafe();
+  auto limit = prefix;
+  ++limit.back();
+  Query query(db, target.empty() ?
+      "DELETE FROM paths WHERE path=?1 OR (path>=?2 AND path<?3)" :
+      "UPDATE paths SET path=?4 || substr(CAST(path AS BLOB), length(CAST(?1 AS BLOB))+1) "
+      "WHERE path=?1 OR (path>=?2 AND path<?3)");
+  return query.Text(1, root.AsUTF8Unsafe()) && query.Text(2, prefix) && query.Text(3, limit) &&
+      (target.empty() || query.Text(4, target.AsUTF8Unsafe())) && query.Step() == SQLITE_DONE;
+}
+}
+bool RelocateFileTags(const base::FilePath& source, const base::FilePath& destination) {
+  const auto root = Key(source);
+  const auto target = Key(destination);
+  if (!root.IsAbsolute() || root.ReferencesParent() || root == root.DirName()) return false;
+  if (root == target) return true;
+  if (!target.empty() && (!target.IsAbsolute() || target.ReferencesParent() ||
+      root.IsParent(target) || target.IsParent(root))) return false;
   base::AutoLock lock(TagsLock());
   auto* db = DB();
-  if (!Exec(db, "BEGIN IMMEDIATE")) { LOG(ERROR) << "Cannot clean file tags"; return; }
-  std::vector<std::string> remove;
-  bool ok = true;
-  {
-    Query paths(db, "SELECT DISTINCT path FROM paths");
-    int state;
-    while ((state = paths.Step()) == SQLITE_ROW) {
-      const auto key = paths.String(0);
-      const auto path = base::FilePath::FromUTF8Unsafe(key);
-      if (root == path || root.IsParent(path)) remove.push_back(key);
-    }
-    ok = state == SQLITE_DONE;
+  if (!Exec(db, "BEGIN IMMEDIATE")) return false;
+  // The destination did not exist before publication. Discard stale bindings
+  // there so an unrelated old file cannot add tags beyond the per-file limit.
+  const auto before = sqlite3_total_changes64(db);
+  if ((target.empty() || RewriteTags(db, target, {})) && RewriteTags(db, root, target) &&
+      Exec(db, "COMMIT")) {
+    if (sqlite3_total_changes64(db) != before) ++version;
+    return true;
   }
-  for (const auto& path : remove) {
-    Query query(db, "DELETE FROM paths WHERE path=?");
-    if (!query.Text(1, path) || query.Step() != SQLITE_DONE) ok = false;
-  }
-  if (ok && Exec(db, "COMMIT")) { if (!remove.empty()) ++version; return; }
-  Exec(db, "ROLLBACK"); LOG(ERROR) << "Cannot clean file tags";
+  Exec(db, "ROLLBACK");
+  LOG(ERROR) << "Cannot update file tags";
+  return false;
+}
+bool RemoveFileTagsUnderPath(const base::FilePath& path) {
+  return RelocateFileTags(path, {});
 }
 TagSize CalculateTagSize(std::vector<base::FilePath> paths,
                          const std::shared_ptr<std::atomic_bool>& canceled) {

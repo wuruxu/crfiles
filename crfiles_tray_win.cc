@@ -15,8 +15,8 @@
 #include "base/strings/string_util.h"
 #include "base/strings/string_util_win.h"
 #include "base/task/single_thread_task_runner.h"
+#include "crFiles/crfiles_app_icon_win.h"
 #include "crFiles/grit/crfiles_strings.h"
-#include "crFiles/resources/win/crfiles_resource.h"
 #include "ui/base/l10n/l10n_util.h"
 #include "ui/display/win/screen_win.h"
 
@@ -47,13 +47,7 @@ class CrFilesTrayWin : public CrFilesTray {
     if (!window_) {
       return;
     }
-    icon_ = static_cast<HICON>(LoadImageW(
-        window_class.hInstance, MAKEINTRESOURCEW(IDI_CRFILES_APP_ICON),
-        IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
-        GetSystemMetrics(SM_CYSMICON), 0));
-    if (icon_) {
-      AddIcon();
-    }
+    AddIcon();
   }
   ~CrFilesTrayWin() override {
     if (menu_open_) {
@@ -65,22 +59,14 @@ class CrFilesTrayWin : public CrFilesTray {
       Shell_NotifyIconW(NIM_DELETE, &data);
       DestroyWindow(window_);
     }
-    if (icon_) {
-      DestroyIcon(icon_);
-    }
   }
   bool IsAvailable() const override { return installed_; }
   std::optional<gfx::Rect> GetIconBounds() const override {
     if (!installed_) {
       return std::nullopt;
     }
-    NOTIFYICONIDENTIFIER identifier = {};
-    identifier.cbSize = sizeof(identifier);
-    identifier.hWnd = window_;
-    identifier.uID = 1;
     RECT rect = {};
-    if (FAILED(Shell_NotifyIconGetRect(&identifier, &rect)) ||
-        rect.right <= rect.left || rect.bottom <= rect.top) {
+    if (!GetTrayRect(&rect)) {
       return std::nullopt;
     }
     return display::win::GetScreenWin()->ScreenToDIPRect(
@@ -89,6 +75,26 @@ class CrFilesTrayWin : public CrFilesTray {
   }
 
  private:
+  bool GetTrayRect(RECT* rect) const {
+    NOTIFYICONIDENTIFIER identifier = {};
+    identifier.cbSize = sizeof(identifier);
+    identifier.hWnd = window_;
+    identifier.uID = 1;
+    return SUCCEEDED(Shell_NotifyIconGetRect(&identifier, rect)) &&
+           rect->right > rect->left && rect->bottom > rect->top;
+  }
+  void RefreshIcon() {
+    if (!installed_) return;
+    RECT rect = {};
+    if (!GetTrayRect(&rect)) return;
+    HICON icon = GetCrFilesWindowsIcon(WindowsIconSize::kSmall,
+        MonitorFromRect(&rect, MONITOR_DEFAULTTOPRIMARY));
+    if (!icon || icon == icon_) return;
+    auto data = IconData();
+    data.uFlags = NIF_ICON;
+    data.hIcon = icon;
+    if (Shell_NotifyIconW(NIM_MODIFY, &data)) icon_ = icon;
+  }
   NOTIFYICONDATAW IconData() const {
     NOTIFYICONDATAW data = {};
     data.cbSize = sizeof(data);
@@ -101,12 +107,15 @@ class CrFilesTrayWin : public CrFilesTray {
     return data;
   }
   void AddIcon() {
+    icon_ = GetCrFilesWindowsIcon(WindowsIconSize::kSmall);
+    if (!icon_) return;
     auto data = IconData();
     installed_ = Shell_NotifyIconW(NIM_ADD, &data) != FALSE;
     if (installed_) {
       data.uVersion = NOTIFYICON_VERSION_4;
       Shell_NotifyIconW(NIM_SETVERSION, &data);
       KillTimer(window_, 1);
+      RefreshIcon();
     } else {
       SetTimer(window_, 1, 1000, nullptr);
     }
@@ -187,6 +196,10 @@ class CrFilesTrayWin : public CrFilesTray {
         self->AddIcon();
         return 0;
       }
+      if (message == WM_DISPLAYCHANGE || message == WM_DPICHANGED ||
+          message == WM_SETTINGCHANGE) {
+        self->RefreshIcon();
+      }
       if (message == WM_TIMER && wparam == 1) {
         self->AddIcon();
         return 0;
@@ -205,7 +218,7 @@ class CrFilesTrayWin : public CrFilesTray {
     return DefWindowProcW(window, message, wparam, lparam);
   }
   HWND window_ = nullptr;
-  HICON icon_ = nullptr;
+  HICON icon_ = nullptr;  // Borrowed from the shared application icon cache.
   UINT taskbar_created_ = 0;
   bool installed_ = false;
   bool menu_open_ = false;

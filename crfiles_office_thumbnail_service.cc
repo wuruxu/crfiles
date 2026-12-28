@@ -10,6 +10,7 @@
 #include "mojo/public/cpp/bindings/receiver.h"
 #include "mojo/public/cpp/platform/platform_channel.h"
 #include "mojo/public/cpp/system/invitation.h"
+#include "mojo/public/cpp/system/message_pipe.h"
 
 namespace crfiles {
 namespace {
@@ -21,11 +22,12 @@ mojom::OfficeBitmapPtr Share(const SkBitmap& bitmap, int edge) {
   return mojom::OfficeBitmap::New(bitmap.width(),bitmap.height(),std::move(shared.region));
 }
 
-// The client sends one request at a time and retires this helper on
-// cancellation or timeout. No decoder work runs in the browser process.
+// The client sends one request at a time and retires this helper only if
+// cooperative cancellation fails or the hard deadline expires.
 class OfficePreviewService final : public mojom::OfficePreview {
  public:
-  void Render(base::File file, mojom::DocumentKind kind, uint32_t edge, RenderCallback callback) override {
+  void Render(base::File file, mojom::DocumentKind kind, uint32_t edge,
+              mojo::ScopedMessagePipeHandle cancellation, RenderCallback callback) override {
     if (!file.IsValid() || !edge || edge>croffice::preview::kMaxEdge) {
       std::move(callback).Run(mojom::PreviewStatus::kUnavailable,nullptr);
       return;
@@ -35,11 +37,14 @@ class OfficePreviewService final : public mojom::OfficePreview {
     const auto format = kind==mojom::DocumentKind::kMarkdown ? Format::kMarkdown : Format::kOoxml;
     using croffice::preview::Mode;
     const auto mode = size<=croffice::preview::kThumbnailEdge ? Mode::kPreferEmbedded : Mode::kPreferFirstPage;
-    auto result = croffice::preview::RenderPreview(file,format,{size,size},mode);
+    auto cancelled=[&] { return !cancellation.is_valid() || cancellation->QuerySignalsState().peer_closed(); };
+    auto result = croffice::preview::RenderPreview(file,format,{size,size},mode,cancelled);
     using croffice::preview::Quality;
     using mojom::PreviewStatus;
-    if (result.bitmap.drawsNothing()) {
-      std::move(callback).Run(PreviewStatus::kUnavailable,nullptr);
+    if (result.bitmap.drawsNothing() || cancelled()) {
+      using croffice::preview::Failure;
+      const bool retry=result.failure==Failure::kTimeout || result.failure==Failure::kCancelled;
+      std::move(callback).Run(retry ? PreviewStatus::kRetry : PreviewStatus::kUnavailable,nullptr);
       return;
     }
     auto shared = Share(result.bitmap,size);
