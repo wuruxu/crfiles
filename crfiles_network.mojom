@@ -6,7 +6,7 @@ import "mojo/public/mojom/base/time.mojom";
 enum RemoteError { kOk, kFailed, kAccessDenied, kInvalidAddress, kTooLarge, kLocalFile, kAlreadyExists, kCertificate, kForbidden, kConflict, kLocked, kUnsupported, kReadOnly, kNotFound, kShareNotFound, kNoSpace, kOffline, kTimeout };
 enum RemoteMutation { kCreateDirectory, kRename, kDeleteFile, kDeleteDirectory, kEnsureDirectory };
 enum RemoteWriteAccess { kUnknown, kWritable, kReadOnly };
-struct RemoteServer { string name; string address; uint16 port; string url; string user; };
+struct RemoteServer { string name; string address; uint16 port; string url; string user; string device_kind; };
 struct RemoteCapabilities {
   bool can_put;
   bool can_mkdir;

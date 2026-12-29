@@ -3,6 +3,7 @@
 #ifndef CRFILES_THEME_H_
 #define CRFILES_THEME_H_
 #include <string>
+#include <vector>
 #include <array>
 #include "base/values.h"
 #include "base/functional/callback_forward.h"
@@ -43,7 +44,10 @@ bool SetWindowsTitlebarStyleEnabled(bool enabled);
 bool UsesContentIndex(const std::string& root);
 bool SetContentIndex(const std::string& root, bool enabled);
 base::DictValue SavedNetworkLocations();
-bool EditNetworkLocation(const std::string& previous, const std::string& url, const std::string& name);
+bool EditNetworkLocation(const std::string& previous, const std::string& url, const std::string& name,
+                         const std::string& device_kind);
+bool SetNetworkLocationPinned(const std::string& url, bool pinned);
+bool SaveNetworkLocationOrder(const std::vector<std::string>& urls);
 bool SaveNetworkLocation(const std::string& url, const std::string& user, const std::string& domain, bool save);
 bool GetSmbEnabledPreference();
 bool SetSmbEnabledPreference(bool enabled);

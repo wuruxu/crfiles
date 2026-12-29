@@ -23,7 +23,8 @@ class RemoteConnectionBubble {
  public:
   using Submit = base::RepeatingCallback<void(RemoteCredentials, RemoteLoginPreferences)>;
   static std::unique_ptr<RemoteConnectionBubble> Show(views::View* anchor, const RemoteLocation& location,
-      const std::u16string& name, const std::string& suggested_user, Submit submit, base::OnceClosure dismissed);
+      const std::u16string& name, const std::string& suggested_user, bool prefill,
+      Submit submit, base::OnceClosure dismissed);
 
   virtual ~RemoteConnectionBubble() = default;
   virtual bool IsOpen() const = 0;

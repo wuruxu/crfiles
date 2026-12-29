@@ -318,17 +318,22 @@ class Browser : public net::MDnsListener::Delegate {
         peer.host = Canonical(data->target());
         peer.port = data->port();
         if (!peer.port || !peer.host.ends_with(".local") || peer.host.size() > 253) continue;
-        if (dav) {
-          peer.dav_path = "/";
-          for (const auto* record : Read(net::dns_protocol::kTypeTXT, peer.instance)) {
-            for (const auto& field : record->rdata<net::TxtRecordRdata>()->texts()) {
-              if (field.starts_with("path=/") && libcr::webdav::DecodePath(field.substr(5)))
-                peer.dav_path = field.substr(5);
-              if (field.starts_with("u=") && libcr::webdav::ValidSegment(field.substr(2)))
-                peer.user = field.substr(2);
-            }
+        if (dav) peer.dav_path = "/";
+        for (const auto* record : Read(net::dns_protocol::kTypeTXT, peer.instance)) {
+          for (const auto& field : record->rdata<net::TxtRecordRdata>()->texts()) {
+            if (dav && field.starts_with("path=/") && libcr::webdav::DecodePath(field.substr(5)))
+              peer.dav_path = field.substr(5);
+            if (dav && field.starts_with("u=") && libcr::webdav::ValidSegment(field.substr(2)))
+              peer.user = field.substr(2);
+            // Presentation hints only. Never infer platform from an alias or
+            // use the advertised device type as proof of identity.
+            const auto hint = base::ToLowerASCII(field);
+            if (peer.device_kind == "nas") continue;
+            if (hint == "os=windows") peer.device_kind = "windows";
+            if (hint == "os=linux") peer.device_kind = "linux";
+            if (hint == "os=macos" || hint == "os=darwin") peer.device_kind = "mac";
+            if (hint == "type=nas" || hint == "device=nas") peer.device_kind = "nas";
           }
-          peer.name += " · WebDAV";
         }
         const auto addresses = Read(net::dns_protocol::kTypeA, peer.host);
         // Only show local WebDAV targets matching crShare's per-interface

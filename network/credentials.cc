@@ -30,13 +30,17 @@ enum class Action { kRead, kSave, kDelete };
 // dlsym call sites for lookup, storage and deletion inside this function.
 DISABLE_CFI_DLSYM
 #endif
-bool Access(Action action, const std::string& endpoint, std::string& data) {
+bool Access(Action action, const std::string& endpoint, std::string& data, bool* missing = nullptr) {
+  if (action == Action::kRead && !missing) return false;
 #if BUILDFLAG(IS_WIN)
   auto key = base::UTF8ToWide("crFiles/" + endpoint);
   if (action == Action::kDelete) return CredDeleteW(key.c_str(), CRED_TYPE_GENERIC, 0) != FALSE;
   if (action == Action::kRead) {
     PCREDENTIALW item = nullptr;
-    if (!CredReadW(key.c_str(), CRED_TYPE_GENERIC, 0, &item)) return false;
+    if (!CredReadW(key.c_str(), CRED_TYPE_GENERIC, 0, &item)) {
+      *missing = GetLastError() == ERROR_NOT_FOUND;
+      return false;
+    }
     if (item->CredentialBlobSize)
       data.assign(reinterpret_cast<const char*>(item->CredentialBlob), item->CredentialBlobSize);
     CredFree(item);
@@ -62,8 +66,9 @@ bool Access(Action action, const std::string& endpoint, std::string& data) {
   if (action == Action::kRead) {
     CFDictionarySetValue(query.get(), kSecReturnData, kCFBooleanTrue);
     ScopedCFTypeRef<CFTypeRef> result;
-    if (SecItemCopyMatching(query.get(), result.InitializeInto()) != errSecSuccess ||
-        !result || CFGetTypeID(result.get()) != CFDataGetTypeID()) return false;
+    const auto status = SecItemCopyMatching(query.get(), result.InitializeInto());
+    *missing = status == errSecItemNotFound;
+    if (status != errSecSuccess || !result || CFGetTypeID(result.get()) != CFDataGetTypeID()) return false;
     auto bytes = static_cast<CFDataRef>(result.get());
     if (!CFDataGetLength(bytes)) return false;
     data.assign(reinterpret_cast<const char*>(CFDataGetBytePtr(bytes)), CFDataGetLength(bytes));
@@ -93,10 +98,17 @@ bool Access(Action action, const std::string& endpoint, std::string& data) {
   if (!schema) return false;
   bool success = false;
   if (action == Action::kRead) {
-    if (auto* password = read(schema, nullptr, nullptr, "url", endpoint.c_str(), nullptr)) {
-      data = password;
-      dispose(password);
-      success = true;
+    auto free_error = reinterpret_cast<decltype(&g_error_free)>(dlsym(library, "g_error_free"));
+    if (free_error) {
+      GError* error = nullptr;
+      if (auto* password = read(schema, nullptr, &error, "url", endpoint.c_str(), nullptr)) {
+        data = password;
+        dispose(password);
+        success = true;
+      } else {
+        *missing = !error;
+      }
+      if (error) free_error(error);
     }
   } else if (action == Action::kSave) {
     success = save(schema, nullptr, endpoint.starts_with("smb://") ? "crFiles SMB" : "crFiles WebDAV", data.c_str(), nullptr, nullptr, "url", endpoint.c_str(), nullptr);
@@ -115,16 +127,17 @@ base::SequencedTaskRunner& Vault() {
   return **runner;
 }
 }
-void ReadLogin(std::string endpoint, base::OnceCallback<void(std::optional<Login>)> done) {
-  Vault().PostTaskAndReplyWithResult(FROM_HERE, base::BindOnce([](std::string key) -> std::optional<Login> {
+void ReadLogin(std::string endpoint, base::OnceCallback<void(Lookup)> done) {
+  Vault().PostTaskAndReplyWithResult(FROM_HERE, base::BindOnce([](std::string key) -> Lookup {
     std::string data;
-    if (!Access(Action::kRead, key, data)) return {};
+    bool missing = false;
+    if (!Access(Action::kRead, key, data, &missing)) return {std::nullopt, missing};
     auto separator = data.find('\n');
     if (separator == data.npos) return {};
-    if (!key.starts_with("smb://")) return Login{data.substr(0, separator), data.substr(separator + 1), {}};
+    if (!key.starts_with("smb://")) return {Login{data.substr(0, separator), data.substr(separator + 1), {}}};
     const auto end = data.find('\n', separator + 1);
     if (end == data.npos) return {};
-    return Login{data.substr(0, separator), data.substr(end + 1), data.substr(separator + 1, end - separator - 1)};
+    return {Login{data.substr(0, separator), data.substr(end + 1), data.substr(separator + 1, end - separator - 1)}};
   }, std::move(endpoint)), std::move(done));
 }
 void SaveLogin(std::string endpoint, std::optional<Login> login, base::OnceCallback<void(bool)> done) {

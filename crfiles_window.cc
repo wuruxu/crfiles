@@ -19,6 +19,8 @@
 #include "ui/views/controls/prefix_selector.h"
 #include "ui/base/ime/input_method.h"
 #include "crFiles/crfiles_network.h"
+#include "crFiles/network/device_catalog.h"
+#include "ui/views/vector_icons.h"
 #include "crFiles/crfiles_network_share.h"
 #include "crFiles/crfiles_network_transfer.h"
 #include "crFiles/crfiles_context_actions.h"
@@ -105,6 +107,11 @@
 #include "crFiles/crfiles_app_icon.h"
 #include "crFiles/crfiles_file_icons.h"
 #include "crFiles/crfiles_tab_preview.h"
+#include "crFiles/workspace/pane_drag_controller.h"
+#include "crFiles/workspace/pane_grip.h"
+#include "crFiles/workspace/pane_footer_view.h"
+#include "crFiles/workspace/pane_layout_model.h"
+#include "crFiles/workspace/pane_split_view.h"
 #include "crFiles/crfiles_image_preview.h"
 #include "crFiles/browser/thumbnail_scheduler.h"
 #include "crFiles/crfiles_image_viewer.h"
@@ -175,6 +182,7 @@
 #include "ui/native_theme/native_theme.h"
 #include "ui/events/event_handler.h"
 #include "ui/compositor/layer.h"
+#include "ui/compositor/layer_animation_element.h"
 #include "ui/compositor/layer_animator.h"
 #include "ui/compositor/scoped_layer_animation_settings.h"
 #include "ui/gfx/animation/tween.h"
@@ -264,7 +272,6 @@ class NavigationBackground : public views::Background {
   }
 };
 
-constexpr gfx::Size kFolderActionsSize(280, 26);
 
 // Match the pane surface so the toolbar reads as part of the folder view.
 class FooterBackground : public views::Background {
@@ -2476,47 +2483,6 @@ class SidebarViewport : public views::View {
 BEGIN_METADATA(SidebarViewport)
 END_METADATA
 // Enlarge input targeting without changing the visible divider or pane sizes.
-class ResizeGripTargeter : public views::ViewTargeterDelegate {
- public:
-  ResizeGripTargeter(views::View* grip, bool vertical, base::RepeatingCallback<bool()> dragging)
-      : grip_(grip), vertical_(vertical), dragging_(std::move(dragging)) {}
-  views::View* TargetForRect(views::View* root, const gfx::Rect& rect) override {
-    auto* grip = grip_.view();
-    if (grip && root == grip->parent() && grip->GetVisible() && grip->GetEnabled()) {
-      auto bounds = grip->GetMirroredBounds();
-      bounds.Inset(vertical_ ? gfx::Insets::VH(-4, 0) : gfx::Insets::VH(0, -4));
-      if (dragging_.Run() || bounds.Intersects(rect)) return grip;
-    }
-    return views::ViewTargeterDelegate::TargetForRect(root, rect);
-  }
- private:
-  views::ViewTracker grip_;
-  bool vertical_;
-  base::RepeatingCallback<bool()> dragging_;
-};
-void RestoreCursorAfterResize(views::View* grip) {
-  auto* widget = grip->GetWidget();
-  if (!widget || widget->IsClosed()) return;
-  auto* root = widget->GetRootView();
-  auto point = display::Screen::Get()->GetCursorScreenPoint();
-  views::View::ConvertPointFromScreen(root, &point);
-  ui::Cursor cursor(ui::mojom::CursorType::kPointer);
-  if (root->HitTestPoint(point)) {
-    if (auto* target = root->GetEventHandlerForPoint(point)) {
-      auto local = point;
-      views::View::ConvertPointToTarget(root, target, &local);
-      ui::MouseEvent event(ui::EventType::kMouseMoved, local, point, base::TimeTicks::Now(), 0, 0);
-      cursor = target->GetCursor(event);
-      if (cursor.type() == ui::mojom::CursorType::kNull)
-        cursor = ui::Cursor(ui::mojom::CursorType::kPointer);
-    }
-  }
-  widget->SetCursor(cursor);
-}
-int SnapResizePosition(int position, int target, bool& snapped) {
-  snapped = std::abs(position - target) <= (snapped ? 16 : 8);
-  return snapped ? target : position;
-}
 constexpr int kPaneOuterInset = 4;
 class SidebarResizeGrip : public views::ResizeArea {
   METADATA_HEADER(SidebarResizeGrip, views::ResizeArea)
@@ -2571,58 +2537,6 @@ class SidebarResizeGrip : public views::ResizeArea {
 };
 BEGIN_METADATA(SidebarResizeGrip)
 END_METADATA
-class ColumnResizeGrip : public views::ResizeArea {
-  METADATA_HEADER(ColumnResizeGrip, views::ResizeArea)
- public:
-  explicit ColumnResizeGrip(views::ResizeAreaDelegate* delegate) : views::ResizeArea(delegate) {}
-  void SetAutoFit(base::RepeatingClosure fit) { fit_ = std::move(fit); }
-  bool IsDragging() const { return pressed_; }
-  void OnMouseEntered(const ui::MouseEvent&) override { hovered_ = true; SchedulePaint(); }
-  void OnMouseExited(const ui::MouseEvent&) override { hovered_ = false; SchedulePaint(); }
-  bool OnMousePressed(const ui::MouseEvent& event) override {
-    if (fit_ && event.IsOnlyLeftMouseButton() && event.GetClickCount() == 2) {
-      fit_.Run();
-      return false;
-    }
-    pressed_ = views::ResizeArea::OnMousePressed(event);
-    SchedulePaint();
-    return pressed_;
-  }
-  bool OnMouseDragged(const ui::MouseEvent& event) override {
-    const bool handled = views::ResizeArea::OnMouseDragged(event);
-    if (handled && GetWidget()) GetWidget()->SetCursor(GetCursor(event));
-    return handled;
-  }
-  void OnMouseReleased(const ui::MouseEvent& event) override {
-    pressed_ = false;
-    views::ResizeArea::OnMouseReleased(event);
-    SchedulePaint();
-    RestoreCursorAfterResize(this);
-  }
-  void OnMouseCaptureLost() override {
-    pressed_ = false;
-    views::ResizeArea::OnMouseCaptureLost();
-    SchedulePaint();
-    RestoreCursorAfterResize(this);
-  }
-  void OnPaintBackground(gfx::Canvas* canvas) override {
-    // Keep an eight-DIP drag target, but match the thin sidebar divider.
-    canvas->FillRect(gfx::Rect(std::max(0, width() - 2), 0, 2, height()), GripColor());
-  }
-
- protected:
-  SkColor GripColor() const {
-    return GetColorProvider()->GetColor(
-        (hovered_ || pressed_) ? ui::kColorSysPrimary : ui::kColorSysDivider);
-  }
-
- private:
-  base::RepeatingClosure fit_;
-  bool hovered_ = false;
-  bool pressed_ = false;
-};
-BEGIN_METADATA(ColumnResizeGrip)
-END_METADATA
 class ColumnSortButton : public views::LabelButton {
   METADATA_HEADER(ColumnSortButton, views::LabelButton)
  public:
@@ -2664,10 +2578,10 @@ class ColumnHeader : public views::View, public views::ResizeAreaDelegate {
                base::RepeatingCallback<void(int)> resize)
       : resize_(std::move(resize)) {
     AddChildView(std::make_unique<ColumnSortButton>(std::move(sort), title, ascending));
-    auto* grip = AddChildView(std::make_unique<ColumnResizeGrip>(this));
+    auto* grip = AddChildView(CreateColumnGrip(this,
+        base::BindRepeating(&ColumnHeader::Fit, base::Unretained(this))));
     grip->SetPreferredSize(gfx::Size(8, 0));
     grip->SetAccessibleName(title);
-    grip->SetAutoFit(base::BindRepeating(&ColumnHeader::Fit, base::Unretained(this)));
   }
   void Fit() {
     const auto index = parent()->GetIndexOf(this);
@@ -3121,189 +3035,6 @@ class ViewOptions : public views::View, public views::SliderListener {
 BEGIN_METADATA(ViewOptions)
 END_METADATA
 
-class SplitResizeGrip : public ColumnResizeGrip {
-  METADATA_HEADER(SplitResizeGrip, ColumnResizeGrip)
- public:
-  SplitResizeGrip(views::ResizeAreaDelegate* delegate, bool vertical)
-      : ColumnResizeGrip(delegate), vertical_(vertical) {
-    set_axis(vertical ? Axis::kVertical : Axis::kHorizontal);
-  }
-  void OnPaintBackground(gfx::Canvas* canvas) override {
-    const auto line = vertical_
-        ? gfx::Rect(0, (height() - 2) / 2, width(), 2)
-        : gfx::Rect((width() - 2) / 2, 0, 2, height());
-    canvas->FillRect(line, GripColor());
-  }
- private:
-  const bool vertical_;
-};
-BEGIN_METADATA(SplitResizeGrip)
-END_METADATA
-
-constexpr int kSplitResizeWidth = 2;
-constexpr double kNewPaneRatio = 0.382;
-
-double InitialSplitRatio(bool new_first) {
-  return new_first ? kNewPaneRatio : 1.0 - kNewPaneRatio;
-}
-
-int SplitMinimumExtent(int available, bool vertical) {
-  return std::min(vertical ? 100 : 180, available / 2);
-}
-
-int SplitFirstExtent(int available, bool vertical, double ratio) {
-  const int minimum = SplitMinimumExtent(available, vertical);
-  return std::clamp(static_cast<int>(std::lround(available * ratio)), minimum, available - minimum);
-}
-
-gfx::Rect SplitAxisBounds(gfx::Size size, bool vertical, int start, int extent) {
-  return vertical ? gfx::Rect(0, start, size.width(), extent) : gfx::Rect(start, 0, extent, size.height());
-}
-
-struct SplitBounds {
-  gfx::Rect first, second;
-};
-
-SplitBounds CalculateSplitBounds(gfx::Size size, bool vertical, double ratio) {
-  const int available = std::max(0, (vertical ? size.height() : size.width()) - kSplitResizeWidth);
-  const int first = SplitFirstExtent(available, vertical, ratio);
-  return {SplitAxisBounds(size, vertical, 0, first),
-          SplitAxisBounds(size, vertical, first + kSplitResizeWidth, available - first)};
-}
-
-// A binary split retains its children while the divider moves.
-class PaneSplit : public views::View, public views::ResizeAreaDelegate, public views::AnimationDelegateViews {
-  METADATA_HEADER(PaneSplit, views::View)
- public:
-  PaneSplit(bool vertical, std::unique_ptr<views::View> first, std::unique_ptr<views::View> second)
-      : views::AnimationDelegateViews(this), vertical_(vertical) {
-    first_ = AddChildView(std::move(first)); second_ = AddChildView(std::move(second));
-    divider_ = AddChildView(std::make_unique<SplitResizeGrip>(this, vertical));
-    divider_->SetAccessibleName(Text(IDS_CRFILES_RESIZE_SPLIT));
-    SetEventTargeter(std::make_unique<views::ViewTargeter>(std::make_unique<ResizeGripTargeter>(
-        divider_, vertical_, base::BindRepeating(&ColumnResizeGrip::IsDragging,
-            base::Unretained(static_cast<SplitResizeGrip*>(divider_.get()))))));
-  }
-  bool vertical() const { return vertical_; }
-  double ratio() const { return ratio_; }
-  void SetRatio(double value) { ratio_ = std::clamp(value, 0.1, 0.9); }
-  views::View* first() const { return first_; }
-  views::View* second() const { return second_; }
-  void SetChangedCallback(base::RepeatingClosure callback) { changed_ = std::move(callback); }
-  void SetResizeCallback(base::RepeatingCallback<void(bool)> callback) { resizing_ = std::move(callback); }
-  views::View* Sibling(views::View* child) { return child == first_ ? second_.get() : first_.get(); }
-  void PrepareOpening(bool new_first, std::optional<gfx::Rect> preview_bounds) {
-    SetRatio(InitialSplitRatio(new_first));
-    opening_from_ = preview_bounds;
-    if (gfx::Animation::ShouldRenderRichAnimation() && !gfx::Animation::PrefersReducedMotion())
-      opening_pane_ = new_first ? first_ : second_;
-  }
-  void FinishOpening() {
-    if (opening_.is_animating()) opening_.End();
-    opening_pane_ = nullptr;
-  }
-  void Replace(views::View* old, views::View* replacement) {
-    if (opening_pane_ == old) opening_pane_ = replacement;
-    if (first_ == old) first_ = replacement; else second_ = replacement;
-  }
-  void OnResize(int amount, bool done) override {
-    const int available = std::max(1, (vertical_ ? height() : width()) - kSplitResizeWidth);
-    if (!drag_start_) {
-      drag_start_ = vertical_ ? divider_->y() : divider_->x();
-      FinishOpening();
-      if (resizing_) resizing_.Run(true);
-    }
-    const int minimum = SplitMinimumExtent(available, vertical_);
-    const int position = std::clamp(*drag_start_ + amount, minimum, available - minimum);
-    const int snapped_position = SnapResizePosition(position, available / 2, snapped_);
-    pending_ratio_ = static_cast<double>(snapped_position) / available;
-    if (done) {
-      resize_timer_.Stop();
-      FlushResize();
-      drag_start_.reset();
-      snapped_ = false;
-      if (resizing_) resizing_.Run(false);
-      if (changed_) changed_.Run();
-    } else if (!resize_timer_.IsRunning()) {
-      resize_timer_.Start(FROM_HERE, base::Milliseconds(16), this, &PaneSplit::FlushResize);
-    }
-  }
-  void FlushResize() {
-    const int available = std::max(0, (vertical_ ? height() : width()) - kSplitResizeWidth);
-    const bool moved = SplitFirstExtent(available, vertical_, ratio_) != SplitFirstExtent(available, vertical_, pending_ratio_);
-    ratio_ = pending_ratio_;
-    if (moved) InvalidateLayout();
-  }
-  void Layout(PassKey) override {
-    if (opening_pane_ && !opening_.is_animating()) {
-      if (size().IsEmpty()) return;
-      if (IsDrawn() && GetWidget()) {
-        const auto bounds = CalculateSplitBounds(size(), vertical_, ratio_);
-        const auto& target = opening_pane_ == first_ ? bounds.second : bounds.first;
-        const auto from = opening_from_.value_or(GetLocalBounds());
-        if (from == target) {
-          opening_pane_ = nullptr;
-        } else {
-          const int remaining = std::max({std::abs(from.x() - target.x()), std::abs(from.right() - target.right()),
-                                          std::abs(from.y() - target.y()), std::abs(from.bottom() - target.bottom())});
-          const int travel = vertical_ ? height() - target.height() : width() - target.width();
-          opening_.SetDuration(base::Milliseconds(180) * std::min(1.0, static_cast<double>(remaining) / std::max(1, travel)));
-          SetPaintToLayer();
-          layer()->SetFillsBoundsOpaquely(false);
-          layer()->SetMasksToBounds(true);
-          opening_.Start();
-        }
-      } else {
-        opening_pane_ = nullptr;
-      }
-    }
-    PositionPanes();
-    LayoutSuperclass<views::View>(this);
-  }
- private:
-  void PositionPanes() {
-    auto [first, second] = CalculateSplitBounds(size(), vertical_, ratio_);
-    int divider = vertical_ ? first.height() : first.width();
-    if (opening_.is_animating()) {
-      const bool new_first = opening_pane_ == first_;
-      const double progress = gfx::Tween::CalculateValue(gfx::Tween::EASE_OUT, opening_.GetCurrentValue());
-      auto& original = new_first ? second : first;
-      original = gfx::Tween::RectValueBetween(progress, opening_from_.value_or(GetLocalBounds()), original);
-      if (new_first) {
-        divider = (vertical_ ? original.y() : original.x()) - kSplitResizeWidth;
-        const int extent = vertical_ ? first.height() : first.width();
-        first = SplitAxisBounds(size(), vertical_, divider - extent, extent);
-      } else {
-        divider = vertical_ ? original.bottom() : original.right();
-        second = SplitAxisBounds(size(), vertical_, divider + kSplitResizeWidth, vertical_ ? second.height() : second.width());
-      }
-    }
-    first_->SetBoundsRect(first);
-    second_->SetBoundsRect(second);
-    divider_->SetBoundsRect(SplitAxisBounds(size(), vertical_, divider, kSplitResizeWidth));
-  }
-  void AnimationProgressed(const gfx::Animation*) override { PositionPanes(); }
-  void AnimationEnded(const gfx::Animation*) override {
-    opening_pane_ = nullptr;
-    PositionPanes();
-    DestroyLayer();
-  }
-  base::RepeatingClosure changed_;
-  base::RepeatingCallback<void(bool)> resizing_;
-  base::OneShotTimer resize_timer_;
-  double pending_ratio_ = 0.5;
-  bool snapped_ = false;
-  bool vertical_;
-  double ratio_ = 0.5;
-  std::optional<int> drag_start_;
-  raw_ptr<views::View> first_, second_;
-  raw_ptr<views::ResizeArea> divider_;
-  raw_ptr<views::View> opening_pane_ = nullptr;
-  std::optional<gfx::Rect> opening_from_;
-  gfx::LinearAnimation opening_{base::Milliseconds(180), gfx::LinearAnimation::kDefaultFrameRate, this};
-};
-BEGIN_METADATA(PaneSplit)
-END_METADATA
 // Access logging stays off the UI thread and never prevents navigation.
 void RecordAccess(std::string action, base::FilePath path) {
   base::ThreadPool::PostTask(FROM_HERE,
@@ -3804,7 +3535,8 @@ struct Tab {
 };
 // Only the shell has a strip. Its tabs own whole
 // pane trees, including unloaded trees restored from a previous session.
-class FilesTabModel final : public libcr::TabModel, public ui::EventHandler, public views::WidgetObserver {
+class FilesTabModel final : public libcr::TabModel, public ui::EventHandler,
+                            public views::WidgetObserver, public PaneDragController::Delegate {
  public:
   explicit FilesTabModel(FilesView* shell);
   ~FilesTabModel() override;
@@ -3841,6 +3573,10 @@ class FilesTabModel final : public libcr::TabModel, public ui::EventHandler, pub
   void PreviewTab(size_t,gfx::Point) override;
   void CancelTabPreview() override;
   void DropTab(size_t,gfx::Point) override;
+  PaneDragController& drag() { return drag_; }
+  void BeginPaneDrag(FilesView* pane);
+  std::optional<PaneDropTarget> ResolveDrop(PaneDragSession& session, gfx::Point screen) override;
+  void CommitDrop(const PaneDragSource&, const PaneDropTarget&) override;
   void Save(const Tab& tab,base::DictValue& item) const;
   void Restore(Tab& tab,const base::DictValue& item);
   void Prune();
@@ -3863,7 +3599,7 @@ class FilesTabModel final : public libcr::TabModel, public ui::EventHandler, pub
   bool IsCommandIdEnabled(int command) const override;
   void ExecuteCommand(int command,int) override;
   void RunCommand(int id,int command);
-  libcr::TabHoverCard::PreviewContent Preview(const Tab& tab) const;
+  libcr::TabHoverCard::PreviewContent Preview(const Tab& tab, FilesView* single = nullptr) const;
   void ShowCard(libcr::TabHoverCard* card,const Tab& tab,gfx::Point screen,bool fast);
   void HideTabHover() override;
   void HoverTab(size_t index,gfx::Point screen) override;
@@ -3878,6 +3614,11 @@ class FilesTabModel final : public libcr::TabModel, public ui::EventHandler, pub
   void OnKeyEvent(ui::KeyEvent* event) override;
   void OnMouseEvent(ui::MouseEvent* event) override;
  private:
+  Tab* FindTab(int id);
+  FilesView* FindPane(const Tab& tab, const std::string& id);
+  void Snapshot(const Tab& tab, PaneLayoutModel& model, FilesView* exclude);
+  views::ViewTracker strip_;
+  PaneDragController drag_{this};
   static constexpr int kNewGroup=5000000;
   raw_ptr<FilesView> shell_;
   base::RepeatingClosure refresh_;
@@ -3980,7 +3721,7 @@ class FilesView : public views::View, public views::TextfieldController, public 
     forward_ = add_navigation_button(vector_icons::kArrowForwardIcon, IDS_CRFILES_FORWARD,
         base::BindRepeating(&FilesView::History, base::Unretained(this), 1));
     add_navigation_button(kArrowUpwardIcon, IDS_CRFILES_UP, base::BindRepeating(&FilesView::Up, base::Unretained(this)));
-    add_navigation_button(vector_icons::kRefreshIcon, IDS_CRFILES_REFRESH, base::BindRepeating(&FilesView::Refresh, base::Unretained(this)));
+    toolbar_refresh_ = add_navigation_button(vector_icons::kRefreshIcon, IDS_CRFILES_REFRESH, base::BindRepeating(&FilesView::Refresh, base::Unretained(this)));
     auto* navigation_separator = toolbar_->AddChildView(std::make_unique<views::Separator>());
     navigation_separator->SetOrientation(views::Separator::Orientation::kVertical);
     navigation_separator->SetPreferredLength(20);
@@ -4119,8 +3860,8 @@ class FilesView : public views::View, public views::TextfieldController, public 
     auto* resize = body->AddChildView(std::make_unique<SidebarResizeGrip>(this,
         base::BindRepeating(&FilesView::RestoreSidebar, base::Unretained(this))));
     sidebar_resize_ = resize;
-    body->SetEventTargeter(std::make_unique<views::ViewTargeter>(std::make_unique<ResizeGripTargeter>(
-        resize, false, base::BindRepeating(&SidebarResizeGrip::IsDragging, base::Unretained(resize)))));
+    InstallResizeTargeter(body, resize, false,
+        base::BindRepeating(&SidebarResizeGrip::IsDragging, base::Unretained(resize)));
     // Two-DIP divider without horizontal padding.
     resize->SetPreferredSize(gfx::Size(2, 0));
     resize->SetAccessibleName(Text(IDS_CRFILES_SIDEBAR_WIDTH));
@@ -4155,52 +3896,23 @@ class FilesView : public views::View, public views::TextfieldController, public 
     files_->RegisterPostLayoutCallback(base::BindRepeating(&FilesView::RestoreScroll, base::Unretained(this)));
     file_scroll_subscription_ = files_->AddContentsScrolledCallback(base::BindRepeating(&FilesView::FileContentsScrolled, weak_.GetWeakPtr()));
     files_->SetHorizontalScrollBarMode(views::ScrollView::ScrollBarMode::kDisabled);
-    auto* footer = center->AddChildView(std::make_unique<views::View>());
+    auto* footer = center->AddChildView(std::make_unique<PaneFooterView>());
     footer_ = footer;
-    footer->SetProperty(views::kViewIgnoredByLayoutKey, true);
-    footer->SetPaintToLayer(); footer->layer()->SetFillsBoundsOpaquely(false);
-    footer->layer()->SetOpacity(0.f); footer->SetCanProcessEventsWithinSubtree(false);
     footer->SetBackground(std::make_unique<FooterBackground>(file_surface));
     footer->SetBorder(std::make_unique<FooterGlowBorder>(false));
-    auto* footer_row = footer->SetLayoutManager(std::make_unique<views::BoxLayout>(
-        views::BoxLayout::Orientation::kHorizontal, gfx::Insets::VH(4, 8), 4));
-    // Layer scrolling sizes the plain contents view from its preferred size.
-    auto* actions_scroll = footer->AddChildView(std::make_unique<views::ScrollView>(views::ScrollView::ScrollWithLayers::kEnabled));
-    normal_footer_actions_ = actions_scroll;
-    actions_scroll->SetUseContentsPreferredSize(true);
-    actions_scroll->SetBackgroundColor(std::nullopt);
-    actions_scroll->SetVerticalScrollBarMode(views::ScrollView::ScrollBarMode::kDisabled);
-    actions_scroll->SetHorizontalScrollBarMode(views::ScrollView::ScrollBarMode::kHiddenButEnabled);
-    actions_scroll->SetPreferredSize(kFolderActionsSize);
-    footer_row->SetFlexForView(actions_scroll, 1);
-    auto* actions = actions_scroll->SetContents(std::make_unique<views::View>());
-    actions->SetLayoutManager(std::make_unique<views::BoxLayout>(views::BoxLayout::Orientation::kHorizontal, gfx::Insets(), 4));
-    auto action = [&](const gfx::VectorIcon& icon, int label, base::RepeatingClosure callback, views::View* container = nullptr) {
-      auto* button = AddIconButton(container ? container : actions, icon, label, std::move(callback));
-      button->SetBorder(views::CreateEmptyBorder(gfx::Insets::VH(3, 5)));
-      button->SetPreferredSize(gfx::Size(30, 26));
-      button->SetFocusBehavior(views::View::FocusBehavior::NEVER);
-      button->SetImageModel(views::Button::STATE_DISABLED,
-          FilesIconImage(icon, ui::kColorSysStateDisabled, 20));
-      auto* ink = views::InkDrop::Get(button->ink_drop_view());
-      ink->SetHighlightOpacity(0.18f); ink->SetVisibleOpacity(0.30f);
-      for (auto state : {views::Button::STATE_HOVERED, views::Button::STATE_PRESSED})
-        button->SetImageModel(state, FilesIconImage(icon, ui::kColorSysPrimary, 20));
-      return button;
-    };
     if (root_) {
-      share_button_ = action(vector_icons::kScreenShareIcon, IDS_CRFILES_SHARE_PANE, base::BindRepeating(&FilesView::TogglePaneShare, weak_.GetWeakPtr()));
-      auto* separator = actions->AddChildView(std::make_unique<views::Separator>());
-      separator->SetOrientation(views::Separator::Orientation::kVertical);
+      pane_grip_ = footer->AddChildView(root_->tab_model_->drag().CreateGrip(base::BindRepeating(
+          [](base::WeakPtr<FilesView> pane) {
+            if (pane && pane->root_) pane->root_->tab_model_->BeginPaneDrag(pane.get());
+          }, weak_.GetWeakPtr())));
+      footer->SetPart(PaneFooterModel::kGrip, pane_grip_);
+      share_button_ = AddFooterAction(PaneFooterModel::kShare, vector_icons::kScreenShareIcon,
+          IDS_CRFILES_SHARE_PANE, base::BindRepeating(&FilesView::TogglePaneShare, weak_.GetWeakPtr()));
     }
-    new_folder_button_ = action(kNewFolderIcon, IDS_CRFILES_NEW_FOLDER,
-        base::BindRepeating(&FilesView::ShowNewFolder, base::Unretained(this)));
-    footer_controls_ = footer->AddChildView(std::make_unique<views::View>());
-    footer_row->SetFlexForView(footer_controls_, 2);
-    auto* footer_layout = footer_controls_->SetLayoutManager(std::make_unique<views::BoxLayout>(
-        views::BoxLayout::Orientation::kHorizontal, gfx::Insets(), 4));
-    trash_footer_actions_ = footer_controls_->AddChildView(std::make_unique<views::View>());
-    footer_layout->SetFlexForView(trash_footer_actions_, 1);
+    new_folder_button_ = AddFooterAction(PaneFooterModel::kNewFolder, kNewFolderIcon, IDS_CRFILES_NEW_FOLDER,
+        base::BindRepeating(&FilesView::ShowNewFolder, weak_.GetWeakPtr()));
+    trash_footer_actions_ = footer->AddChildView(std::make_unique<views::View>());
+    footer->SetPart(PaneFooterModel::kTrashActions, trash_footer_actions_);
     auto* trash_actions_layout = trash_footer_actions_->SetLayoutManager(std::make_unique<views::BoxLayout>(
         views::BoxLayout::Orientation::kHorizontal, gfx::Insets(), 0));
     restore_action_ = AddButton(trash_footer_actions_, Text(IDS_CRFILES_RESTORE),
@@ -4217,6 +3929,7 @@ class FilesView : public views::View, public views::TextfieldController, public 
     views::HighlightPathGenerator::Install(empty_trash_action_, std::make_unique<SplitButtonHighlightPath>(false));
     for (auto* button : {restore_action_.get(), empty_trash_action_.get()}) {
       trash_actions_layout->SetFlexForView(button, 1);
+      button->SetBorder(views::CreateEmptyBorder(gfx::Insets::VH(2, 10)));
       button->SetAnimationDuration(base::Milliseconds(120));
       auto* ink = views::InkDrop::Get(button->ink_drop_view());
       ink->SetHighlightOpacity(0.24f);
@@ -4227,13 +3940,12 @@ class FilesView : public views::View, public views::TextfieldController, public 
       restore_action_->SetImageModel(state,
           FilesIconImage(vector_icons::kUndoIcon, ui::kColorSysPrimary, 20));
     }
-    trash_footer_actions_->SetVisible(false);
-    search_action_ = action(vector_icons::kSearchIcon, IDS_CRFILES_SEARCH,
+    search_action_ = AddFooterAction(PaneFooterModel::kSearch, vector_icons::kSearchIcon, IDS_CRFILES_SEARCH,
         Deferred(base::BindRepeating(&FilesView::ShowSearchTab, weak_.GetWeakPtr())));
-    more_button_ = action(vector_icons::kExpandMoreOldIcon, IDS_CRFILES_MORE,
-        base::BindRepeating(&FilesView::ShowMoreMenu, base::Unretained(this)));
-    footer_status_ = footer_controls_->AddChildView(std::make_unique<views::View>());
-    footer_layout->SetFlexForView(footer_status_, 2);
+    more_button_ = AddFooterAction(PaneFooterModel::kMore, vector_icons::kExpandMoreOldIcon, IDS_CRFILES_MORE,
+        base::BindRepeating(&FilesView::ShowMoreMenu, weak_.GetWeakPtr()));
+    footer_status_ = footer->AddChildView(std::make_unique<views::View>());
+    footer->SetPart(PaneFooterModel::kStatus, footer_status_);
     CreateFooterLabels(footer_status_, footer_folder_name_, status_);
     if (!root_) for (auto accelerator : {ui::Accelerator(ui::VKEY_T, kPrimaryModifier),
              ui::Accelerator(ui::VKEY_T, kPrimaryModifier | ui::EF_SHIFT_DOWN),
@@ -4304,7 +4016,9 @@ class FilesView : public views::View, public views::TextfieldController, public 
               if (pane && pane->root_) pane->root_->PaneNavigated(pane.get());
             }, weak_.GetWeakPtr()),
             base::BindRepeating([](base::WeakPtr<FilesView> pane) -> views::View* {
-              return pane && pane->root_ ? pane->root_->network_address_anchor_.view() : nullptr;
+              return pane && pane->root_ && pane->root_->ActivePane() == pane.get() &&
+                  pane->root_->rendered_crumb_pane_ == pane->pane_id_ ?
+                  pane->root_->network_address_anchor_.view() : nullptr;
             }, weak_.GetWeakPtr()),
             base::BindRepeating([](base::WeakPtr<FilesView> pane, RemoteCredentials credentials, int direction) {
               if (!pane) return;
@@ -4703,7 +4417,7 @@ class FilesView : public views::View, public views::TextfieldController, public 
     views::View::AddedToWidget();
     if (root_) {
 #if BUILDFLAG(IS_MAC)
-      if (IsCrFilesSandboxed() && !history_page_ && !search_page_)
+      if (!std::exchange(attached_once_, true) && IsCrFilesSandboxed() && !history_page_ && !search_page_)
         base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(FROM_HERE,
             base::BindOnce(&FilesView::Navigate, weak_.GetWeakPtr(), Current().path, -1, true));
 #endif
@@ -4797,40 +4511,28 @@ class FilesView : public views::View, public views::TextfieldController, public 
     if (!pane->Current().loading) pane->RenderFiles();
   }
   void LayoutPaneFooter() {
-    if (root_ && footer_) {
-      const auto area = footer_->parent()->GetContentsBounds();
-      if (footer_folder_name_ && !BrowsingArchive()) {
-        const bool compact = area.width() < 460;
-        footer_folder_name_->SetVisible(!compact && (!network_page_ || network_summary_));
-        if (compact != compact_footer_) {
-          compact_footer_ = compact;
-          std::u16string details(status_->GetText());
-          if (compact && details.starts_with(u"· ")) details.erase(0, 2);
-          else if (!compact && !details.empty() && (!network_page_ || network_summary_)) details.insert(0, u"· ");
-          status_->SetText(details);
-        }
-      }
-      const bool trash = Current().path == TrashRoot();
-      const auto preferred = footer_->GetPreferredSize({});
-      const int footer_width = trash ?
-          std::min(std::max(0, area.width() - 8), static_cast<int>(std::lround(preferred.width() * 1.12))) : std::max(0, area.width());
-      const int footer_height = trash ? static_cast<int>(std::lround(preferred.height() * 1.08)) : preferred.height();
-      if (auto* layout = views::AsViewClass<FileListView>(files_->contents()))
-        layout->SetBottomPadding(tag_id_ == 0 && !BrowsingArchive() ? 0 : footer_height + 10);
-      if (network_view_) SetNetworkPageBottomInset(network_view_, network_footer_visible_ ? footer_height + 10 : 0);
-      footer_->SetBounds(area.x() + (area.width() - footer_width) / 2,
-          std::max(area.y(), area.bottom() - footer_height -
-              (Current().path == TrashRoot() ? 2 : 0)), footer_width, footer_height);
-      if (trash_footer_animation_pending_ && Current().path == TrashRoot() && area.width() >= 280) {
-        trash_footer_animation_pending_ = false;
-        // Replay after the capsule has its final bounds, even when the previous
-        // directory's full-width toolbar was already visible.
-        footer_shown_ = false;
-      }
-      UpdateFooterVisibility();
-      if (footer_->GetVisible()) footer_->DeprecatedLayoutImmediately();
-      if (IsDrawn() && area.width() > 0) footer_restore_pending_ = false;
+    if (!root_ || !footer_) return;
+    const auto area = footer_->parent()->GetContentsBounds();
+    constexpr int padding = PaneFooterLayout::kHeight + 10;
+    if (auto* layout = views::AsViewClass<FileListView>(files_->contents()))
+      layout->SetBottomPadding(tag_id_ == 0 && !BrowsingArchive() ? 0 : padding);
+    if (network_view_) SetNetworkPageBottomInset(network_view_, network_footer_visible_ ? padding : 0);
+    if (trash_footer_animation_pending_ && trash_footer_ && area.width() >= PaneFooterLayout::kMinWidth) {
+      trash_footer_animation_pending_ = false;
+      footer_shown_ = false;
     }
+    UpdateFooterVisibility();
+    if (footer_->GetVisible()) footer_->DeprecatedLayoutImmediately();
+    // Resizing a split can move New folder in or out of the overflow menu.
+    // Other popovers share the delegate, including Rename pane on More.
+    if (new_folder_widget_ && new_folder_delegate_ && new_folder_contents_ && !rename_focus_observer_) {
+      auto* current = new_folder_delegate_->GetAnchorView();
+      if (current && (current == new_folder_button_ || current == network_new_folder_ || current == more_button_)) {
+        auto* anchor = NewFolderAnchor();
+        if (anchor && anchor != current && anchor->IsDrawn()) new_folder_delegate_->SetAnchorView(anchor);
+      }
+    }
+    if (IsDrawn() && area.width() > 0) footer_restore_pending_ = false;
   }
   void Layout(PassKey) override {
     LayoutSuperclass<views::View>(this);
@@ -5065,6 +4767,8 @@ class FilesView : public views::View, public views::TextfieldController, public 
         views::MenuAnchorPosition::kTopLeft, ui::mojom::MenuSourceType::kMouse);
   }
   bool IsCommandIdEnabled(int command_id) const override {
+    if (PaneFooterView::IsOverflowCommand(command_id))
+      return footer_ && !!footer_->OverflowAction(command_id);
     if (command_id == IDS_CRFILES_OPEN_NEW_TAB || command_id == IDS_CRFILES_PROPERTIES)
       return !sidebar_context_path_.empty();
     if (command_id >= kContextOpen && command_id < kContextApplication + 1000) {
@@ -5131,6 +4835,10 @@ class FilesView : public views::View, public views::TextfieldController, public 
   }
   void ExecuteCommand(int command_id, int) override {
     if (!IsCommandIdEnabled(command_id)) return;
+    if (PaneFooterView::IsOverflowCommand(command_id)) {
+      Deferred(footer_->OverflowAction(command_id)).Run();
+      return;
+    }
     if (command_id == IDS_CRFILES_OPEN_NEW_TAB || command_id == IDS_CRFILES_PROPERTIES) {
       base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(FROM_HERE,
           base::BindOnce([](base::WeakPtr<FilesView> view, int command, base::FilePath path) {
@@ -5229,8 +4937,12 @@ class FilesView : public views::View, public views::TextfieldController, public 
     auto item = [this](int id, const gfx::VectorIcon& icon) {
       more_menu_model_->AddItemWithIcon(id, Text(id), FilesIconImage(icon, ui::kColorSysOnSurface, 18));
     };
-    item(IDS_CRFILES_RENAME_PANE, kEditIcon);
-    if (pane_can_close_) item(IDS_CRFILES_CLOSE_PANE, kCloseIcon);
+    const bool overflow = footer_->AddOverflowItems(*more_menu_model_);
+    if (!network_page_ && !IsTagListing()) {
+      if (overflow) more_menu_model_->AddSeparator(ui::NORMAL_SEPARATOR);
+      item(IDS_CRFILES_RENAME_PANE, kEditIcon);
+      if (pane_can_close_) item(IDS_CRFILES_CLOSE_PANE, kCloseIcon);
+    } else if (!overflow) return;
     more_menu_open_ = true; UpdateFooterVisibility();
     more_menu_runner_ = std::make_unique<views::MenuRunner>(more_menu_model_.get(), views::MenuRunner::CONTEXT_MENU,
         base::BindRepeating([](base::WeakPtr<FilesView> pane) {
@@ -5328,14 +5040,11 @@ class FilesView : public views::View, public views::TextfieldController, public 
     const gfx::Rect area = split_hit_area_ ? *split_hit_area_ : SplitDropHitArea();
     // Use the pre-preview viewport even while scrollbars or the footer move.
     const gfx::Point point(GetMirroredXWithWidthInView(event.x(), 1), event.y());
-    if (!area.Contains(point)) return std::nullopt;
-    const std::array distances = {point.x() - area.x(), area.right() - 1 - point.x(),
-                                  point.y() - area.y(), area.bottom() - 1 - point.y()};
-    const auto nearest = std::ranges::min_element(distances);
-    if (*nearest >= std::min({32, area.width() / 4, area.height() / 4})) return std::nullopt;
+    const auto edge = PaneDropAt(area, point, false, true);
+    if (!edge) return std::nullopt;
     const auto filenames = event.data().GetFilenames();
     if (!filenames || filenames->size() != 1 || filenames->front().path != folder) return std::nullopt;
-    const int direction = nearest - distances.begin();  // Left, right, top, bottom.
+    const int direction = static_cast<int>(*edge);
     const bool new_first = direction == 0 || direction == 2;
     const auto bounds = CalculateSplitBounds(size(), direction >= 2, InitialSplitRatio(new_first));
     const auto& preview = new_first ? bounds.first : bounds.second;
@@ -5510,7 +5219,7 @@ class FilesView : public views::View, public views::TextfieldController, public 
     }));
   }
   void OperationFinished(const FileOperation& job) {
-    if (job.result.failed || job.result.tags_failed) {
+    if (job.NeedsAttention()) {
       operations_warning_ = true;
       OperationsChanged();
     } else if (!job.progress.canceled() && !operations_->active() && !operations_warning_) {
@@ -6855,6 +6564,7 @@ class FilesView : public views::View, public views::TextfieldController, public 
         };
         clear_hover(clear_hover, GetWidget()->GetRootView());
         VisitPanes(Current().pane_host, base::BindRepeating([](FilesView* pane) {
+          pane->pane_grip_->ResetInteraction();
           if (!pane->footer_hovered_) return;
           pane->footer_hovered_ = false;
           pane->UpdateFooterVisibility();
@@ -6878,46 +6588,96 @@ class FilesView : public views::View, public views::TextfieldController, public 
         if (popup->IsVisible() && popup->GetWindowBoundsInScreen().Contains(cursor)) return;
       }
     }
+    if (tab_model_->drag().active()) return;
     PollImageHover(cursor);
     VisitPanes(Current().pane_host, base::BindRepeating([](gfx::Point point, FilesView* pane) {
-      if ((pane->history_page_ && !pane->BrowsingArchive()) || !pane->footer_) return;
+      if (!pane->footer_) return;
       // Hover anywhere in either an active or inactive pane reveals its footer.
       // Use the fixed pane bounds, never the animated footer or event target.
       // A button becoming visible under the cursor cannot change this region.
       const bool hovered = pane->IsDrawn() && pane->GetBoundsInScreen().Contains(point);
+      pane->pane_grip_->SyncHover(point);
       if (pane->footer_hovered_ == hovered) return;
       pane->footer_hovered_ = hovered;
       pane->UpdateFooterVisibility();
     }, cursor));
   }
+  void PresentFooter(PaneFooterModel model) {
+    model.split = pane_can_close_;
+    const auto area = footer_->parent()->GetContentsBounds();
+    if (model.page == PaneFooterModel::Page::kTrash) {
+      // Measure the translated labels before collapsing them to icons.
+      const bool icons_only = restore_action_->GetText().empty();
+      if (!icons_only) trash_label_width_ = trash_footer_actions_->GetPreferredSize({}).width();
+      const int available = area.width() - 2 * PaneFooterLayout::kPadding -
+                            (model.split ? PaneFooterLayout::kGripSpace : 0);
+      const bool collapse = available < trash_label_width_;
+      if (collapse != icons_only) {
+        for (auto* button : {restore_action_.get(), empty_trash_action_.get()}) {
+          const auto label = Text(button == restore_action_ ? IDS_CRFILES_RESTORE : IDS_CRFILES_EMPTY_TRASH);
+          button->SetText(collapse ? std::u16string() : label);
+          button->SetAccessibleName(label);
+          button->SetImageCentered(collapse);
+          button->SetBorder(views::CreateEmptyBorder(gfx::Insets::VH(2, collapse ? 4 : 10)));
+        }
+      }
+    }
+    footer_->Present(model, area);
+    if (model.page == PaneFooterModel::Page::kHandle || model.page == PaneFooterModel::Page::kTrash)
+      return;
+    const bool archive = model.page == PaneFooterModel::Page::kArchive;
+    auto* name = archive ? archive_folder_name_.get() : footer_folder_name_.get();
+    auto* text = archive ? archive_status_.get() : status_.get();
+    const bool summary = archive ? !archive_view_->status_resource() : !network_page_ || network_summary_;
+    compact_footer_ = footer_->compact();
+    name->SetVisible(summary && !compact_footer_);
+    if (summary && !text->GetText().empty()) {
+      const std::u16string_view details = text->GetText();
+      if (compact_footer_ && details.starts_with(u"· ")) text->SetText(std::u16string(details.substr(2)));
+      else if (!compact_footer_ && !details.starts_with(u"· ")) text->SetText(u"· " + std::u16string(details));
+    }
+  }
   void UpdateFooterVisibility() {
     if (!root_ || !footer_) return;
+    using Page = PaneFooterModel::Page;
     const bool archive = BrowsingArchive();
-    if (!archive && network_page_) {
-      footer_hide_timer_.Stop(); footer_expired_ = false;
-      footer_shown_ = network_footer_visible_; footer_restore_pending_ = false;
-      footer_->SetVisible(network_footer_visible_);
-      footer_->SetCanProcessEventsWithinSubtree(network_footer_visible_);
-      auto* layer = footer_->layer(); layer->GetAnimator()->StopAnimating();
-      layer->SetTransform(gfx::Transform()); layer->SetOpacity(network_footer_visible_ ? 1.f : 0.f);
-      return;
-    }
-    if (!archive && (history_page_ || tag_id_ == 0)) {
-      footer_hide_timer_.Stop(); footer_shown_ = false; footer_restore_pending_ = true;
-      footer_->SetVisible(false); return;
-    }
+    const bool network = !archive && network_page_;
+    const bool no_bar = !archive && !network && (history_page_ || tag_id_ == 0);
     const bool active = root_->ActivePane() == this;
-    if (footer_active_ != active) {
+    if (network || no_bar) {
+      footer_hide_timer_.Stop();
+      footer_active_ = footer_expired_ = false;
+    } else if (footer_active_ != active) {
       footer_active_ = active; footer_expired_ = false; footer_hide_timer_.Stop();
       if (active) footer_hide_timer_.Start(FROM_HERE, base::Seconds(8), base::BindOnce([](base::WeakPtr<FilesView> pane) {
         if (!pane) return;
         pane->footer_expired_ = true; pane->UpdateFooterVisibility();
       }, weak_.GetWeakPtr()));
     }
-    constexpr int kMinimumFooterWidth = 220;
-    const bool fits = archive || footer_->parent()->width() >= kMinimumFooterWidth;
-    footer_->SetVisible(fits);
-    const bool show = fits && ((archive && archive_view_->NeedsFooter()) || Current().path == TrashRoot() || !GetFileViewPreferences().auto_hide_toolbar || footer_hovered_ || (active && !footer_expired_) || new_folder_widget_ || more_menu_open_);
+    PaneFooterModel model;
+    if (archive) model.page = Page::kArchive;
+    else if (network) model = network_footer_model_;
+    else if (trash_footer_) model.page = Page::kTrash;
+    else if (tag_id_ > 0 && IsTagListing()) model.page = Page::kTag;
+    const bool fits = footer_->parent()->GetContentsBounds().width() >= PaneFooterLayout::kMinWidth;
+    const bool expanded = fits && !no_bar && (network ? network_footer_visible_ :
+        (archive && archive_view_->NeedsFooter()) || trash_footer_ || !GetFileViewPreferences().auto_hide_toolbar ||
+        footer_hovered_ || (active && !footer_expired_) || new_folder_widget_ || more_menu_open_);
+    const bool show = expanded || pane_can_close_;
+    // An auto-hidden split retains only a small, live grip. The rest of the
+    // row stays available to the underlying list, including on search pages.
+    if (!expanded && pane_can_close_) model.page = Page::kHandle;
+    if (show || (!network && !no_bar)) PresentFooter(model);
+    footer_->SetVisible(show || (fits && !network && !no_bar));
+    if (network || no_bar || pane_can_close_) {
+      footer_shown_ = show;
+      footer_->SetCanProcessEventsWithinSubtree(show);
+      auto* layer = footer_->layer();
+      layer->GetAnimator()->StopAnimating();
+      layer->SetTransform(gfx::Transform());
+      layer->SetOpacity(show ? 1.f : 0.f);
+      return;
+    }
     if (footer_shown_ == show && !footer_restore_pending_) return;
     footer_shown_ = show;
     footer_->SetCanProcessEventsWithinSubtree(show);
@@ -6933,7 +6693,7 @@ class FilesView : public views::View, public views::TextfieldController, public 
       layer->SetTransform(offset); layer->SetOpacity(show ? 1.f : 0.f);
       return;
     }
-    const bool reveal_capsule = show && Current().path == TrashRoot();
+    const bool reveal_capsule = show && trash_footer_;
     if (reveal_capsule) {
       auto initial = CenteredScale(footer_, 0.96f);
       initial.Translate(0, 8);
@@ -7401,7 +7161,7 @@ class FilesView : public views::View, public views::TextfieldController, public 
   }
   std::unique_ptr<views::View> RestorePane(const base::DictValue& data, size_t depth, size_t& leaves,
                                           std::set<std::string>& ids, const std::string& active_id) {
-    if (depth > 10 || leaves >= 128) return nullptr;
+    if (depth > PaneLayoutModel::kMaxDepth || leaves >= PaneLayoutModel::kMaxLeaves) return nullptr;
     if (const auto* first = data.FindDict("first")) {
       const auto* second = data.FindDict("second"); if (!second) return nullptr;
       auto left = RestorePane(*first, depth + 1, leaves, ids, active_id);
@@ -7470,7 +7230,7 @@ class FilesView : public views::View, public views::TextfieldController, public 
       if (const auto* url = data.FindString("remote_location")) {
         auto location = ParseRemoteLocation(*url);
         if (location && RemoteEnabled(location->server))
-          PromptNetworkPage(pane->network_view_, location->Url(), data.FindInt("remote_scroll").value_or(0));
+          RestoreNetworkPage(pane->network_view_, *location, data.FindInt("remote_scroll").value_or(0));
       }
       return pane;
     }
@@ -7524,7 +7284,7 @@ class FilesView : public views::View, public views::TextfieldController, public 
   }
   bool ValidateSavedTree(const base::DictValue& data, size_t depth, size_t& leaves,
                          std::set<std::string>& ids) {
-    if (depth > 10 || leaves >= 128) return false;
+    if (depth > PaneLayoutModel::kMaxDepth || leaves >= PaneLayoutModel::kMaxLeaves) return false;
     if (const auto* first = data.FindDict("first")) {
       const auto* second = data.FindDict("second");
       return second && ValidateSavedTree(*first, depth + 1, leaves, ids) && ValidateSavedTree(*second, depth + 1, leaves, ids);
@@ -7561,8 +7321,7 @@ class FilesView : public views::View, public views::TextfieldController, public 
     const auto* saved = data.FindString("id");
     return id.empty() || (saved && *saved == id) ? &data : nullptr;
   }
-  void MaterializeCurrentTab() {
-    auto& tab = Current();
+  void MaterializeTab(Tab& tab) {
     if (!tab.deferred_tree) return;
     auto tree = std::move(*tab.deferred_tree); tab.deferred_tree.reset();
     const auto selected = tab.deferred_active;
@@ -7570,9 +7329,9 @@ class FilesView : public views::View, public views::TextfieldController, public 
     auto restored = RestorePane(tree, 0, leaves, ids, selected);
     if (!restored) restored = std::make_unique<FilesView>(this, Home());
     tab.pane_host->AddChildView(std::move(restored));
-    VisitPanes(tab.pane_host, base::BindRepeating([](FilesView* shell, const std::string& id, FilesView* pane) {
-      if (!shell->Current().active_pane || pane->pane_id_ == id) shell->Current().active_pane = pane;
-    }, base::Unretained(this), selected));
+    VisitPanes(tab.pane_host, base::BindRepeating([](Tab* target, const std::string& id, FilesView* pane) {
+      if (!target->active_pane || pane->pane_id_ == id) target->active_pane = pane;
+    }, &tab, selected));
   }
   // Older workspaces can contain Network panes even without an SMB preference.
   // Replace just those leaves so pinned tabs, splits and their active pane survive.
@@ -7971,10 +7730,12 @@ class FilesView : public views::View, public views::TextfieldController, public 
   }
   void UpdatePaneControls() {
     if (tabs_.empty()) return;
+    tab_model_->drag().InvalidateLayout();
     auto* host = Current().pane_host.get();
     size_t count = 0;
     VisitPanes(host, base::BindRepeating([](size_t* total, FilesView*) { ++*total; }, &count));
     VisitPanes(host, base::BindRepeating([](FilesView* active, bool multiple, FilesView* pane) {
+      if (pane->pane_can_close_ != multiple) pane->InvalidateLayout();
       pane->pane_can_close_ = multiple;
       pane->UpdateFooterVisibility();
       const bool selected = pane == active && multiple;
@@ -7988,10 +7749,11 @@ class FilesView : public views::View, public views::TextfieldController, public 
         pane->pane_body_->SetBorder(views::CreateSolidBorder(multiple ? 4 : 1, surface));
       }
       pane->pane_border_active_ = selected;
+      pane->pane_grip_->SetPaneActive(selected);
       const auto name_color = pane->FooterFolderNameColor();
       pane->footer_folder_name_->SetEnabledColor(name_color);
       if (pane->archive_folder_name_) pane->archive_folder_name_->SetEnabledColor(name_color);
-      const bool trash = pane->trash_footer_actions_->GetVisible();
+      const bool trash = pane->trash_footer_;
       if (selected && pane->pane_border_style_ == SplitSelectionStyle::kCorners) {
         pane->footer_->SetBorder(std::make_unique<FooterGlowBorder>(trash));
       } else if (trash) {
@@ -8028,6 +7790,7 @@ class FilesView : public views::View, public views::TextfieldController, public 
     VisitPanes(Current().pane_host, base::BindRepeating([](FilesView* pane) {
       pane->history_filter_runner_.reset();
       pane->CancelFileVisuals(); pane->SaveScroll(); pane->CloseNewFolder(); pane->CloseViewOptions();
+      pane->resume_directory_ = pane->pending_navigation_.has_value();
       pane->CancelDirectoryWork(); ++pane->Current().request;
       if (pane->IsTagListing() && (pane->tag_loading_ || pane->tag_sizes_pending_))
         pane->tag_version_ = std::numeric_limits<uint64_t>::max();
@@ -8055,7 +7818,7 @@ class FilesView : public views::View, public views::TextfieldController, public 
     if (GetWidget()) ActivePane()->DefaultFocusView()->RequestFocus();
     ScheduleWorkspaceSave();
   }
-  void SelectPaneTab(int id) {
+  void SelectPaneTab(int id, bool rearranged = false) {
     const auto target = std::ranges::find(tabs_, id, &Tab::id);
     if (target == tabs_.end()) return;
     tab_model_->Reveal(*target);
@@ -8065,13 +7828,16 @@ class FilesView : public views::View, public views::TextfieldController, public 
     // this view belongs to a widget or has a usable viewport.
     const bool prepare_first_viewport =
         first_activation && GetWidget() && !previous_bounds.IsEmpty();
-    SuspendPanePopups();
+    if (!rearranged) {
+      tab_model_->drag().Cancel();
+      SuspendPanePopups();
+    }
     for (size_t i = 0; i < tabs_.size(); ++i) {
       const bool selected = tabs_[i].id == id;
       if (!selected) tabs_[i].pane_host->SetVisible(false);
       if (selected) active_ = i;
     }
-    MaterializeCurrentTab();
+    MaterializeTab(Current());
     ActivePane()->footer_active_ = false;
     VisitPanes(Current().pane_host, base::BindRepeating([](FilesView* pane) {
       pane->footer_restore_pending_ = true;
@@ -8085,16 +7851,21 @@ class FilesView : public views::View, public views::TextfieldController, public 
     if (prepare_first_viewport) {
       Current().pane_host->SetBoundsRect(previous_bounds);
       Current().pane_host->DeprecatedLayoutImmediately();
-    } else Current().pane_host->SetVisible(true);
-    VisitPanes(Current().pane_host, base::BindRepeating([](FilesView* pane) {
-      if (pane->BrowsingArchive()) { pane->RenderFiles(); return; }
+    } else {
+      Current().pane_host->SetVisible(true);
+      if (rearranged) split_host_->DeprecatedLayoutImmediately();
+    }
+    VisitPanes(Current().pane_host, base::BindRepeating([](bool moved, FilesView* pane) {
+      if (pane->BrowsingArchive()) { if (!moved) pane->RenderFiles(); return; }
       if (pane->history_page_) return;
+      if (moved && pane->pending_navigation_ && pane->Current().loading && !pane->resume_directory_) return;
+      pane->resume_directory_ = false;
       if (pane->pending_navigation_) {
         const auto pending = *pane->pending_navigation_;
         pane->Navigate(pending.path, pending.history_index, pending.refresh);
       } else if (pane->Current().sorted_mode != pane->Current().options.sort ||
                  pane->Current().sorted_hidden != pane->Current().options.show_hidden) pane->RenderFiles();
-    }));
+    }, rearranged));
     if (prepare_first_viewport) Current().pane_host->SetVisible(true);
     if (auto* pane = ActivePane(); pane->history_page_ && !pane->history_loading_ &&
         (!pane->history_cache_valid_ || pane->history_version_ != FileHistoryVersion() ||
@@ -8167,6 +7938,24 @@ class FilesView : public views::View, public views::TextfieldController, public 
     if (const auto next = tab_model_->Neighbor(active_)) SelectPaneTab(*next);
     else NewTab(Home());
   }
+  void InsertPane(views::View* target, std::unique_ptr<views::View> pane, PaneDrop drop,
+                  bool balanced, std::optional<gfx::Rect> preview_bounds = std::nullopt) {
+    auto* parent = target->parent();
+    auto* outer = views::AsViewClass<PaneSplit>(parent);
+    if (outer) outer->FinishOpening();
+    auto original = parent->RemoveChildViewT(target);
+    const bool before = InsertFirst(drop);
+    std::unique_ptr<views::View> first = before ? std::move(pane) : std::move(original);
+    std::unique_ptr<views::View> second = before ? std::move(original) : std::move(pane);
+    auto split = std::make_unique<PaneSplit>(Stacked(drop), std::move(first), std::move(second));
+    split->PrepareOpening(before, preview_bounds);
+    if (balanced) split->SetRatio(0.5);
+    split->SetChangedCallback(base::BindRepeating(&FilesView::ScheduleWorkspaceSave, weak_.GetWeakPtr()));
+    split->SetResizeCallback(base::BindRepeating(&FilesView::SplitResizeChanged, weak_.GetWeakPtr()));
+    if (outer) outer->Replace(target, split.get());
+    parent->AddChildView(std::move(split));
+    parent->InvalidateLayout();
+  }
   void RequestSplit(int direction) {
     if (root_) root_->SplitPane(this, direction);
   }
@@ -8179,19 +7968,7 @@ class FilesView : public views::View, public views::TextfieldController, public 
         false, true, false, -1, std::string(), SearchScope(), network.has_value());
     pane->Current().options = target->Current().options;
     auto* added = pane.get();
-    auto* parent = target->parent();
-    auto* outer = views::AsViewClass<PaneSplit>(parent);
-    if (outer) outer->FinishOpening();
-    auto original = parent->RemoveChildViewT(target);
-    const bool before = direction == 0 || direction == 2;
-    std::unique_ptr<views::View> first = before ? std::move(pane) : std::move(original);
-    std::unique_ptr<views::View> second = before ? std::move(original) : std::move(pane);
-    auto split = std::make_unique<PaneSplit>(direction >= 2, std::move(first), std::move(second));
-    split->PrepareOpening(before, preview_bounds);
-    split->SetChangedCallback(base::BindRepeating(&FilesView::ScheduleWorkspaceSave, weak_.GetWeakPtr()));
-    split->SetResizeCallback(base::BindRepeating(&FilesView::SplitResizeChanged, weak_.GetWeakPtr()));
-    if (outer) outer->Replace(target, split.get());
-    parent->AddChildView(std::move(split));
+    InsertPane(target, std::move(pane), static_cast<PaneDrop>(direction), false, preview_bounds);
     Current().active_pane = added;
     if (network) {
       const auto& options = added->Current().options;
@@ -8199,7 +7976,7 @@ class FilesView : public views::View, public views::TextfieldController, public 
       ConnectNetworkPage(added->network_view_, std::move(*network));
     } else added->Navigate(added->Current().path);
     EndAddressEditing(); UpdatePaneControls(); SyncNavigation();
-    parent->InvalidateLayout(); added->DefaultFocusView()->RequestFocus();
+    added->DefaultFocusView()->RequestFocus();
     ScheduleWorkspaceSave();
   }
   void RequestClosePane() { if (root_) root_->ClosePane(this); }
@@ -8226,11 +8003,7 @@ class FilesView : public views::View, public views::TextfieldController, public 
     VisitPanes(sibling, base::BindRepeating([](FilesView* shell, FilesView* pane) {
       if (!shell->Current().active_pane) shell->Current().active_pane = pane;
     }, base::Unretained(this)));
-    auto survivor = split->RemoveChildViewT(sibling);
-    if (auto* outer = views::AsViewClass<PaneSplit>(parent)) outer->Replace(split, survivor.get());
-    auto removed = parent->RemoveChildViewT(split);
-    parent->AddChildView(std::move(survivor));
-    removed.reset();
+    PaneSplit::Lift(target).reset();
     SyncSharedTargets(); ScheduleWorkspaceSave();
     EndAddressEditing(); UpdatePaneControls(); SyncNavigation();
     parent->InvalidateLayout(); ActivePane()->DefaultFocusView()->RequestFocus();
@@ -8953,10 +8726,16 @@ class FilesView : public views::View, public views::TextfieldController, public 
     }
     new_folder_delegate_.reset();
   }
+  views::View* NewFolderAnchor() const {
+    auto* button = network_view_ ? network_new_folder_.get() : new_folder_button_.get();
+    if (button && !button->IsDrawn() && more_button_->IsDrawn()) return more_button_;
+    return button;
+  }
   void ShowNewFolder() {
     if (BrowsingArchive()) return;
     if (network_view_) {
-      if (!network_new_folder_ || !network_new_folder_->IsDrawn() || !network_new_folder_->GetEnabled()) return;
+      if (!network_new_folder_ || !network_new_folder_->GetEnabled() ||
+          (!network_new_folder_->IsDrawn() && !footer_->IsOverflow(PaneFooterModel::kRemoteNew))) return;
     } else {
       if (tag_id_ == 0) { ShowFileTagEditor(GetWidget(), {}, base::BindRepeating(&FilesView::LoadTagFiles, weak_.GetWeakPtr())); return; }
       if (IsTagListing()) return;
@@ -8965,8 +8744,7 @@ class FilesView : public views::View, public views::TextfieldController, public 
     if (new_folder_widget_) { CloseNewFolder(); return; }
     CloseNewFolder();
     new_folder_network_url_ = network_view_ ? NetworkPageUrl(network_view_) : std::string();
-    views::View* anchor = network_view_ ? network_new_folder_.get() : new_folder_button_.get();
-    new_folder_delegate_ = std::make_unique<views::BubbleDialogDelegate>(anchor, views::BubbleBorder::BOTTOM_LEFT);
+    new_folder_delegate_ = std::make_unique<views::BubbleDialogDelegate>(NewFolderAnchor(), views::BubbleBorder::BOTTOM_LEFT);
     // Visible arrows require a Views-drawn shadow, including on macOS.
     new_folder_delegate_->set_shadow(views::BubbleBorder::STANDARD_SHADOW);
     new_folder_delegate_->SetButtons(static_cast<int>(ui::mojom::DialogButton::kNone));
@@ -9119,15 +8897,21 @@ class FilesView : public views::View, public views::TextfieldController, public 
     }
     address_->RequestFocus(); address_->SelectAll(false);
   }
-  ui::ImageModel TabLocationIcon(const Tab& tab) {
+  ui::ImageModel TabLocationIcon(const Tab& tab, const FilesView* single = nullptr) {
     const auto vector = [](const gfx::VectorIcon& icon) {
       return FilesIconImage(icon, ui::kColorSysOnSurfaceSecondary, kTabIconSize);
     };
     const auto network = [&] {
       return network_location_icon_.IsEmpty() ? vector(vector_icons::kDevicesIcon) : network_location_icon_;
     };
+    if (!single && tab.deferred_tree && tab.deferred_tree->FindDict("first"))
+      return vector(tab.deferred_tree->FindBool("vertical").value_or(false) ? kSplitSceneDownIcon : kSplitSceneRightIcon);
+    if (!single && tab.pane_host && !tab.pane_host->children().empty()) {
+      if (auto* split = views::AsViewClass<PaneSplit>(tab.pane_host->children().front().get()))
+        return vector(split->vertical() ? kSplitSceneDownIcon : kSplitSceneRightIcon);
+    }
     auto path = tab.path;
-    if (const auto* pane = tab.active_pane.get()) {
+    if (const auto* pane = single ? single : tab.active_pane.get()) {
       if (pane->network_page_) return network();
       if (pane->IsTagListing()) return vector(kTagsIcon);
       if (pane->search_view_) {
@@ -9192,6 +8976,7 @@ class FilesView : public views::View, public views::TextfieldController, public 
     // content surface. Keep the sidebar and toolbar consistent across tabs.
     SetBackground(std::make_unique<NavigationBackground>());
     toolbar_->SetVisible(pane->HasNavigationChrome());
+    toolbar_refresh_->SetVisible(!pane->network_view_ || pane->BrowsingArchive() || !NetworkPageUrl(pane->network_view_).empty());
     view_toggle_->SetEnabled(true);
     options_button_->SetEnabled(true);
     if (!pane->HasNavigationChrome() && sidebar_drag_start_) {
@@ -9220,6 +9005,8 @@ class FilesView : public views::View, public views::TextfieldController, public 
       back_->SetEnabled(NetworkPageCanGo(pane->network_view_, -1));
       forward_->SetEnabled(pane->archive_view_ || NetworkPageCanGo(pane->network_view_, 1));
       const auto url = NetworkPageUrl(pane->network_view_);
+      // Resume after this navigation pass has installed the active pane's anchor.
+      ResumeNetworkPage(pane->network_view_);
       if (rendered_network_url_ != url) pane->CloseViewOptions();
       const auto style = GetNavigationStyle();
       if (rendered_network_url_ == url && rendered_crumb_pane_ == pane->pane_id_ && rendered_navigation_style_ == style) return;
@@ -9415,6 +9202,7 @@ class FilesView : public views::View, public views::TextfieldController, public 
     view_toggle_->SetAccessibleName(Text(icons ? IDS_CRFILES_LIST : IDS_CRFILES_ICONS));
   }
   void SplitResizeChanged(bool resizing) {
+    tab_model_->drag().InvalidateLayout();
     split_resize_active_ = resizing;
     VisitPanes(Current().pane_host, base::BindRepeating([](bool active, FilesView* pane) {
       if (!pane->ShowsFileList() || !pane->files_->contents()) return;
@@ -9973,7 +9761,7 @@ class FilesView : public views::View, public views::TextfieldController, public 
     files_->SetHorizontalScrollBarMode(options.icons ? views::ScrollView::ScrollBarMode::kDisabled :
         views::ScrollView::ScrollBarMode::kEnabled);
     auto contents = std::make_unique<FileListView>(options.icons, icon_size, minimum_width);
-    contents->SetBottomPadding(tag_id_ == 0 && !BrowsingArchive() ? 0 : footer_->GetPreferredSize({}).height() + 10);
+    contents->SetBottomPadding(tag_id_ == 0 && !BrowsingArchive() ? 0 : PaneFooterLayout::kHeight + 10);
     contents->SetTextCommit(base::BindRepeating(&FilesView::CommitFileName, weak_.GetWeakPtr()));
     contents->SetSelectionCallback(base::BindRepeating(&FilesView::RubberBand, weak_.GetWeakPtr()));
     // Header follows the same column visibility and widths as the data rows.
@@ -10778,47 +10566,41 @@ class FilesView : public views::View, public views::TextfieldController, public 
       visual_flush_timer_.Start(FROM_HERE, base::Milliseconds(16), this, &FilesView::FlushFileVisuals);
     RequestFileVisuals();
   }
+  views::LabelButton* AddFooterAction(PaneFooterModel::Item item, const gfx::VectorIcon& icon,
+                                       int label, base::RepeatingClosure callback) {
+    auto* button = AddIconButton(footer_, icon, label, callback);
+    footer_->SetAction(item, button, std::move(callback));
+    button->SetBorder(views::CreateEmptyBorder(4));
+    button->SetPreferredSize(gfx::Size(PaneFooterLayout::kButton, PaneFooterLayout::kButton));
+    button->SetFocusBehavior(views::View::FocusBehavior::NEVER);
+    button->SetImageModel(views::Button::STATE_DISABLED, FilesIconImage(icon, ui::kColorSysStateDisabled, 20));
+    auto* ink = views::InkDrop::Get(button->ink_drop_view());
+    ink->SetHighlightOpacity(0.18f); ink->SetVisibleOpacity(0.30f);
+    for (auto state : {views::Button::STATE_HOVERED, views::Button::STATE_PRESSED})
+      button->SetImageModel(state, FilesIconImage(icon, ui::kColorSysPrimary, 20));
+    return button;
+  }
   void ConfigureNetworkFooter() {
-    normal_footer_actions_->SetVisible(false); trash_footer_actions_->SetVisible(false);
     footer_folder_name_->SetVisible(false);
-    auto* outer = static_cast<views::BoxLayout*>(footer_controls_->GetLayoutManager());
-    outer->set_cross_axis_alignment(views::BoxLayout::CrossAxisAlignment::kCenter);
-    outer->SetFlexForView(footer_status_, 1);
-    // Retain the ordinary footer's labels and FlexLayout for directory stats.
-    auto* middle = static_cast<views::FlexLayout*>(footer_status_->GetLayoutManager());
-    middle->SetMainAxisAlignment(views::LayoutAlignment::kStart);
-    middle->SetCrossAxisAlignment(views::LayoutAlignment::kCenter);
-    status_->SetHorizontalAlignment(gfx::ALIGN_LEFT);
     status_->SetVerticalAlignment(gfx::ALIGN_MIDDLE);
-    status_->SetBorder(views::CreateEmptyBorder(gfx::Insets::TLBR(0, 6, 0, 0)));
-    status_->SetProperty(views::kMarginsKey, gfx::Insets());
-    auto* left = footer_controls_->AddChildViewAt(std::make_unique<views::View>(), 0);
-    auto* right = footer_controls_->AddChildView(std::make_unique<views::View>());
-    network_footer_left_ = left; network_footer_right_ = right;
-    // Reserve space for actions at the toolbar edges.
-    for (auto* side : {left, right}) {
-      side->SetPreferredSize(gfx::Size(102, 26));
-      auto* layout = side->SetLayoutManager(std::make_unique<views::BoxLayout>(views::BoxLayout::Orientation::kHorizontal, gfx::Insets(), 4));
-      layout->set_cross_axis_alignment(views::BoxLayout::CrossAxisAlignment::kCenter);
-      layout->set_main_axis_alignment(side == left ? views::BoxLayout::MainAxisAlignment::kStart : views::BoxLayout::MainAxisAlignment::kEnd);
-    }
-    auto button = [&](views::View* side, const gfx::VectorIcon& icon, int label, base::RepeatingClosure callback) {
-      auto* action = AddIconButton(side, icon, label, std::move(callback));
-      action->SetBorder(views::CreateEmptyBorder(gfx::Insets::VH(3, 5)));
-      action->SetPreferredSize(gfx::Size(30, 26)); action->SetFocusBehavior(views::View::FocusBehavior::NEVER);
-      auto* ink = views::InkDrop::Get(action->ink_drop_view());
-      ink->SetHighlightOpacity(0.18f); ink->SetVisibleOpacity(0.30f);
-      for (auto state : {views::Button::STATE_HOVERED, views::Button::STATE_PRESSED})
-        action->SetImageModel(state, FilesIconImage(icon, ui::kColorSysPrimary, 20));
-      return action;
-    };
-    network_share_button_ = button(left, vector_icons::kScreenShareIcon, IDS_CRFILES_SHARE_PANE,
+    network_add_ = AddFooterAction(PaneFooterModel::kAdd, vector_icons::kAdd2Icon, IDS_CRFILES_NETWORK_SAVE_LOCATION,
+        base::BindRepeating([](base::WeakPtr<FilesView> pane) { if (pane) AddNetworkLocation(pane->network_view_); }, weak_.GetWeakPtr()));
+    network_refresh_ = AddFooterAction(PaneFooterModel::kRefresh, vector_icons::kRefreshIcon, IDS_CRFILES_REFRESH,
+        base::BindRepeating([](base::WeakPtr<FilesView> pane) { if (pane) RefreshNetworkPage(pane->network_view_); }, weak_.GetWeakPtr()));
+    network_recent_ = AddFooterAction(PaneFooterModel::kRecent, vector_icons::kHistoryIcon, IDS_CRFILES_NETWORK_RECENT,
+        base::BindRepeating([](base::WeakPtr<FilesView> pane) { if (pane) ToggleRecentConnections(pane->network_view_); }, weak_.GetWeakPtr()));
+    for (auto* action : {network_add_.get(), network_refresh_.get(), network_recent_.get(), more_button_.get()})
+      action->SetFocusBehavior(views::View::FocusBehavior::ALWAYS);
+    network_recent_->GetViewAccessibility().SetRole(ax::mojom::Role::kToggleButton);
+    network_discovery_ = footer_->AddChildView(std::make_unique<views::Throbber>(16));
+    footer_->SetPart(PaneFooterModel::kScanning, network_discovery_);
+    network_share_button_ = AddFooterAction(PaneFooterModel::kRemoteShare, vector_icons::kScreenShareIcon, IDS_CRFILES_SHARE_PANE,
         base::BindRepeating(&FilesView::TogglePaneShare, weak_.GetWeakPtr()));
-    network_new_folder_ = button(left, kNewFolderIcon, IDS_CRFILES_NEW_FOLDER,
+    network_new_folder_ = AddFooterAction(PaneFooterModel::kRemoteNew, kNewFolderIcon, IDS_CRFILES_NEW_FOLDER,
         base::BindRepeating(&FilesView::ShowNewFolder, weak_.GetWeakPtr()));
-    network_paste_ = button(left, kContentPasteIcon, IDS_CRFILES_PASTE,
+    network_paste_ = AddFooterAction(PaneFooterModel::kPaste, kContentPasteIcon, IDS_CRFILES_PASTE,
         base::BindRepeating([](base::WeakPtr<FilesView> pane) { if (pane) PasteNetworkPage(pane->network_view_); }, weak_.GetWeakPtr()));
-    network_cancel_ = button(right, kCloseIcon, IDS_CRFILES_CANCEL,
+    AddFooterAction(PaneFooterModel::kCancel, kCloseIcon, IDS_CRFILES_CANCEL,
         base::BindRepeating([](base::WeakPtr<FilesView> pane) { if (pane) CancelNetworkPageOperation(pane->network_view_); }, weak_.GetWeakPtr()));
     SetNetworkPageNewFolderHandler(network_view_, base::BindRepeating(&FilesView::ShowNewFolder, weak_.GetWeakPtr()));
     SetNetworkPageFooter(network_view_, base::BindRepeating(&FilesView::UpdateNetworkFooter, weak_.GetWeakPtr()));
@@ -10827,7 +10609,7 @@ class FilesView : public views::View, public views::TextfieldController, public 
     if (!new_folder_network_url_.empty() &&
         (!state.visible || !state.show_actions || new_folder_network_url_ != NetworkPageUrl(network_view_))) CloseNewFolder();
     const bool visibility_changed = network_footer_visible_ != state.visible;
-    const bool actions_changed = network_new_folder_->GetVisible() != state.show_actions;
+    const bool actions_changed = (network_footer_model_.page == PaneFooterModel::Page::kRemote) != state.show_actions;
     const bool summary_changed = network_summary_ != state.show_summary;
     network_summary_ = state.show_summary;
     auto* shell = root_ ? root_.get() : this;
@@ -10848,7 +10630,7 @@ class FilesView : public views::View, public views::TextfieldController, public 
       const auto location = ParseRemoteLocation(url);
       const auto name = location ? base::UTF8ToUTF16(location->share.empty() ? location->server :
           location->path.empty() ? (IsWebDavServer(location->server) ? location->server : location->share) : location->path.substr(location->path.find_last_of('/') + 1)) :
-          Text(IDS_CRFILES_NETWORK);
+          Text(state.recent ? IDS_CRFILES_NETWORK_RECENT : IDS_CRFILES_NETWORK);
       footer_folder_name_->SetText(name);
       footer_folder_name_->SetTooltipText(url.empty() ? name : base::UTF8ToUTF16(url));
       status_->SetText(compact_footer_ || state.text.empty() ? state.text : u"· " + state.text);
@@ -10857,20 +10639,26 @@ class FilesView : public views::View, public views::TextfieldController, public 
     } else {
       status_->SetText(state.text); status_->SetTooltipText(state.text);
     }
-    network_share_button_->SetVisible(state.show_actions && !IsWebDavServer(network_url));
-    network_new_folder_->SetVisible(state.show_actions);
-    network_paste_->SetVisible(state.show_actions);
+    for (auto* action : {network_add_.get(), network_refresh_.get(), network_recent_.get()}) {
+      action->SetEnabled(!state.busy && (action != network_recent_ || state.has_recent || state.recent));
+    }
+    if (state.recent != !!network_recent_->background())
+      network_recent_->SetBackground(state.recent ? views::CreateRoundedRectBackground(ui::kColorSysPrimaryContainer, 8) : nullptr);
+    network_recent_->GetViewAccessibility().SetCheckedState(state.recent ? ax::mojom::CheckedState::kTrue : ax::mojom::CheckedState::kFalse);
+    const bool animate = state.home && state.scanning && gfx::Animation::ShouldRenderRichAnimation() &&
+                         !gfx::Animation::PrefersReducedMotion();
+    if (network_footer_model_.scanning != animate) {
+      if (animate) network_discovery_->Start();
+      else network_discovery_->Stop();
+    }
+    using Page = PaneFooterModel::Page;
+    network_footer_model_ = {
+        .page = state.home ? Page::kDiscovery : state.show_actions ? Page::kRemote : Page::kMessage,
+        .can_share = state.show_actions && !IsWebDavServer(network_url),
+        .scanning = animate,
+        .cancel = (state.show_actions || state.restoring) && state.busy};
     network_new_folder_->SetEnabled(state.connected && !state.busy && state.can_mkdir);
     network_paste_->SetEnabled(state.connected && !state.busy && state.can_put);
-    network_cancel_->SetVisible(state.show_actions && state.busy);
-    auto* outer = static_cast<views::BoxLayout*>(footer_controls_->GetLayoutManager());
-    // Idle network pages use the same action/info flex ratio as local folders.
-    // Progress and errors start at the left edge of the status area.
-    outer->SetFlexForView(network_footer_left_, state.show_summary ? 1 : 0);
-    outer->SetFlexForView(footer_status_, state.show_summary ? 2 : 1);
-    network_footer_left_->SetPreferredSize(gfx::Size(state.show_summary ? 280 : state.show_actions ? 102 : 0, 26));
-    network_footer_right_->SetPreferredSize(gfx::Size(state.show_actions ? 102 : 0, 26));
-    network_footer_right_->SetVisible(!state.show_summary);
     if (actions_changed) footer_->SetBackground(std::make_unique<FooterBackground>(
         state.show_actions ? kFolderSurfaceColor : ui::kColorSysBase));
     UpdateFooterVisibility();
@@ -10936,14 +10724,14 @@ class FilesView : public views::View, public views::TextfieldController, public 
     const int message = archive_view_->status_resource();
     const auto name = base::UTF8ToUTF16(PaneName());
     const auto path = NavigationPath(DisplayPath());
-    archive_folder_name_->SetVisible(!message);
+    archive_folder_name_->SetVisible(!message && !compact_footer_);
     archive_folder_name_->SetText(name);
     archive_folder_name_->SetTooltipText(path);
     auto* layout = static_cast<views::FlexLayout*>(archive_view_->GetLayoutManager());
     layout->SetMainAxisAlignment(message ? views::LayoutAlignment::kStart : views::LayoutAlignment::kEnd);
     archive_status_->SetHorizontalAlignment(message ? gfx::ALIGN_TO_HEAD : gfx::ALIGN_LEFT);
     archive_status_->SetProperty(views::kMarginsKey, message ? gfx::Insets() : gfx::Insets::TLBR(0, 4, 0, 0));
-    archive_status_->SetText(message ? Text(message) : u"· " + FolderStatusText());
+    archive_status_->SetText(message ? Text(message) : (compact_footer_ ? std::u16string() : u"· ") + FolderStatusText());
     archive_status_->SetTooltipText((message ? std::u16string() : name + u" ") +
         std::u16string(archive_status_->GetText()) + u"\n" + path);
     UpdateFooterVisibility();
@@ -10954,26 +10742,19 @@ class FilesView : public views::View, public views::TextfieldController, public 
     if (network_page_) { UpdateFooterVisibility(); return; }
     auto& tab = Current();
     const auto root = TrashRoot();
-    const bool tag_results = tag_id_ > 0 && IsTagListing();
-    new_folder_button_->SetVisible(!tag_results);
-    more_button_->SetVisible(!tag_results);
     new_folder_button_->SetTooltipText(Text(tag_id_ == 0 ? IDS_CRFILES_TAG_CREATE : IDS_CRFILES_NEW_FOLDER));
     new_folder_button_->SetAccessibleName(Text(tag_id_ == 0 ? IDS_CRFILES_TAG_CREATE : IDS_CRFILES_NEW_FOLDER));
     new_folder_button_->SetEnabled(!BrowsingArchive() && (tag_id_ == 0 || !IsTagListing()) && !IsDrivesLocation(tab.path) && tab.path != root && !root.IsParent(tab.path) && !tab.loading);
     search_action_->SetEnabled(!BrowsingArchive() && !tab.loading && !tab.error &&
         ((tag_id_ > 0 && IsTagListing()) || (tab.path.IsAbsolute() && tab.path != root)));
     const bool trash = tab.path == root;
-    const bool toolbar_changed = trash_footer_actions_->GetVisible() != trash;
-    normal_footer_actions_->SetVisible(!trash);
-    trash_footer_actions_->SetVisible(trash);
-    footer_status_->SetVisible(!trash);
+    const bool toolbar_changed = trash_footer_ != trash;
+    trash_footer_ = trash;
     restore_action_->SetEnabled(!trash_busy_ && !tab.loading && !root_->local_operation_busy_ && !tab.selected.empty());
     empty_trash_action_->SetEnabled(!trash_busy_ && !tab.loading && !root_->local_operation_busy_ && !root_->operations_->active() &&
         std::ranges::any_of(tab.entries, [&tab](const Entry& entry) { return !tab.removed.contains(entry.path); }));
     if (toolbar_changed) {
       trash_footer_animation_pending_ = trash;
-      static_cast<views::BoxLayout*>(footer_->GetLayoutManager())->set_inside_border_insets(
-          trash ? gfx::Insets() : gfx::Insets::VH(4, 8));
       if (trash) {
         footer_->SetBackground(views::CreateRoundedRectBackground(ui::kColorSysBaseContainerElevated, 24));
         footer_->SetBorder(views::CreateRoundedRectBorder(1, 24, ui::kColorSysOutline));
@@ -11033,18 +10814,8 @@ class FilesView : public views::View, public views::TextfieldController, public 
     if (root_->ActivePane() == this) root_->SyncNavigation();
   }
   void UpdateArchiveFooterControls() {
-    const bool archive = BrowsingArchive();
-    const bool show_folder_actions = archive || !(tag_id_ > 0 && IsTagListing());
-    new_folder_button_->SetVisible(show_folder_actions);
-    more_button_->SetVisible(show_folder_actions);
-    normal_footer_actions_->SetVisible(archive || (!network_page_ && Current().path != TrashRoot()));
-    normal_footer_actions_->SetEnabled(!archive);
-    // Reserve only the width of the disabled buttons beside the archive status.
-    normal_footer_actions_->SetPreferredSize(archive ? std::nullopt : std::optional(kFolderActionsSize));
-    static_cast<views::BoxLayout*>(footer_->GetLayoutManager())->SetFlexForView(normal_footer_actions_, archive ? 0 : 1);
-    footer_controls_->SetVisible(!archive);
-    archive_view_->SetVisible(archive);
     UpdateShareButton();
+    UpdateFooterVisibility();
   }
   void DisplayArchive() {
     SaveScroll();
@@ -11095,6 +10866,7 @@ class FilesView : public views::View, public views::TextfieldController, public 
     archive_folder_name_ = nullptr;
     archive_status_ = nullptr;
     archive_view_ = nullptr;
+    footer_->SetPart(PaneFooterModel::kArchiveStatus, nullptr);
     page->parent()->RemoveChildViewT(page);
     root_->SyncNavigation();
   }
@@ -11132,7 +10904,7 @@ class FilesView : public views::View, public views::TextfieldController, public 
           pane->OpenLocalFile(path, true);
         }, weak_.GetWeakPtr())));
     CreateFooterLabels(archive_view_, archive_folder_name_, archive_status_);
-    static_cast<views::BoxLayout*>(footer_->GetLayoutManager())->SetFlexForView(archive_view_, 1);
+    footer_->SetPart(PaneFooterModel::kArchiveStatus, archive_view_);
     DisplayArchive();
   }
   void Open(base::FilePath path, bool directory) {
@@ -11448,7 +11220,9 @@ class FilesView : public views::View, public views::TextfieldController, public 
   raw_ptr<views::View> split_preview_ = nullptr;
   std::unique_ptr<views::BoundsAnimator> split_preview_animator_;
   bool split_preview_shown_ = false;
-  raw_ptr<views::View> footer_ = nullptr, drop_highlight_ = nullptr;
+  raw_ptr<PaneFooterView> footer_ = nullptr;
+  raw_ptr<PaneGrip> pane_grip_ = nullptr;
+  raw_ptr<views::View> drop_highlight_ = nullptr;
   base::OneShotTimer footer_hide_timer_;
   base::CallbackListSubscription dialog_changes_;
   base::OneShotTimer footer_pointer_timer_;
@@ -11544,8 +11318,11 @@ class FilesView : public views::View, public views::TextfieldController, public 
   raw_ptr<FilesView> root_ = nullptr;
   raw_ptr<views::View> split_host_ = nullptr;
   bool pane_can_close_ = false;
+  bool resume_directory_ = false;
+#if BUILDFLAG(IS_MAC)
+  bool attached_once_ = false;
+#endif
   raw_ptr<views::LabelButton> more_button_ = nullptr;
-  raw_ptr<views::View> footer_controls_ = nullptr;
   raw_ptr<views::View> footer_status_ = nullptr;
   raw_ptr<views::Label> footer_folder_name_ = nullptr;
   std::unique_ptr<ui::SimpleMenuModel> more_menu_model_;
@@ -11612,9 +11389,13 @@ class FilesView : public views::View, public views::TextfieldController, public 
   base::OneShotTimer fullscreen_hide_timer_;
   bool trash_busy_ = false, trash_error_ = false;
   raw_ptr<views::LabelButton> restore_action_ = nullptr, empty_trash_action_ = nullptr;
-  raw_ptr<views::View> normal_footer_actions_ = nullptr, trash_footer_actions_ = nullptr;
-  raw_ptr<views::LabelButton> network_share_button_ = nullptr, network_new_folder_ = nullptr, network_paste_ = nullptr, network_cancel_ = nullptr;
-  raw_ptr<views::View> network_footer_left_ = nullptr, network_footer_right_ = nullptr;
+  raw_ptr<views::View> trash_footer_actions_ = nullptr;
+  int trash_label_width_ = 0;
+  bool trash_footer_ = false;
+  raw_ptr<views::LabelButton> network_share_button_ = nullptr, network_new_folder_ = nullptr, network_paste_ = nullptr;
+  raw_ptr<views::LabelButton> network_add_ = nullptr, network_refresh_ = nullptr, network_recent_ = nullptr;
+  raw_ptr<views::Throbber> network_discovery_ = nullptr;
+  PaneFooterModel network_footer_model_{.page = PaneFooterModel::Page::kMessage};
   views::ViewTracker network_address_anchor_;
   views::ViewTracker network_breadcrumb_;
   bool network_footer_visible_ = false, network_footer_busy_ = false;
@@ -11659,7 +11440,7 @@ class FilesView : public views::View, public views::TextfieldController, public 
   raw_ptr<views::View> path_area_ = nullptr;
   raw_ptr<AnimatedScrollView> files_ = nullptr;
   raw_ptr<PathTextfield> address_ = nullptr;
-  raw_ptr<views::LabelButton> back_ = nullptr, forward_ = nullptr;
+  raw_ptr<views::LabelButton> back_ = nullptr, forward_ = nullptr, toolbar_refresh_ = nullptr;
   raw_ptr<views::Label> status_ = nullptr;
   std::shared_ptr<NearbySharing> sharing_;
   std::map<base::FilePath, base::WeakPtr<views::Button>> file_buttons_;
@@ -11729,6 +11510,7 @@ class FilesView : public views::View, public views::TextfieldController, public 
 BEGIN_METADATA(FilesView)
 END_METADATA
 #include "crFiles/crfiles_tab_model.inc"
+#include "crFiles/workspace/pane_workspace.inc"
 
 class FilesDelegate : public views::WidgetDelegate {
  public:
@@ -11765,38 +11547,24 @@ class FilesDelegate : public views::WidgetDelegate {
 };
 }
 namespace {
-struct NetworkDisplayItem {
-  std::string name, id;
-  bool directory;
-  uint64_t size;
-  base::Time modified, created;
-};
-void AddRemoteRow(FileListView* contents, const NetworkDisplayItem& item, size_t index,
-    size_t total, bool icons, int icon_size, bool devices, NetworkColumns columns, const FileIcon& image,
-    views::ContextMenuController* menu, base::RepeatingCallback<void(std::string, bool)> open, NetworkSelect select) {
+void AddRemoteRow(FileListView* contents, const mojom::RemoteEntry& item, size_t index,
+    size_t total, bool icons, int icon_size, NetworkColumns columns,
+    views::ContextMenuController* menu, NetworkSelect select) {
     const std::array visible = {columns.size, columns.type, columns.modified, columns.created};
     auto* row = contents->AddChildView(std::make_unique<FileRow>(icons));
     row->SetAccessibleName(base::UTF8ToUTF16(item.name));
     row->set_context_menu_controller(menu);
     row->SetVirtualPosition(index, total);
-    row->SetTooltipCallback(base::BindRepeating([](std::string text) { return base::UTF8ToUTF16(text); }, devices ? item.id : item.name));
+    row->SetTooltipCallback(base::BindRepeating([](std::string text) { return base::UTF8ToUTF16(text); }, item.name));
     row->SetCallback(base::BindRepeating(
-        [](FileListView* owner, FileRow* selected, base::RepeatingCallback<void(std::string, bool)> open,
-           std::string id, bool directory, bool device,
-           base::RepeatingCallback<void(size_t, bool, const ui::Event&)> select, const ui::Event& event) {
-          if (!select) for (const auto& child : owner->children()) {
-            if (auto* row = views::AsViewClass<FileRow>(child.get()))
-              row->SetBackground(row == selected ? views::CreateRoundedRectBackground(ui::kColorSysSurfaceVariant, 8) : nullptr);
-          }
-          const bool single = directory && (device || GetFileViewPreferences().single_click_folders) && event.IsMouseEvent() &&
+        [](FileListView* owner, FileRow* selected, bool directory, NetworkSelect on_select, const ui::Event& event) {
+          const bool single = directory && GetFileViewPreferences().single_click_folders && event.IsMouseEvent() &&
               event.AsMouseEvent()->IsOnlyLeftMouseButton() && !event.IsControlDown() &&
               !event.IsCommandDown() && !event.IsShiftDown() && !event.IsAltDown();
           const bool activate = single || (event.IsMouseEvent() && event.AsMouseEvent()->GetClickCount() == 2) ||
               (event.IsKeyEvent() && event.AsKeyEvent()->key_code() == ui::VKEY_RETURN);
-          if (select) {
-            if (auto current = owner->IndexOf(selected)) select.Run(*current, activate, event);
-          } else if (activate) open.Run(std::move(id), directory);
-        }, base::Unretained(contents), base::Unretained(row), open, item.id, item.directory, devices, select));
+          if (auto current = owner->IndexOf(selected)) on_select.Run(*current, activate, event);
+        }, base::Unretained(contents), base::Unretained(row), item.directory, select));
     auto* layout = row->SetLayoutManager(std::make_unique<views::BoxLayout>(icons ?
         views::BoxLayout::Orientation::kVertical : views::BoxLayout::Orientation::kHorizontal,
         gfx::Insets(icons ? 2 : 0), icons ? 4 : 0));
@@ -11807,8 +11575,8 @@ void AddRemoteRow(FileListView* contents, const NetworkDisplayItem& item, size_t
     button->SetFocusBehavior(views::View::FocusBehavior::NEVER);
     views::InkDrop::Get(button->ink_drop_view())->SetMode(views::InkDropHost::InkDropMode::OFF);
     if (!icons) { button->SetHorizontalAlignment(gfx::ALIGN_LEFT); layout->SetFlexForView(button, 1); }
-    const auto& fallback = devices ? vector_icons::kDevicesIcon : item.directory ? vector_icons::kFolderOpenIcon : vector_icons::kInsertDriveFileOutlineOldIcon;
-    button->SetFileImage(image.isNull() ? FilesIconImage(fallback, ui::kColorSysOnSurface, icon_size) : image.Model());
+    const auto& fallback = item.directory ? vector_icons::kFolderOpenIcon : vector_icons::kInsertDriveFileOutlineOldIcon;
+    button->SetFileImage(FilesIconImage(fallback, ui::kColorSysOnSurface, icon_size));
     if (!icons) {
       for (size_t i = 0; i < visible.size(); ++i) {
         if (!visible[i]) continue;
@@ -11845,64 +11613,7 @@ int RemoteMinimumWidth(const NetworkColumns& columns) {
       (columns.created ? columns.widths[4] : 0);
 }
 }  // namespace
-namespace {
-class DeviceGroups final : public views::View {
-  METADATA_HEADER(DeviceGroups, views::View)
- public:
-  DeviceGroups();
-  ~DeviceGroups() override;
-  std::vector<raw_ptr<views::View>> devices;
-};
-DeviceGroups::DeviceGroups() {
-  SetLayoutManager(std::make_unique<views::BoxLayout>(
-      views::BoxLayout::Orientation::kVertical, gfx::Insets::VH(8, 4), 6));
-}
-DeviceGroups::~DeviceGroups() = default;
-BEGIN_METADATA(DeviceGroups)
-END_METADATA
-}
-std::unique_ptr<views::View> CreateNetworkDevicesView(const std::vector<mojom::RemoteServerPtr>& servers,
-    const std::set<std::string>& discovered, bool icons, int icon_size, const FileIcon& image,
-    views::ContextMenuController* menu, base::RepeatingCallback<void(std::string)> open) {
-  auto contents = std::make_unique<DeviceGroups>();
-  contents->devices.resize(servers.size());
-  auto saved = SavedNetworkLocations();
-  auto activate = base::BindRepeating([](base::RepeatingCallback<void(std::string)> callback,
-      std::string address, bool) { callback.Run(std::move(address)); }, std::move(open));
-  for (bool pinned : {true, false}) {
-    std::vector<size_t> members;
-    for (size_t i = 0; i < servers.size(); ++i)
-      if (saved.contains(servers[i]->url) == pinned) members.push_back(i);
-    if (members.empty()) continue;
-    auto* header = contents->AddChildView(std::make_unique<views::Label>(
-        Text(pinned ? IDS_CRFILES_SAVED_LOCATIONS : IDS_CRFILES_DISCOVERED)));
-    header->SetHorizontalAlignment(gfx::ALIGN_LEFT);
-    header->SetEnabledColor(ui::kColorSysOnSurfaceSubtle);
-    auto* group = contents->AddChildView(std::make_unique<FileListView>(icons, icon_size, 0));
-    group->SetEmbeddedGroup(header->GetPreferredSize({}).height() + 6);
-    group->SetItemCount(members.size());
-    for (size_t i = 0; i < members.size(); ++i) {
-      const auto& server = servers[members[i]];
-      AddRemoteRow(group, {server->name, server->url, true, 0, {}, {}}, i,
-          members.size(), icons, icon_size, true, {false, false, false, false}, image, menu, activate, {});
-      auto* row = group->RowAt(i);
-      contents->devices[members[i]] = row;
-      const auto location = ParseRemoteLocation(server->url);
-      std::u16string protocol = IsWebDavServer(server->url) ? u"WebDAV" : u"SMB";
-      if (pinned && location && !discovered.contains(location->server))
-        protocol += u" · " + Text(IDS_CRFILES_NOT_DISCOVERED);
-      auto* badge = row->AddChildView(std::make_unique<views::Label>(protocol));
-      badge->SetCanProcessEventsWithinSubtree(false);
-      badge->SetElideBehavior(gfx::ELIDE_TAIL);
-      badge->SetBackground(views::CreateRoundedRectBackground(ui::kColorSysSecondaryContainer, 8));
-      badge->SetEnabledColor(ui::kColorSysOnSecondaryContainer);
-      badge->SetBorder(views::CreateEmptyBorder(gfx::Insets::VH(1, 6)));
-      if (icons) static_cast<views::BoxLayout*>(row->GetLayoutManager())->SetFlexForView(row->children().front().get(), 1);
-      row->SetAccessibleName(base::UTF8ToUTF16(server->name) + u" " + protocol);
-    }
-  }
-  return contents;
-}
+#include "crFiles/network/device_groups.inc"
 std::unique_ptr<views::View> CreateNetworkFilesView(size_t count, bool icons, int icon_size,
     NetworkColumns columns, views::ContextMenuController* menu, int mode,
     base::RepeatingCallback<void(int)> sort, NetworkResize resize, base::RepeatingClosure viewport,
@@ -11998,8 +11709,7 @@ std::vector<size_t> PopulateNetworkRows(views::View* contents, const RemoteRows&
     for (auto i : layout->MissingItems(first, last)) {
       if (i >= entries.size() || (overscan && base::TimeTicks::Now() >= deadline)) break;
       const auto& entry = *entries[i];
-      AddRemoteRow(layout, {entry.name, entry.name, entry.directory, entry.size, entry.modified, entry.created},
-          i, entries.size(), icons, icon_size, false, columns, {}, menu, {}, select);
+      AddRemoteRow(layout, entry, i, entries.size(), icons, icon_size, columns, menu, select);
       added.push_back(i);
     }
   };
@@ -12066,7 +11776,7 @@ std::optional<size_t> NetworkFileIndex(views::View* contents, views::View* sourc
 }
 views::View* NetworkFileNameAnchor(views::View* contents, size_t index) {
   if (auto* groups = views::AsViewClass<DeviceGroups>(contents))
-    return index < groups->devices.size() ? groups->devices[index].get() : nullptr;
+    return index < groups->devices.size() ? groups->devices[index]->NameAnchor() : nullptr;
   auto* layout = views::AsViewClass<FileListView>(contents);
   auto* row = layout ? layout->RowAt(index) : nullptr;
   if (!row || row->children().empty()) return nullptr;
@@ -12096,8 +11806,7 @@ void SetNetworkFileImage(views::View* contents, size_t index, const FileIcon& im
 void SetNetworkDevicesImage(views::View* contents, const FileIcon& image) {
   auto* groups = views::AsViewClass<DeviceGroups>(contents);
   if (!groups || image.isNull()) return;
-  for (auto& row : groups->devices)
-    static_cast<FileButton*>(row->children().front().get())->SetFileImage(image.Model());
+  for (auto& row : groups->devices) row->SetDeviceIcon(image);
 }
 std::unique_ptr<views::View> CreateCrFilesTabStrip(views::Widget* widget, libcr::TabStripMenu& menu) {
   return g_contents->CreateTabs(widget, menu);

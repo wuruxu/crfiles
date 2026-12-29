@@ -22,7 +22,7 @@ struct RemotePeer {
   std::string host;
   std::string address;
   uint16_t port = 0;
-  std::string dav_path, user;
+  std::string dav_path, user, device_kind;
   bool operator==(const RemotePeer&) const = default;
 };
 

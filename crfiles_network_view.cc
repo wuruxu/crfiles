@@ -8,7 +8,10 @@
 #include "crFiles/ui/scroll/animated_scroll_view.h"
 #include "crFiles/crfiles_tab_preview.h"
 #include "crFiles/crfiles_network_transfer.h"
-#include "crFiles/network/credentials.h"
+#include "crFiles/network/remote_credential_resolver.h"
+#include "crFiles/network/device_catalog.h"
+#include "ui/base/models/simple_combobox_model.h"
+#include "ui/views/controls/combobox/combobox.h"
 #include "crFiles/network/remote_connection_bubble.h"
 #include "crFiles/operations/file_operation_manager.h"
 #include "crFiles/crfiles_dialog.h"
@@ -259,23 +262,6 @@ bool Previewable(const std::string& name) {
   const auto lower = base::ToLowerASCII(name);
   return lower.ends_with(".jpg") || lower.ends_with(".jpeg") || lower.ends_with(".png") || lower.ends_with(".webp");
 }
-void MergeSavedLocations(std::vector<mojom::RemoteServerPtr>& servers) {
-  auto saved = SavedNetworkLocations();
-  std::vector<mojom::RemoteServerPtr> pinned;
-  for (const auto [url, record] : saved) {
-    auto location = ParseRemoteLocation(std::string(url));
-    if (!location || !RemoteEnabled(location->server) || !record.is_dict()) continue;
-    auto* user = record.GetDict().FindString("user");
-    std::string label = location->server;
-    if (!location->share.empty() && !IsWebDavServer(location->server)) label += "/" + location->share;
-    if (!location->path.empty()) label += "/" + location->path;
-    std::erase_if(servers, [&](const auto& server) { return server->url == url; });
-    if (auto* alias = record.GetDict().FindString("alias"); alias && !alias->empty()) label = *alias;
-    pinned.push_back(mojom::RemoteServer::New(label, location->server, IsWebDavServer(location->server) ? 443 : 445,
-        location->Url(), user ? *user : std::string()));
-  }
-  servers.insert(servers.begin(), std::make_move_iterator(pinned.begin()), std::make_move_iterator(pinned.end()));
-}
 bool LaunchMedia(const std::string& url) {
   const GURL local(url);
   if (!local.is_valid() || !local.SchemeIs("http") || local.host() != "127.0.0.1" ||
@@ -360,8 +346,6 @@ class NetworkPage : public views::View,
     auto* actions = actions_.get();
     auto* action_layout = actions->SetLayoutManager(std::make_unique<views::BoxLayout>(views::BoxLayout::Orientation::kHorizontal, gfx::Insets(), 8));
     action_layout->SetFlexForView(actions->AddChildView(std::make_unique<views::View>()), 1);
-    add_location_ = Button(actions, IDS_CRFILES_NETWORK_SAVE_LOCATION,
-        base::BindRepeating(&NetworkPage::EditLocation, base::Unretained(this), std::string()));
     reconnect_ = Button(actions, IDS_CRFILES_OPERATIONS_RETRY,
         base::BindRepeating(&NetworkPage::Refresh, base::Unretained(this)));
     reconnect_->SetVisible(false);
@@ -396,7 +380,7 @@ class NetworkPage : public views::View,
     auto first = VisibleNetworkRows(list_).first;
     if (first >= count) first = 0;
     for (size_t i = first; i < count && preview.items.size() < limit; ++i) {
-      const auto& name = connected_ ? Visible()[i]->name : servers_[i]->name;
+      const auto& name = connected_ ? Visible()[i]->name : servers_[i].name;
       const auto& icon = !connected_ ? vector_icons::kDevicesIcon : Visible()[i]->directory ?
           vector_icons::kFolderOpenIcon : vector_icons::kInsertDriveFileOutlineOldIcon;
       preview.items.push_back({base::UTF8ToUTF16(name), FilesIconImage(icon, ui::kColorSysOnSurface, 18),
@@ -427,7 +411,19 @@ class NetworkPage : public views::View,
         base::BindOnce(&NetworkPage::FolderCreated, weak_.GetWeakPtr()));
   }
   void CancelOperation() { if (busy_) Cancel(); }
+  void AddLocation() { EditLocation({}); }
+  void ToggleRecent() {
+    if (device_mode_ || busy_ || (!recent_ && !HasRecentConnections())) return;
+    CloseFileMenu();
+    CloseConnection();
+    recent_ = !recent_;
+    RefreshCatalog(true);
+  }
   void Stop() {
+    restore_ = RestorePhase::kNone;
+    resume_posted_ = prompt_pending_ = false;
+    restore_source_.clear();
+    rejected_login_ = false;
     reconnect_timer_.Stop(); offline_ = false; reconnect_attempts_ = 0;
     StopWatch(); automatic_reload_ = false; ordering_ = finish_pending_ = marquee_active_ = false; rebuild_ = true; navigation_.Reset();
     StopThumbnails(); thumbnails_.Clear();
@@ -440,7 +436,7 @@ class NetworkPage : public views::View,
     if (cancel_sort_) *cancel_sort_ = true;
     snapshot_.reset(); ++order_id_; viewport_timer_.Stop(); apply_timer_.Stop(); selected_.clear(); anchor_.reset(); cursor_.reset(); ++listing_generation_;
     CloseConnection(false);
-    weak_.InvalidateWeakPtrs(); poll_.Stop(); deadline_.Stop(); empty_.Stop();
+    weak_.InvalidateWeakPtrs(); poll_.Stop(); deadline_.Stop(); empty_.Stop(); discovery_feedback_.Stop();
     connection_.Stop(); running_ = false; connected_ = false; busy_ = false; discovering_ = false; refresh_requested_ = false; download_.reset();
     pending_history_ = -1; icon_loading_ = false;
     ++directory_request_; reading_pages_ = false;
@@ -456,6 +452,16 @@ class NetworkPage : public views::View,
       reconnect_attempts_ = 0;
       if (credentials_needed_) ShowCredentials();
       else Reconnect();
+      return;
+    }
+    if (restore_ == RestorePhase::kRetry || restore_ == RestorePhase::kPending) {
+      restore_ = RestorePhase::kPending;
+      Resume();
+      return;
+    }
+    if (restore_ == RestorePhase::kSignIn) {
+      prompt_pending_ = false;
+      ShowCredentials();
       return;
     }
     if (credentials_needed_) { ShowCredentials(); return; }
@@ -513,18 +519,42 @@ class NetworkPage : public views::View,
   }
   std::vector<std::string> History() const { return history_; }
   int SavedScroll() const { return restored_scroll_.value_or(std::max(0, static_cast<int>(scroll_->CurrentOffset().y()))); }
-  void Prompt(const std::string& address, int scroll = 0) {
+  void PrepareTarget(const RemoteLocation& location, int scroll) {
+    Stop();
+    device_mode_ = true;
+    restored_scroll_ = std::clamp(scroll, 0, 100000000);
+    server_address_ = location.server; share_ = location.share; path_ = location.path;
+    credential_url_ = location.Url();
+    ResetList();
+  }
+  void Prompt(const std::string& address) {
     const auto location = ParseRemoteLocation(address);
     if (!location || !RemoteEnabled(location->server)) return;
-    restored_scroll_ = std::clamp(scroll, 0, 100000000);
-    Stop(); device_mode_ = true; credentials_needed_ = true;
-    server_address_ = location->server; share_ = location->share; path_ = location->path;
-    credential_url_ = location->Url(); ResetList(); SetStatus({}); Busy(false);
+    PrepareTarget(*location, 0);
+    credentials_needed_ = true;
+    SetStatus({}); Busy(false);
     base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(FROM_HERE,
         base::BindOnce(&NetworkPage::ShowCredentials, weak_.GetWeakPtr()));
   }
-  void StartConnection(RemoteCredentials credentials) {
+  void Restore(const RemoteLocation& location, int scroll) {
+    PrepareTarget(location, scroll);
+    credentials_needed_ = false;
+    restore_ = RestorePhase::kPending;
+    Resume();
+  }
+  void Resume() {
+    const bool offset_pending = restored_scroll_ && connected_ && !busy_ && !read_failed_;
+    if (resume_posted_ || (restore_ != RestorePhase::kPending && !prompt_pending_ && !offset_pending)) return;
+    resume_posted_ = true;
+    base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(FROM_HERE,
+        base::BindOnce(&NetworkPage::ResumeRestore, weak_.GetWeakPtr()));
+  }
+  void StartConnection(RemoteCredentials credentials, std::string source = {}) {
     Stop(); device_mode_ = true; credentials_needed_ = false; credential_url_.clear();
+    if (!source.empty()) {
+      restore_ = RestorePhase::kConnecting;
+      restore_source_ = std::move(source);
+    }
     credentials_ = credentials;
     server_address_ = credentials.location.server;
     share_ = credentials.location.share; path_ = credentials.location.path;
@@ -803,10 +833,72 @@ class NetworkPage : public views::View,
         }, weak_.GetWeakPtr(), generation, next));
   }
  private:
+  enum class RestorePhase { kNone, kPending, kResolving, kConnecting, kSignIn, kRetry };
+  bool CanResume() const {
+    return IsDrawn() && GetWidget() && GetWidget()->IsVisible() && !GetWidget()->IsMinimized();
+  }
+  void ResumeRestore() {
+    resume_posted_ = false;
+    if (!CanResume() || busy_ || connection_bubble_) return;
+    if (connected_) {
+      RestoreOffset();
+      return;
+    }
+    if (restore_ == RestorePhase::kSignIn && prompt_pending_) {
+      if (!address_anchor_.Run() || IsCrFilesWindowBlockedByModal(GetWidget())) return;
+      prompt_pending_ = false;
+      if (RemoteCredentialResolver::AllowAutomaticPrompt(server_address_)) ShowTargetCredentials(false);
+      return;
+    }
+    if (restore_ != RestorePhase::kPending) return;
+    restore_ = RestorePhase::kResolving;
+    SetStatus(Text(IDS_CRFILES_NETWORK_CONNECTING));
+    Busy(true);
+    RemoteCredentialResolver::Resolve({server_address_, share_, path_},
+        base::BindOnce(&NetworkPage::ResolvedForRestore, weak_.GetWeakPtr()));
+  }
+  void ResolvedForRestore(ResolvedRemoteLogin result) {
+    if (restore_ != RestorePhase::kResolving) return;
+    if (!CanResume()) {
+      restore_ = RestorePhase::kPending;
+      Busy(false);
+      return;
+    }
+    if (!result.login) {
+      EndRestore(result.rejected ? AuthError() : IDS_CRFILES_NETWORK_SIGN_IN_REQUIRED, true, result.rejected);
+      return;
+    }
+    auto& login = *result.login;
+    StartConnection({{server_address_, share_, path_}, std::move(login.user), std::move(login.password),
+                     std::move(login.domain)}, std::move(result.source));
+  }
+  int AuthError() const {
+    return IsWebDavServer(server_address_) ? IDS_CRFILES_DAV_AUTH : IDS_CRFILES_NETWORK_AUTH_ERROR;
+  }
+  void EndRestore(int message, bool sign_in, bool rejected) {
+    // Invalidate the worker and any late vault reply, preserving the requested
+    // URL and scroll offset for a manual retry or successful sign-in.
+    Stop();
+    credential_url_ = Url();
+    restore_ = sign_in ? RestorePhase::kSignIn : RestorePhase::kRetry;
+    rejected_login_ = rejected;
+    prompt_pending_ = sign_in;
+    SetStatus(Text(message));
+    Busy(false);
+    Resume();
+  }
   void VisibilityChanged(views::View* starting_from, bool is_visible) override {
     views::View::VisibilityChanged(starting_from, is_visible);
+    if (!device_mode_ && list_ && footer_changed_) {
+      if (is_visible && running_) {
+        base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(FROM_HERE,
+            base::BindOnce(&NetworkPage::ResumeDiscovery, weak_.GetWeakPtr()));
+      }
+      UpdateStatusPresentation();
+    }
     if (!is_visible) { CloseFileMenu(); CloseConnection(); StopWatch(); StopThumbnails(); StopPreview(); }
     else {
+      Resume();
       UpdateWatch(); ViewportChanged();
       if (credentials_needed_ && !connection_bubble_) base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
           FROM_HERE, base::BindOnce(&NetworkPage::ShowCredentials, weak_.GetWeakPtr()));
@@ -814,7 +906,7 @@ class NetworkPage : public views::View,
   }
   void AddedToWidget() override {
     views::View::AddedToWidget();
-    observed_widget_.Observe(GetWidget()); UpdateWatch();
+    observed_widget_.Observe(GetWidget()); UpdateWatch(); Resume();
   }
   void RemovedFromWidget() override {
     StopWatch(); observed_widget_.Reset(); views::View::RemovedFromWidget();
@@ -823,9 +915,10 @@ class NetworkPage : public views::View,
     StopWatch(); observed_widget_.Reset();
   }
   void OnWidgetVisibilityChanged(views::Widget*, bool visible) override {
-    if (visible) { UpdateWatch(); ViewportChanged(); } else { StopWatch(); StopThumbnails(); StopPreview(); }
+    if (!device_mode_ && list_ && footer_changed_) UpdateStatusPresentation();
+    if (visible) { Resume(); UpdateWatch(); ViewportChanged(); } else { StopWatch(); StopThumbnails(); StopPreview(); }
   }
-  void OnWidgetShowStateChanged(views::Widget*) override { UpdateWatch(); ViewportChanged(); }
+  void OnWidgetShowStateChanged(views::Widget*) override { Resume(); UpdateWatch(); ViewportChanged(); }
 
   void StopWatch() {
     watch_receiver_.reset(); watch_connection_.Stop();
@@ -921,22 +1014,32 @@ class NetworkPage : public views::View,
     StopWatch(); UpdateWatch(); Changed();
   }
   void CloseConnection(bool update_status = true) {
+    const bool dismissed = !!connection_bubble_;
     const bool canceled = CancelAuthentication();
     connection_bubble_.reset();
+    if (dismissed && update_status && !device_mode_) {
+      // Keep the popup anchor alive until its closing event has unwound.
+      base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(FROM_HERE,
+          base::BindOnce([](base::WeakPtr<NetworkPage> page) {
+            if (page && page->IsDrawn()) page->RefreshCatalog();
+          }, weak_.GetWeakPtr()));
+    }
     if (canceled && update_status) RestoreAuthenticationStatus();
   }
-  void ShowCredentials() {
+  void ShowCredentials() { ShowTargetCredentials(true); }
+  void ShowTargetCredentials(bool prefill) {
     if (connection_bubble_) return;
     auto location = ParseRemoteLocation(credential_url_.empty() ? Url() : credential_url_);
-    if (location) ShowConnection(address_anchor_.Run(), base::UTF8ToUTF16(server_address_), *location, {});
+    if (location) ShowConnection(address_anchor_.Run(), base::UTF8ToUTF16(server_address_), *location, {}, prefill);
+    if (connection_bubble_ && rejected_login_) connection_bubble_->ShowError(AuthError(), true);
   }
   void ShowConnection(views::View* anchor, const std::u16string& name, const RemoteLocation& location,
-                      const std::string& suggested_user) {
+                      const std::string& suggested_user, bool prefill = true) {
     if (busy_ || !anchor || !anchor->GetWidget() || !GetWidget() || !IsDrawn()) return;
     CloseConnection();
     GetWidget()->LayoutRootViewIfNecessary();
     anchor->ScrollRectToVisible(anchor->GetLocalBounds());
-    connection_bubble_ = RemoteConnectionBubble::Show(anchor, location, name, suggested_user,
+    connection_bubble_ = RemoteConnectionBubble::Show(anchor, location, name, suggested_user, prefill,
         base::BindRepeating(&NetworkPage::BeginAuthentication, weak_.GetWeakPtr()),
         base::BindOnce(&NetworkPage::CloseConnection, weak_.GetWeakPtr(), true));
   }
@@ -985,15 +1088,18 @@ class NetworkPage : public views::View,
     if (device_mode_) { if (connected_) Load({}, {}); else ShowCredentials(); return; }
     Stop(); running_ = false; share_.clear(); path_.clear(); server_address_.clear();
     ResetList();
-    discovered_.clear(); servers_.clear(); SetStatus(Text(IDS_CRFILES_REMOTE_SEARCHING)); Busy(false);
-    MergeSavedLocations(servers_);
-    if (!servers_.empty()) RenderServers();
+    advertised_.clear(); servers_.clear(); SetStatus(Text(IDS_CRFILES_REMOTE_SEARCHING)); Busy(false);
+    RefreshCatalog();
     if (!StartWorker()) { WorkerFailure(IDS_CRFILES_WORKER_START_ERROR); return; }
     ArmDiscoveryTimeout();
     Discover(false);
     poll_.Start(FROM_HERE, base::Seconds(3), base::BindRepeating(&NetworkPage::Discover, base::Unretained(this), false));
   }
   void ArmDiscoveryTimeout() {
+    if (!discovery_feedback_.IsRunning()) {
+      discovery_feedback_.Start(FROM_HERE, base::Seconds(8), this, &NetworkPage::UpdateStatusPresentation);
+      UpdateStatusPresentation();
+    }
     if (!servers_.empty() || empty_.IsRunning()) return;
     SetStatus(Text(IDS_CRFILES_REMOTE_SEARCHING));
     empty_.Start(FROM_HERE, base::Seconds(8), base::BindOnce([](base::WeakPtr<NetworkPage> page) {
@@ -1002,6 +1108,10 @@ class NetworkPage : public views::View,
     }, weak_.GetWeakPtr()));
   }
   void Cancel() {
+    if (restore_ == RestorePhase::kResolving || restore_ == RestorePhase::kConnecting) {
+      EndRestore(IDS_CRFILES_CANCELED, false, false);
+      return;
+    }
     if (offline_) {
       reconnect_attempts_ = 3;
       WorkerFailure(IDS_CRFILES_CANCELED); return;
@@ -1021,6 +1131,12 @@ class NetworkPage : public views::View,
         credentials_.domain, share_, path_, base::BindOnce(&NetworkPage::Loaded, weak_.GetWeakPtr(), share_, path_));
   }
   void WorkerFailure(int reason) {
+    if (device_mode_ && !connected_ && reason != IDS_CRFILES_CANCELED && !authenticating_)
+      RecordNetworkConnection(Url(), false);
+    if (restore_ == RestorePhase::kConnecting) {
+      EndRestore(reason, false, false);
+      return;
+    }
     if (device_mode_ && snapshot_ && !authenticating_) {
       // The previous snapshot is still useful. Never replay the interrupted
       // operation. Only reconnect and enumerate the current directory.
@@ -1055,14 +1171,25 @@ class NetworkPage : public views::View,
     }
     auto notice = std::move(delete_notice_);
     Stop(); running_ = false;
-    Busy(false); ResetList();
+    if (device_mode_) ResetList();
+    else {
+      advertised_.clear();
+      RefreshCatalog(true);
+    }
+    Busy(false);
     SetStatus(notice.empty() ? Text(reason) : std::move(notice));
+  }
+  void ResumeDiscovery() {
+    if (device_mode_ || !running_ || !IsDrawn()) return;
+    RefreshCatalog();
+    Discover(false);
   }
   void Discover(bool refresh) {
     if (refresh) LOG(INFO) << "Network page refresh requested; running=" << running_
                            << "; pending=" << discovering_;
     refresh_requested_ |= refresh;
     if (!running_ || device_mode_ || connected_ || busy_ || discovering_) return;
+    if (!refresh_requested_ && !IsDrawn() && !discovery_feedback_.IsRunning()) return;
     discovering_ = true; Watchdog();
     connection_.discovery()->Discover(std::exchange(refresh_requested_, false), base::BindOnce([](base::WeakPtr<NetworkPage> page, std::vector<mojom::RemoteServerPtr> servers) {
       if (!page) return;
@@ -1072,17 +1199,8 @@ class NetworkPage : public views::View,
       // Keep the device serving as the connection bubble's anchor alive.
       // The next poll applies discovery changes after the bubble closes.
       if (page->connection_bubble_ || (page->menu_runner_ && page->menu_runner_->IsRunning())) return;
-      std::set<std::string> discovered;
-      for (const auto& server : servers)
-        if (auto parsed = ParseRemoteLocation(server->url)) discovered.insert(parsed->server);
-      const bool same = discovered == page->discovered_;
-      page->discovered_ = std::move(discovered);
-      MergeSavedLocations(servers);
-      // Do not replace controls while a pointer event is being dispatched.
-      if (same && page->servers_.size() == servers.size() && std::ranges::equal(page->servers_, servers,
-          [](const auto& a, const auto& b) { return a->name == b->name && a->url == b->url && a->user == b->user; })) return;
-      LOG(INFO) << "Network page received server count=" << servers.size();
-      page->servers_ = std::move(servers); page->RenderServers();
+      page->advertised_ = std::move(servers);
+      if (page->IsDrawn()) page->RefreshCatalog();
     }, weak_.GetWeakPtr()));
   }
   void ResetList() {
@@ -1103,12 +1221,16 @@ class NetworkPage : public views::View,
     auto text = drop_text_.empty() ? status_text_ : drop_text_;
     status_->SetText(text);
     const bool show_state = !offline_ && !connected_ && (device_mode_ || servers_.empty()) && !text.empty();
-    UpdateFileState(state_, show_state ? text : std::u16string(), show_state && !busy_ && device_mode_);
+    const bool sign_in = restore_ == RestorePhase::kSignIn;
+    const bool restoring = restore_ == RestorePhase::kResolving || restore_ == RestorePhase::kConnecting;
+    UpdateFileState(state_, show_state ? text : std::u16string(),
+                    show_state && !busy_ && device_mode_ && (!sign_in || rejected_login_) && !restoring);
     scroll_->SetVisible(!show_state);
     status_->SetVisible(!show_state && !has_footer && !text.empty());
-    reconnect_->SetVisible(offline_ && !busy_);
-    add_location_->SetVisible(!device_mode_ && !busy_);
-    actions_->SetVisible(!device_mode_ || (offline_ && !busy_) || (busy_ && !has_footer));
+    const bool retry = !busy_ && (offline_ || restore_ == RestorePhase::kRetry || sign_in);
+    if (retry) reconnect_->SetText(Text(sign_in ? IDS_CRFILES_NETWORK_CONNECT : IDS_CRFILES_OPERATIONS_RETRY));
+    reconnect_->SetVisible(retry);
+    actions_->SetVisible(retry || (busy_ && !has_footer));
     if (!has_footer) return;
     const bool blocking = busy_ && !automatic_reload_;
     const bool summary = (!device_mode_ || connected_) && !blocking && text.empty();
@@ -1128,13 +1250,23 @@ class NetworkPage : public views::View,
       } else if (!device_mode_ && !servers_.empty())
         text = base::NumberToString16(servers_.size()) + u" " + Text(IDS_CRFILES_ITEMS);
     }
-    footer_changed_.Run(NetworkFooterState{!show_state || blocking, blocking, connected_, shared_directory, summary, std::move(text),
-        WriteAccess(), !capabilities_ || capabilities_->can_mkdir, !capabilities_ || capabilities_->can_put});
+    if (show_state && !device_mode_) text.clear();
+    has_recent_ = !device_mode_ && HasRecentConnections();
+    footer_changed_.Run(NetworkFooterState{
+        .visible = !device_mode_ || !show_state || blocking,
+        .busy = blocking, .connected = connected_, .show_actions = shared_directory && !restoring,
+        .show_summary = summary, .text = std::move(text), .write_access = WriteAccess(),
+        .can_mkdir = !capabilities_ || capabilities_->can_mkdir,
+        .can_put = !capabilities_ || capabilities_->can_put,
+        .home = !device_mode_, .scanning = discovery_feedback_.IsRunning() && IsDrawn(),
+        .has_recent = has_recent_, .recent = !device_mode_ && recent_, .restoring = restoring});
   }
   void EditLocation(std::string previous) {
     if (busy_ || device_mode_) return;
     auto dialog = std::make_unique<views::DialogDelegate>();
-    dialog->SetTitle(Text(IDS_CRFILES_NETWORK_SAVE_LOCATION));
+    auto saved = SavedNetworkLocations();
+    const auto* record = saved.FindDict(previous);
+    dialog->SetTitle(Text(record ? IDS_CRFILES_EDIT_LOCATION : IDS_CRFILES_NETWORK_SAVE_LOCATION));
     auto form = std::make_unique<views::View>();
     form->SetLayoutManager(std::make_unique<views::BoxLayout>(views::BoxLayout::Orientation::kVertical, gfx::Insets(16), 10));
     auto field = [&](int id) {
@@ -1148,29 +1280,46 @@ class NetworkPage : public views::View,
     address->SetText(base::UTF8ToUTF16(previous));
     address->SetPlaceholderText(u"smb://  ·  webdavs://");
     auto* alias = field(IDS_CRFILES_DISPLAY_NAME);
-    auto saved = SavedNetworkLocations();
-    if (auto* record = saved.FindDict(previous); record && record->FindString("alias"))
+    if (record && record->FindString("alias"))
       alias->SetText(base::UTF8ToUTF16(*record->FindString("alias")));
+    const auto* kind = record ? record->FindString("device_kind") : nullptr;
+    size_t selected_icon = 0;
+    std::vector<ui::SimpleComboboxModel::Item> choices;
+    for (const auto& choice : kDeviceIcons) {
+      if (kind && choice.kind == *kind) selected_icon = choices.size();
+      choices.emplace_back(choice.title.empty() ? Text(IDS_CRFILES_NETWORK_AUTO_ICON) : std::u16string(choice.title),
+                           std::u16string(), FileTypeImage(choice.asset, 20));
+    }
+    auto* icon = form->AddChildView(std::make_unique<views::Combobox>(
+        std::make_unique<ui::SimpleComboboxModel>(std::move(choices))));
+    icon->SetAccessibleName(Text(IDS_CRFILES_NETWORK_ICON));
+    icon->SetSelectedIndex(selected_icon);
     auto* error = form->AddChildView(std::make_unique<views::Label>());
     error->SetEnabledColor(ui::kColorSysError);
     error->SetMultiLine(true);
     error->SetVisible(false);
     dialog->SetInitiallyFocusedView(address);
     dialog->SetAcceptCallbackWithClose(base::BindRepeating([](base::WeakPtr<NetworkPage> page,
-        std::string original, views::Textfield* url, views::Textfield* name, views::Label* warning) {
+        std::string original, views::Textfield* url, views::Textfield* name, views::Combobox* picker, views::Label* warning) {
       if (!page) return true;
       auto parsed = ParseRemoteLocation(base::UTF16ToUTF8(url->GetText()));
       const bool valid = parsed && RemoteEnabled(parsed->server);
       if (!valid || name->GetText().size() > 128 ||
-          !EditNetworkLocation(original, parsed->Url(), base::UTF16ToUTF8(name->GetText()))) {
+          !EditNetworkLocation(original, parsed->Url(), base::UTF16ToUTF8(name->GetText()),
+                               std::string(kDeviceIcons[picker->GetSelectedIndex().value_or(0)].kind))) {
         warning->SetText(Text(valid ? IDS_CRFILES_NETWORK_SAVE_ERROR : IDS_CRFILES_REMOTE_ADDRESS));
         warning->SetVisible(true);
         url->SetInvalid(!valid);
         return false;
       }
-      page->Home();
+      if (!original.empty() && original != parsed->Url()) ForgetRecentConnection(original);
+      page->recent_ = false;
+      page->collapsed_[0] = false;
+      if (page->running_) page->RefreshCatalog(true);
+      else page->Home();
       return true;
-    }, weak_.GetWeakPtr(), previous, base::Unretained(address), base::Unretained(alias), base::Unretained(error)));
+    }, weak_.GetWeakPtr(), previous, base::Unretained(address), base::Unretained(alias),
+       base::Unretained(icon), base::Unretained(error)));
     dialog->SetContentsView(std::move(form));
     ShowCrFilesDialog(std::move(dialog), GetWidget());
   }
@@ -1186,20 +1335,53 @@ class NetworkPage : public views::View,
     if (!location) return;
     for (size_t i = 0; i < servers_.size(); ++i) {
       const auto& server = servers_[i];
-      const auto& endpoint = server->url;
+      const auto& endpoint = server.url;
       if (endpoint != address) continue;
-      ShowConnection(NetworkFileNameAnchor(list_, i), base::UTF8ToUTF16(server->name), *location, server->user);
+      auto* anchor = NetworkFileNameAnchor(list_, i);
+      if (anchor && anchor->IsDrawn()) ShowConnection(anchor, base::UTF8ToUTF16(server.name), *location, server.user);
       return;
     }
   }
-  void RenderServers() {
+  void RefreshCatalog(bool reset = false) {
+    if (device_mode_ || busy_ || connection_bubble_ || (menu_runner_ && menu_runner_->IsRunning())) return;
+    if (!reset && GetWidget() && GetWidget()->HasCapture()) return;
+    if (recent_ && !HasRecentConnections()) { recent_ = false; reset = true; }
+    auto next = BuildDeviceCatalog(advertised_, recent_);
+    if (!reset && servers_ == next) {
+      if (footer_changed_ && HasRecentConnections() != has_recent_) UpdateStatusPresentation();
+      return;
+    }
+    servers_ = std::move(next);
+    RenderServers(reset);
+  }
+  void ReorderDevices(std::string source, std::string target) {
+    if (device_mode_ || busy_ || recent_) return;
+    if (!ReorderSavedDevices(servers_, source, target)) {
+      SetStatus(Text(IDS_CRFILES_NETWORK_SAVE_ERROR));
+      return;
+    }
+    RefreshCatalog();
+  }
+  void RenderServers(bool reset = false) {
     if (device_mode_) return;
     if (!servers_.empty()) empty_.Stop();
     KeepFocusInFileArea();
     scroll_->StopMotion();
     list_ = nullptr;
-    list_ = scroll_->SetContents(CreateNetworkDevicesView(servers_, discovered_, icons_, icon_size_, server_icon_, this,
-        base::BindRepeating(&NetworkPage::OpenDevice, weak_.GetWeakPtr())));
+    const auto offset = reset ? gfx::PointF() : scroll_->CurrentOffset();
+    list_ = scroll_->SetContents(CreateNetworkDevicesView(servers_, recent_, collapsed_, icons_, icon_size_, server_icon_, this,
+        base::BindRepeating(&NetworkPage::OpenDevice, weak_.GetWeakPtr()),
+        base::BindRepeating([](base::WeakPtr<NetworkPage> page, size_t section, bool hidden) {
+          if (page) page->collapsed_[section] = hidden;
+        }, weak_.GetWeakPtr()),
+        base::BindRepeating([](base::WeakPtr<NetworkPage> page, std::string source, std::string target) {
+          base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(FROM_HERE,
+              base::BindOnce(&NetworkPage::ReorderDevices, page, std::move(source), std::move(target)));
+        }, weak_.GetWeakPtr())));
+    if (offset.y() > 0 && IsDrawn()) {
+      scroll_->DeprecatedLayoutImmediately();
+      scroll_->ScrollToOffset(offset);
+    }
     SetStatus(servers_.empty() ? Text(empty_.IsRunning() ? IDS_CRFILES_REMOTE_SEARCHING : IDS_CRFILES_REMOTE_EMPTY) : std::u16string());
     if (server_icon_.isNull() && !icon_loading_) {
       icon_loading_ = true;
@@ -1214,6 +1396,7 @@ class NetworkPage : public views::View,
   }
   bool CancelAuthentication() {
     const bool canceled = std::exchange(authenticating_, false);
+    authentication_url_.clear();
     authentication_weak_.InvalidateWeakPtrs(); authentication_deadline_.Stop();
     authentication_connection_.reset();
     return canceled;
@@ -1221,6 +1404,8 @@ class NetworkPage : public views::View,
   void RestoreAuthenticationStatus() {
     Busy(false);
     if (connected_) UpdateListingStatus();
+    else if (restore_ == RestorePhase::kSignIn)
+      SetStatus(Text(rejected_login_ ? AuthError() : IDS_CRFILES_NETWORK_SIGN_IN_REQUIRED));
     else if (!device_mode_ && servers_.empty())
       SetStatus(Text(empty_.IsRunning() ? IDS_CRFILES_REMOTE_SEARCHING : IDS_CRFILES_REMOTE_EMPTY));
     else SetStatus({});
@@ -1228,6 +1413,7 @@ class NetworkPage : public views::View,
   void BeginAuthentication(RemoteCredentials credentials, RemoteLoginPreferences preferences) {
     if (busy_ || !connection_bubble_ || !connection_bubble_->IsOpen()) return;
     CancelAuthentication();
+    authentication_url_ = credentials.location.Url();
     authenticating_ = true; Busy(true); deadline_.Stop();
     SetStatus(Text(IDS_CRFILES_NETWORK_CONNECTING));
     authentication_connection_ = std::make_unique<RemoteConnection>();
@@ -1245,6 +1431,7 @@ class NetworkPage : public views::View,
             authentication_weak_.GetWeakPtr(), credentials, preferences));
   }
   void AuthenticationFailed(int message) {
+    RecordNetworkConnection(authentication_url_, false);
     CancelAuthentication(); RestoreAuthenticationStatus();
     if (connection_bubble_) connection_bubble_->ShowError(message,
         message == IDS_CRFILES_DAV_AUTH || message == IDS_CRFILES_NETWORK_AUTH_ERROR);
@@ -1258,7 +1445,7 @@ class NetworkPage : public views::View,
     if (preferences.remember_password.has_value()) {
       std::optional<vault::Login> login;
       if (*preferences.remember_password) login = vault::Login{credentials.user, credentials.password, credentials.domain};
-      vault::SaveLogin(credentials.location.Url(), std::move(login),
+      RemoteCredentialResolver::Save(credentials.location.Url(), std::move(login),
           base::BindOnce([](base::WeakPtr<NetworkPage> page, bool success) {
             if (page && !success) page->SetStatus(Text(IDS_CRFILES_DAV_STORE_ERROR));
           }, vault_weak_.GetWeakPtr()));
@@ -1301,6 +1488,17 @@ class NetworkPage : public views::View,
   }
   void Loaded(std::string share, std::string path, mojom::RemoteListingPtr listing) {
     deadline_.Stop();
+    if (!connected_) RecordNetworkConnection(Url(), listing->error == Error::kOk);
+    if (restore_ == RestorePhase::kConnecting) {
+      if (listing->error != Error::kOk) {
+        const bool rejected = listing->error == Error::kAccessDenied;
+        if (rejected) RemoteCredentialResolver::Rejected(restore_source_);
+        EndRestore(rejected ? AuthError() : RemoteErrorText(listing->error), rejected, rejected);
+        return;
+      }
+      restore_ = RestorePhase::kNone;
+      restore_source_.clear();
+    }
     if (listing->error != Error::kOk) {
       const auto error = listing->error;
       if (snapshot_ && (offline_ || error == Error::kOffline || error == Error::kTimeout ||
@@ -1434,13 +1632,16 @@ class NetworkPage : public views::View,
           page->ApplyAccess(put, mkdir);
         }, weak_.GetWeakPtr(), directory_request_));
   }
+  void RestoreOffset() {
+    if (!restored_scroll_ || read_failed_ || !connected_ || !CanResume()) return;
+    GetWidget()->LayoutRootViewIfNecessary();
+    scroll_->DeprecatedLayoutImmediately();
+    scroll_->StopMotion();
+    scroll_->ScrollToOffset(gfx::PointF(0, *restored_scroll_));
+    restored_scroll_.reset();
+  }
   void ListingFinished() {
-    if (restored_scroll_ && !read_failed_ && connected_) {
-      scroll_->DeprecatedLayoutImmediately();
-      scroll_->StopMotion();
-      scroll_->ScrollToOffset(gfx::PointF(0, *restored_scroll_));
-      restored_scroll_.reset();
-    }
+    RestoreOffset();
     if (!read_failed_) reconnect_attempts_ = 0;
     QueryAccess();
     ScheduleThumbnails();
@@ -1875,11 +2076,15 @@ class NetworkPage : public views::View,
     const auto index = EntryIndex(source);
     if (!device_mode_) {
       if (!index || *index >= servers_.size()) return;
-      context_url_ = servers_[*index]->url;
-      const bool saved = SavedNetworkLocations().contains(context_url_);
+      context_url_ = servers_[*index].url;
+      const bool saved = servers_[*index].saved;
       menu_ = std::make_unique<ui::SimpleMenuModel>(this);
       menu_->AddItem(IDS_CRFILES_NETWORK_CONNECT, Text(IDS_CRFILES_NETWORK_CONNECT));
       menu_->AddItem(IDS_CRFILES_NETWORK_SAVE_LOCATION, Text(saved ? IDS_CRFILES_EDIT_LOCATION : IDS_CRFILES_NETWORK_SAVE_LOCATION));
+      if (saved) {
+        const int pin = servers_[*index].pinned ? IDS_CRFILES_UNPIN : IDS_CRFILES_PIN;
+        menu_->AddItem(pin, Text(pin));
+      }
       menu_->AddItem(IDS_CRFILES_FORGET_PASSWORD, Text(IDS_CRFILES_FORGET_PASSWORD));
       if (saved) menu_->AddItem(IDS_CRFILES_NETWORK_FORGET, Text(IDS_CRFILES_NETWORK_FORGET));
       menu_runner_ = std::make_unique<views::MenuRunner>(menu_.get(), views::MenuRunner::CONTEXT_MENU);
@@ -1980,16 +2185,21 @@ class NetworkPage : public views::View,
           [](base::WeakPtr<NetworkPage> page, std::string url, int action) {
             if (!page || page->device_mode_ || page->busy_) return;
             page->CloseFileMenu();
+            if (action == IDS_CRFILES_PIN || action == IDS_CRFILES_UNPIN) {
+              if (SetNetworkLocationPinned(url, action == IDS_CRFILES_PIN)) page->RefreshCatalog();
+              else page->SetStatus(Text(IDS_CRFILES_NETWORK_SAVE_ERROR));
+              return;
+            }
             if (action == IDS_CRFILES_NETWORK_CONNECT) { page->OpenDevice(url); return; }
             if (action == IDS_CRFILES_NETWORK_SAVE_LOCATION) { page->EditLocation(url); return; }
             if (action == IDS_CRFILES_FORGET_PASSWORD) {
-              vault::SaveLogin(url, std::nullopt, base::BindOnce([](base::WeakPtr<NetworkPage> current, bool ok) {
+              RemoteCredentialResolver::Save(url, std::nullopt, base::BindOnce([](base::WeakPtr<NetworkPage> current, bool ok) {
                 if (current && !ok) current->SetStatus(Text(IDS_CRFILES_DAV_STORE_ERROR));
               }, page));
               return;
             }
             if (action != IDS_CRFILES_NETWORK_FORGET) return;
-            if (SaveNetworkLocation(url, {}, {}, false)) page->Home();
+            if (SaveNetworkLocation(url, {}, {}, false)) { ForgetRecentConnection(url); page->RefreshCatalog(); }
             else page->SetStatus(Text(IDS_CRFILES_NETWORK_SAVE_ERROR));
           }, weak_.GetWeakPtr(), context_url_, command));
       return;
@@ -2445,6 +2655,9 @@ class NetworkPage : public views::View,
   std::u16string delete_notice_;
   std::unique_ptr<ui::SimpleMenuModel> sort_menu_, split_menu_;
   bool device_mode_ = false, credentials_needed_ = false;
+  RestorePhase restore_ = RestorePhase::kNone;
+  bool resume_posted_ = false, prompt_pending_ = false, rejected_login_ = false;
+  std::string restore_source_;
   bool icons_ = true, icon_loading_ = false;
   bool show_hidden_ = false, listing_limited_ = false;
   uint64_t directory_request_ = 0;
@@ -2461,7 +2674,12 @@ class NetworkPage : public views::View,
   RemoteConnection connection_;
   bool running_ = false, connected_ = false, busy_ = false, discovering_ = false, refresh_requested_ = false;
   std::string server_address_, share_, path_, pending_name_;
-  std::vector<mojom::RemoteServerPtr> servers_;
+  std::vector<NetworkDevice> servers_;
+  std::vector<mojom::RemoteServerPtr> advertised_;
+  std::array<bool, 3> collapsed_{};
+  bool recent_ = false, has_recent_ = false;
+  std::string authentication_url_;
+  base::OneShotTimer discovery_feedback_;
   Rows entries_;
   RemoteRows incoming_;
   std::shared_ptr<std::atomic_bool> cancel_sort_;
@@ -2482,9 +2700,7 @@ class NetworkPage : public views::View,
   raw_ptr<AnimatedScrollView> scroll_;
   raw_ptr<views::Label> status_;
   raw_ptr<views::LabelButton> cancel_;
-  raw_ptr<views::LabelButton> add_location_;
   std::optional<int> restored_scroll_;
-  std::set<std::string> discovered_;
   raw_ptr<views::LabelButton> reconnect_;
   bool offline_ = false;
   int reconnect_attempts_ = 0;
@@ -2531,6 +2747,8 @@ void SetNetworkPageLayout(views::View* page, bool icons, int icon_size, bool sho
 }
 bool NetworkPageKey(views::View* page, const ui::KeyEvent& event) { return static_cast<NetworkPage*>(page)->FileKey(event); }
 void CopyNetworkPageSelection(views::View* page) { static_cast<NetworkPage*>(page)->Copy(); }
+void AddNetworkLocation(views::View* page) { static_cast<NetworkPage*>(page)->AddLocation(); }
+void ToggleRecentConnections(views::View* page) { static_cast<NetworkPage*>(page)->ToggleRecent(); }
 void PasteNetworkPage(views::View* page) { static_cast<NetworkPage*>(page)->Paste(); }
 void SetNetworkPageFooter(views::View* page, base::RepeatingCallback<void(NetworkFooterState)> changed) { static_cast<NetworkPage*>(page)->SetFooter(std::move(changed)); }
 void SetNetworkPageBottomInset(views::View* page, int height) { static_cast<NetworkPage*>(page)->SetBottomInset(height); }
@@ -2547,7 +2765,11 @@ bool NavigateNetworkPage(views::View* page, const std::string& address) { return
 std::string NetworkPageUrl(views::View* page) { return static_cast<NetworkPage*>(page)->Url(); }
 bool NetworkPageCanGo(views::View* page, int delta) { return static_cast<NetworkPage*>(page)->CanGo(delta); }
 void NetworkPageGo(views::View* page, int delta) { static_cast<NetworkPage*>(page)->Go(delta); }
-void PromptNetworkPage(views::View* page, const std::string& address, int scroll) { static_cast<NetworkPage*>(page)->Prompt(address, scroll); }
+void PromptNetworkPage(views::View* page, const std::string& address) { static_cast<NetworkPage*>(page)->Prompt(address); }
+void RestoreNetworkPage(views::View* page, const RemoteLocation& location, int scroll) {
+  static_cast<NetworkPage*>(page)->Restore(location, scroll);
+}
+void ResumeNetworkPage(views::View* page) { static_cast<NetworkPage*>(page)->Resume(); }
 std::vector<std::string> NetworkPageHistory(views::View* page) { return static_cast<NetworkPage*>(page)->History(); }
 int NetworkPageScroll(views::View* page) { return static_cast<NetworkPage*>(page)->SavedScroll(); }
 void RefreshNetworkPage(views::View* page) { static_cast<NetworkPage*>(page)->Refresh(); }

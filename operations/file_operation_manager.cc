@@ -85,6 +85,11 @@ FileOperationResult RunOperation(std::shared_ptr<FileOperation> job) {
 
 FileOperation::FileOperation() = default;
 FileOperation::~FileOperation() = default;
+bool FileOperation::NeedsAttention() const {
+  return conflict || (finished() && (remote_error || result.failed || result.tags_failed ||
+      result.sources_retained || !result.failed_paths.empty() || !result.conflict_path.empty() ||
+      !result.recovery_path.empty()));
+}
 FileOperationManager::FileOperationManager(FinishedCallback finished, base::RepeatingClosure changed)
     : finished_(std::move(finished)), changed_(std::move(changed)) {}
 FileOperationManager::~FileOperationManager() { Shutdown(); }
@@ -166,6 +171,7 @@ void FileOperationManager::FinishRemote(uint64_t id, int error) {
   auto job = Find(id);
   if (!job || job->finished()) return;
   job->remote_error = error;
+  if (!error) job->remote_current.clear();
   job->pause_remote.Reset();
   job->pause_pending = false;
   job->cancel_remote.Reset();
@@ -324,7 +330,9 @@ void FileOperationManager::Cancel(uint64_t id) {
   else Changed();
 }
 void FileOperationManager::ClearCompleted() {
-  if (std::erase_if(jobs_, [](const Job& job) { return job->finished(); })) Changed();
+  if (std::erase_if(jobs_, [](const Job& job) {
+        return job->finished() && !job->NeedsAttention();
+      })) Changed();
 }
 void FileOperationManager::Dismiss(uint64_t id) {
   const auto job = Find(id);

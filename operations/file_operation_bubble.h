@@ -10,6 +10,7 @@
 #include "base/memory/weak_ptr.h"
 #include "base/timer/timer.h"
 #include "crFiles/operations/file_operation_manager.h"
+#include "crFiles/operations/file_operation_model.h"
 
 namespace views {
 class BubbleDialogDelegate;
@@ -21,6 +22,7 @@ class Widget;
 }
 
 namespace crfiles {
+class OperationSectionView;
 class FileOperationBubble {
  public:
   FileOperationBubble(FileOperationManager& manager, base::RepeatingCallback<void(base::FilePath)> reveal);
@@ -37,7 +39,7 @@ class FileOperationBubble {
     bool retry;
     size_t retried;
     size_t expanded;
-    int section;
+    FileOperationModel::Section section;
     uint64_t question;
     bool operator==(const RowState&) const = default;
   };
@@ -58,6 +60,9 @@ class FileOperationBubble {
   };
   void Refresh();
   void SyncRows();
+  void ResizePanel();
+  void ToggleSection(FileOperationModel::Section section);
+  void ShowMoreCompleted();
   void AddJob(const FileOperation& job, RowState state);
   void AddPaths(const FileOperation& job, bool retained);
   void ShowMore(uint64_t id);
@@ -68,10 +73,11 @@ class FileOperationBubble {
   std::unique_ptr<views::Widget> widget_;
   raw_ptr<views::View> list_ = nullptr;
   raw_ptr<views::View> empty_ = nullptr;
-  std::array<raw_ptr<views::View>, 4> sections_ = {};
-  raw_ptr<views::View> toolbar_ = nullptr;
-  bool completed_visible_ = false;
-  raw_ptr<views::View> clear_ = nullptr;
+  FileOperationModel model_;
+  std::array<raw_ptr<OperationSectionView>, FileOperationModel::kCount> sections_ = {};
+  raw_ptr<views::View> more_completed_ = nullptr;
+  bool layout_dirty_ = true;
+  int list_height_ = 0;
   std::map<uint64_t, Row> rows_;
   std::map<uint64_t, size_t> expanded_;
   uint64_t revision_ = 0;

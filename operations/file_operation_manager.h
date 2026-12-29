@@ -34,7 +34,10 @@ struct FileOperation {
   ConflictReply answer;
   uint64_t question = 0;
 
+  // The selected root stays stable while a recursive copy visits its children.
   std::u16string remote_title;
+  std::u16string remote_current;
+  std::u16string remote_destination;
   int remote_error = 0;
   base::OnceClosure start_remote, cancel_remote, resume_remote, retry_remote;
   bool publishing = false;
@@ -50,6 +53,7 @@ struct FileOperation {
   FileOperationResult result;
   std::set<base::FilePath> retried;
   bool finished() const { return state == OperationState::kFinished; }
+  bool NeedsAttention() const;
 };
 
 // Owned by the shell so a tab, pane or bubble may close during a transfer.

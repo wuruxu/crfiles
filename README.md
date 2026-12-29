@@ -514,7 +514,43 @@ performed, in accordance with the workspace instructions.
 
 ## Split panes
 
-Each tab retains an independent binary split layout. Drag a single folder from
+Each tab retains an independent binary split layout. A split icon shows the
+outer divider orientation. Two-pane tabs show both pane names.
+
+- Drag an unpinned tab to any edge of a visible pane to merge its entire
+  layout into that pane. The two branches initially share the space equally.
+  Dragging the active tab pairs it with the most recently used visible,
+  unpinned alternative. Check the other tab's name in the preview.
+- Drag the six-dot handle at the start of a split pane's bottom toolbar.
+  Drop at another pane's edge to rearrange the layout, or in its center to
+  exchange panes without changing divider positions. Inactive panes show a
+  dimmed handle. Hovering highlights it, and dragging keeps it highlighted
+  until release. Canceling or switching away from the window clears the
+  highlight immediately. The 120 ms color transition respects reduced motion.
+- Drop the handle on another tab to add the pane on the right. Drop on the
+  new-tab button or unused strip space to separate it into a new tab in the
+  same color group. The destination tab keeps its own group and pin state.
+  Group headers still move the group along the strip.
+- A card follows the pointer inside the window when dragging a pane or
+  pulling an unpinned tab out of the strip. It shows a snapshot of available
+  rows, or the title and icon while content is unavailable. The card flips
+  near window edges. A separate highlight identifies the drop area and action.
+  The card remains visible over the source and between valid destinations.
+- Escape or losing mouse capture cancels the gesture. Releasing over an invalid
+  destination leaves the layout unchanged. A new split requires room for each
+  affected leaf to retain at least 180 × 100 DIP. The saved tree depth limit
+  also applies.
+
+Layout drags move existing views within one window. They do not copy files or
+reopen directories. The preview uses a bounded snapshot and does not load
+inactive saved tabs. Pointer moves are coalesced by compositor frame. The
+drag session caches layout geometry and briefly stabilizes direction changes
+within 8 DIP of a boundary. Release and commit both check the actual pointer
+position against a fresh layout. Reduced motion skips the card, drop highlight
+and pane exchange transitions. The original tab disappears only after a successful
+whole-tab merge. Pane moves and merges are saved with the workspace.
+
+Drag a single folder from
 a local directory in crFiles to an edge of the same or another local pane.
 The target pane resizes as the highlighted space opens beside it. The new pane
 takes 38.2% of the available width or height and the original pane keeps 61.8%,
@@ -533,11 +569,15 @@ column widths and directory requests remain local to each pane.
 Cmd+W (Ctrl+W on other platforms) closes the active split when a tab has multiple
 panes; with a single pane it retains the existing tab-close behavior.
 
-The Show more menu contains Rename pane, Close pane and Move to Trash. Closing
-a pane promotes its sibling (including any nested splits); the final pane omits
-the close command. Move to Trash is disabled without an eligible selection.
-Narrow footers allow horizontal scrolling of the left actions. The action scroll
-view uses layer scrolling to size its contents from the buttons' preferred size.
+The folder toolbar's Show more menu contains Rename pane and, in a split,
+Close pane. Closing a pane promotes its sibling, including any nested splits.
+The 36 DIP toolbar uses 28 DIP action buttons. A split adds a 24 DIP wide
+drag handle and a divider. Single panes use that space for actions and status.
+When space is tight the folder name disappears first, then secondary actions
+move into Show more. The menu uses the same commands and availability as
+the toolbar. Trash keeps its centered Restore and Empty Trash controls,
+using just the icons when the labels would be clipped.
+Archive browsing gives the available space to archive status.
 The New folder popover uses a horizontal name field, separator and create button.
 Only the window shell owns the nearby-sharing service, so splitting does not
 start additional discovery listeners. Resource references and all 11 translation
@@ -583,11 +623,11 @@ No project compilation, GUI execution or network interoperability run was done.
 
 Pane activation ignores standalone modifier keys and shortcut modifier events;
 mouse activation also moves keyboard focus to the activated file viewport.
-Footers float 2 px above the bottom of the file viewport, using its full width,
-rounded themed surfaces and a 160 ms fade/slide. Below 280 px they are hidden.
-Activating a pane (including initial restoration) reveals its footer for 8 seconds;
-hovering anywhere in an active or inactive pane keeps its footer visible. Open menus/popovers keep it visible
-until they close. Footers do not consume layout height. Trailing scroll space lets the final row clear the overlay. Native drags carry a themed image card
+The toolbar overlays the bottom of the file viewport. With auto-hide enabled,
+activating a folder pane reveals its toolbar for 8 seconds. Hovering over the
+pane or opening a toolbar menu or popover keeps it visible. In a split, the
+handle remains available when the toolbar hides and on pages such as Search
+and History. The rest of the row stays available for file interaction. Trailing scroll space lets the final row clear the overlay. Native drags carry a themed image card
 with a cached thumbnail/MIME icon, filename and item count. Selected source rows
 fade and shrink slightly on pickup, returning when the native drag ends; valid
 target outlines fade in and out. The platform owns movement of the drag image.
@@ -612,9 +652,16 @@ the panel or its originating tab keeps jobs running. Quitting cancels pending
 work and releases paused workers. The panel keeps the last 20 completed tasks
 for this session. History remains available separately.
 
-The panel groups jobs needing attention, active jobs, queued jobs and collapsed
-completed jobs. Pause or resume the queue together, or promote a waiting job.
-A promoted job still respects running jobs' device and server reservations.
+Local, SMB and WebDAV transfers share this panel. Conflicts and failures appear
+first, followed by running and queued jobs. Pause or resume all eligible jobs
+from the group header, or promote a waiting job. A promoted job still respects
+running jobs' device and server reservations.
+
+**Completed** shows the latest five results first. Choose **Show more** for
+another five. The group collapses while work is pending and opens when the
+last job finishes. Manually expanding or collapsing a group overrides this
+behavior until the group empties. **Clear completed** leaves failures and
+unresolved conflicts in place. Dismiss individual failures with the close button.
 
 On a name collision, compare sizes and modification times, then skip, keep both
 or cancel. Apply a choice to the remaining eligible conflicts in that job.
@@ -1662,7 +1709,10 @@ sign-in bubble before submitting credentials. **Remember password** stores
 one login per collection in Secret Service on Linux, Keychain on macOS or
 Credential Manager on Windows. Linux needs libsecret and an available vault.
 Clear the checkbox and sign in successfully to remove a saved login.
-Workspace restore saves the address and requires confirmation to reconnect.
+Restored tabs can sign in silently with a matching saved login. WebDAV looks
+up the requested collection first, then its parents on the same HTTPS origin
+(up to 32 parents). A login for /dav/team/ applies to /dav/team/reports/ and
+cannot match /dav/team2/ or a different server or port.
 
 Directory reads use Depth 1 PROPFIND, parse XML incrementally in 256-entry
 batches and stop at 100,000 entries or 128 MiB of XML. Each worker reuses
@@ -1703,10 +1753,14 @@ receive targets stay inactive. WebDAV and **Network** remain available.
 **Network**, above **Trash**, opens an independent network tab. It discovers
 IPv4 SMB servers advertising `_smb._tcp.local` on local private interfaces.
 Discovery depends on the server publishing DNS-SD and multicast being allowed;
-this is not a subnet scan or a WS-Discovery/NetBIOS browser. Discovered devices
-reuse the ordinary file grid, rows and icon/filename cells, including icon/list
-switching and icon-size shortcuts. Devices use the selected network server
-design with `resources/file_icons/network-server.svg` in Classic. A single click on a
+this is not a subnet scan or a WS-Discovery/NetBIOS browser. The Network
+home page groups saved locations and discovered devices under collapsible
+headings with counts. Tiles show a protocol badge and a separate status dot.
+List mode adds address, protocol and status columns. Narrow panes retain the
+full address and status in the tooltip. Both modes support icon-size shortcuts.
+The device icon follows the selected style. An explicit device type or OS from
+DNS-SD can suggest an icon. The crShare discovery hostname is also a display
+hint. These hints never grant trust. Unknown devices use the server icon with `resources/file_icons/network-server.svg` in Classic. A single click on a
 device (or Enter on the focused device) opens a credentials bubble with its arrow
 anchored to the device name label. Discovery stays visible until authentication
 succeeds; the authenticated worker and listing are then handed to a new device
@@ -1731,8 +1785,8 @@ During sign-in the Connect button shows progress. An error appears below the
 form and clears when you edit a field. A rejected login clears the password.
 Successful authentication closes the bubble without an extra success message.
 A direct share also works when the server forbids listing its shares.
-The main address bar accepts SMB URLs and the breadcrumbs, back/forward buttons
-and refresh use the same top toolbar on discovery and device pages. Breadcrumbs
+The main address bar accepts SMB URLs. Refresh is in the bottom toolbar on
+the discovery page and in the top toolbar on device pages. Breadcrumbs
 follow `Network icon > smb://server/ > share > folder`. Clicking the network icon
 returns to the existing discovery tab (or opens it if closed), retaining the
 device tab and its connection. Going up from a device root also returns to
@@ -1773,21 +1827,26 @@ does not show a size, and multi-selection sums regular files only. Folder-only
 selections omit size. No recursive folder-size calculation is performed.
 Empty directories show an empty state within the list. Long text is elided with the
 full information and SMB URL available on hover. Progress, errors and other
-operation messages remain centered, with Cancel on the right during page
-operations; equal-width side areas keep messages centered. The list reserves
-space for the toolbar.
+operation messages use the space before Cancel. On narrow panes, disabled
+actions give way to the message and Cancel during a transfer. The list
+reserves space for the toolbar.
 Before disabling or rebuilding a focused network list, focus moves to the stable
 page container so folder navigation does not advance focus into the toolbar.
 Completion leaves focus there; it does not reclaim focus if the user switched
 to the address bar, another pane or another window during loading. Deferred
 keyboard row focus follows the same rule.
-Discovery and server share lists use the same persistent bottom toolbar without
-action buttons or a duplicate inline message. Idle information uses the same
-right-aligned name and statistics layout as shared directories: discovery shows
-Network and the discovered item count; server share lists show the server address
-and their item and selection counts (or Empty). Share selections do not display
-file sizes. Progress and error messages remain centered. Both reserve space below
-the list for the toolbar.
+
+The Network home toolbar keeps Save network location, Refresh and Recent
+connections available even when discovery returns no devices. A short activity
+indicator accompanies initial discovery and manual refresh when motion is
+enabled. Recent connections toggles a list of up to eight successfully opened
+addresses from this session. It stores no credentials. The status dot shows
+the last connection result for five minutes, then returns to discovery status.
+A failed sign-in does not imply that a device is offline.
+
+The home page and server share lists reserve space for a persistent bottom
+toolbar. Idle summaries show the name and item count on the right. Server
+share lists also show selection counts and omit file sizes.
 
 The Share toggle can publish an SMB directory as a nearby receive target. It is
 hidden on discovery and server-root pages. Directory listings request child-file
@@ -1832,7 +1891,7 @@ as the context menus. Upload and Save copy have been removed from the menus.
 
 New folder in a shared directory reuses the local folder popover and its
 horizontal name field, separator and create button. Both the footer button and
-context menu open it with the arrow anchored to that pane's footer button.
+context menu anchor it to New folder or to Show more on narrow panes.
 Enter submits; clicking outside dismisses it. SMB creation runs asynchronously
 with duplicate submissions disabled. Invalid names, existing targets and server
 errors retain the entered name and show an error inside the popover for retry.
@@ -1897,12 +1956,20 @@ Leave the username empty for guest access, or enter a username, password and
 optional domain. **Save location** keeps the address, username and domain
 in `network_locations.json`. The Network page groups saved SMB and WebDAV
 locations separately from discovered devices. Up to 64 locations can be saved.
-Add or edit an address and alias even when discovery is unavailable. Removing a
-location leaves credentials alone. A separate command forgets the password.
+Add or edit an address, alias and device icon even when discovery is unavailable.
+The context menu pins or unpins saved locations. Drag a saved location onto
+another with the same pin state to reorder it. The order and pins persist
+across restarts. Removing a location clears its recent entry and leaves
+credentials alone. A separate command forgets the password.
 A missing advertisement does not establish that a server is offline.
-**Remember password** is independent and uses the system credential store for the exact URL. Clear
-that checkbox and reconnect successfully to remove a previously loaded login.
-Passwords never go into settings, workspace state, clipboard or command lines.
+**Remember password** stores a login for the exact address in the system
+credential store. SMB checks the requested directory, the root of its share
+and finally the server root. An explicit username or domain prevents fallback
+to a different account. A keyring read error also stops the search. A login
+inherited from a parent does not check **Remember password** for the child.
+Select it to save an independent login there. Clear it on an exact match and
+sign in successfully to remove that entry. Passwords never go into settings,
+workspace state, clipboard or command lines.
 
 The same crFiles executable starts with `--crfiles-network-process`; no separate SMB
 executable or system `smbclient` installation is needed. Each worker handles discovery, an SMB session or a WebDAV session. Library calls and file writes use its blocking sequence,
@@ -1963,9 +2030,23 @@ Editing an opened local copy does not automatically write back to the server.
 The implementation does not follow remote symlinks or provide Kerberos/SMB1. Remote deletion does not use a recycle bin.
 Downloads use private staging directories and only publish completed copies.
 Cached copies use the system temporary directory; copies older than seven days
-are pruned on a later download. Workspace restoration retains the validated URL and
-scroll offset. The restored pane asks for a connection before listing the
-folder and restoring scroll. No passwords are stored in workspace files.
+are pruned on a later download.
+
+### Restoring network tabs
+
+Workspace restoration retains the validated folder URL and scroll offset.
+The first time a restored tab becomes visible, crFiles checks the system
+credential store. A matching login opens the original directory silently.
+Manual address entry and discovery clicks still require confirmation.
+Concurrent lookups for the same key share a single read. Up to 16 successful
+lookups remain in memory for up to 10 seconds. Each tab owns its own worker
+and directory listing.
+
+Missing or rejected credentials allow sign-in from the active pane. Automatic
+prompts are limited to one per server in 30 seconds. Other panes keep a
+**Connect** button. A rejected login is skipped for 30 seconds or until it is
+replaced. Network, certificate and directory errors offer **Retry** without
+prompting for a password. No passwords are stored in workspace files.
 
 The bundled library is [libsmb2 6.3](https://github.com/sahlberg/libsmb2/tree/libsmb2-6.3).
 Its source, desktop configuration and license are in `third_party/libsmb2`;

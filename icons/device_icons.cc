@@ -65,6 +65,55 @@ libcr::IconLayers Server() {
   return layers;
 }
 
+libcr::IconLayers NasDevice() {
+  static constexpr Layer layers[] = {
+      Shape("M4 3H20Q22 3 22 5V19Q22 21 20 21H4Q2 21 2 19V5Q2 3 4 3Z", C::kGrey),
+      Fill("M5 5H11V19H5ZM13 5H19V19H13Z", C::kSlate),
+      Outline("M12 3V21"),
+      Detail("M7 7H9M15 7H17", C::kOnColor),
+      Mark("M7 15H9V17H7ZM15 15H17V17H15Z", C::kGreen),
+  };
+  return layers;
+}
+
+libcr::IconLayers WindowsDevice() {
+  static constexpr Layer layers[] = {
+      Shape("M4 3H20Q22 3 22 5V15Q22 17 20 17H4Q2 17 2 15V5Q2 3 4 3Z", C::kBlue),
+      Detail("M12 5V15M5 10H19", C::kOnColor),
+      Line("M12 17V21M7 21H17", C::kSlate),
+  };
+  return layers;
+}
+
+libcr::IconLayers LinuxDevice() {
+  static constexpr Layer layers[] = {
+      Shape("M4 3H20Q22 3 22 5V15Q22 17 20 17H4Q2 17 2 15V5Q2 3 4 3Z", C::kSlate),
+      Line("M6 7L9 10L6 13M12 13H17", C::kYellow),
+      Line("M12 17V21M7 21H17", C::kSlate),
+  };
+  return layers;
+}
+
+libcr::IconLayers MacDevice() {
+  static constexpr Layer layers[] = {
+      Shape("M6 4H18Q20 4 20 6V17H4V6Q4 4 6 4Z", C::kGrey),
+      Fill("M6 6H18V15H6Z", C::kSky),
+      Shape("M2 17H22L20 20H4Z", C::kSilver),
+      Detail("M10 17H14", C::kSlate, S::kNotCompact),
+  };
+  return layers;
+}
+
+libcr::IconLayers ShareDevice() {
+  static constexpr Layer layers[] = {
+      Line("M17 6L6 12L17 18", C::kGrey),
+      Shape("M6 8.5A3.5 3.5 0 1 1 5.99 8.5Z", C::kBlue),
+      Shape("M18 2A3.5 3.5 0 1 1 17.99 2Z", C::kGreen),
+      Shape("M18 15A3.5 3.5 0 1 1 17.99 15Z", C::kYellow),
+  };
+  return layers;
+}
+
 libcr::IconLayers Desktop() {
   static constexpr Layer layers[] = {
       Shape("M4 3H20Q22 3 22 5V15Q22 17 20 17H4Q2 17 2 15V5Q2 3 4 3Z", C::kBlue),

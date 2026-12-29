@@ -141,6 +141,8 @@ class CopyJob : public std::enable_shared_from_this<CopyJob> {
         std::move(servers), source_ ? std::vector<base::FilePath>() : roots_, local_destination_, staged,
         base::BindOnce(&CopyJob::ScheduleStart, weak_.GetWeakPtr()),
         base::BindOnce([](std::shared_ptr<CopyJob> job) { job->Finish(Error::kOk); }, shared_from_this()));
+    if (auto job = job_.lock(); job && destination_)
+      job->remote_destination = base::UTF8ToUTF16(destination_->location.Url());
   }
  private:
   void SetPaused(bool paused) {
@@ -339,9 +341,7 @@ class CopyJob : public std::enable_shared_from_this<CopyJob> {
     progress.total_entries = items_.size() * (Relay() ? 2 : 1);
     progress.entries = completed_entries_;
     const auto& item = items_[index_];
-    job->remote_title = base::UTF8ToUTF16(item.relative);
-    if (destination_) job->remote_title += u" → " + base::UTF8ToUTF16(destination_->location.Url());
-    else if (!local_destination_.empty()) job->remote_title += u" → " + local_destination_.AsUTF16Unsafe();
+    job->remote_current = base::UTF8ToUTF16(item.relative);
     if (bytes > current_bytes_ && !copy_on_server_ && !move_) progress.transferred += bytes - current_bytes_;
     current_bytes_ = bytes;
     progress.bytes = completed_bytes_ + std::min(item.bytes, bytes);

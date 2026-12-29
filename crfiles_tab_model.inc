@@ -31,6 +31,7 @@ FilesTabModel::~FilesTabModel() = default;
 std::unique_ptr<views::View> FilesTabModel::Create(views::Widget* widget,libcr::TabStripMenu& menu) {
   Refresh();
   auto strip=libcr::CreateTabStrip(widget,this,refresh_,menu);
+  strip_.SetView(strip.get());
   dismiss_popups_=menu.dismiss_popups;
   return strip;
 }
@@ -42,33 +43,45 @@ void FilesTabModel::Attach(views::View* root) {
   observation_.Observe(root->GetWidget());
 }
 void FilesTabModel::OnWidgetActivationChanged(views::Widget*,bool active) {
-  if (!active) FinishSwitch(false);
+  if (!active) {
+    drag_.Cancel();
+    FinishSwitch(false);
+    if (!shell_->tabs_.empty()) {
+      shell_->VisitPanes(shell_->Current().pane_host, base::BindRepeating([](FilesView* pane) {
+        pane->pane_grip_->ResetInteraction();
+      }));
+    }
+  }
   shell_->ScheduleHoverCheck();
 }
 void FilesTabModel::OnWidgetVisibilityChanged(views::Widget*, bool visible) {
   if (visible) shell_->ScheduleHoverCheck();
-  else shell_->footer_pointer_timer_.Stop();
+  else { drag_.Cancel(); shell_->footer_pointer_timer_.Stop(); }
 }
 void FilesTabModel::OnWidgetShowStateChanged(views::Widget* widget) {
-  if (widget->IsMinimized()) shell_->footer_pointer_timer_.Stop();
+  if (widget->IsMinimized()) { drag_.Cancel(); shell_->footer_pointer_timer_.Stop(); }
   else shell_->ScheduleHoverCheck();
 }
 void FilesTabModel::OnWidgetBoundsChanged(views::Widget*, const gfx::Rect&) {
+  drag_.InvalidateLayout();
   shell_->ScheduleHoverCheck();
 }
 void FilesTabModel::OnWidgetDestroyed(views::Widget*) { observation_.Reset(); }
 void FilesTabModel::CreateCards() {
   if (hover_) return;
+  drag_.Attach(shell_);
   hover_=shell_->AddChildView(std::make_unique<libcr::TabHoverCard>());
   for (auto& card:cards_) card=shell_->AddChildView(std::make_unique<libcr::TabHoverCard>());
 }
 void FilesTabModel::Detach(views::View* root) {
+  drag_.Cancel();
   root->RemovePreTargetHandler(this);
   observation_.Reset();
   HideTabHover();
   FinishSwitch(false);
 }
 void FilesTabModel::Stop() {
+  drag_.Cancel();
   HideTabHover();
   FinishSwitch(false);
   menu_runner_.reset();
@@ -105,7 +118,17 @@ std::vector<libcr::TabModel::Slot> FilesTabModel::TabOrder() const {
   return order;
 }
 std::u16string FilesTabModel::Title(const Tab& tab) const {
-  if (tab.active_pane) return base::UTF8ToUTF16(tab.active_pane->PaneName());
+  if (tab.active_pane) {
+    if (tab.pane_host && !tab.pane_host->children().empty()) {
+      if (auto* split=views::AsViewClass<PaneSplit>(tab.pane_host->children().front().get())) {
+        auto* first=views::AsViewClass<FilesView>(split->first());
+        auto* second=views::AsViewClass<FilesView>(split->second());
+        if (first && second)
+          return base::UTF8ToUTF16(first->PaneName())+u" | "+base::UTF8ToUTF16(second->PaneName());
+      }
+    }
+    return base::UTF8ToUTF16(tab.active_pane->PaneName());
+  }
   return tab.deferred_title.empty()?Text(IDS_CRFILES_NEW_TAB):base::UTF8ToUTF16(tab.deferred_title);
 }
 std::u16string FilesTabModel::TabTitle(size_t index) const { return Title(At(index)); }
@@ -194,11 +217,30 @@ void FilesTabModel::CloseById(int id,base::OnceClosure anchor) {
   if (anchor && tabs.size()>1) std::move(anchor).Run();
   shell_->ClosePaneTab(id);
 }
-// Pane splitting stays in the file manager's existing drop controller.
 void FilesTabModel::Ungroup(size_t) {}
-void FilesTabModel::PreviewTab(size_t,gfx::Point) {}
-void FilesTabModel::CancelTabPreview() {}
-void FilesTabModel::DropTab(size_t,gfx::Point) {}
+void FilesTabModel::PreviewTab(size_t index,gfx::Point screen) {
+  if (index>=positions_.size() || At(index).pinned) { drag_.Cancel(); return; }
+  const auto& tab=At(index);
+  if (!drag_.active()) {
+    HideTabHover();
+    shell_->CloseHoverPreview(false);
+    drag_.Begin({tab.id, {}}, Title(tab), tab.icon, Preview(tab),
+                tab.id == shell_->Current().id ? tab.pane_host.get() : nullptr);
+  }
+  if (drag_.source()->tab==tab.id) drag_.Move(screen);
+  else drag_.Cancel();
+}
+void FilesTabModel::CancelTabPreview() {
+  // The strip also sends this for every ordinary in-strip reorder event.
+  if (drag_.active() && drag_.source()->pane.empty()) drag_.Cancel(true);
+}
+void FilesTabModel::DropTab(size_t index,gfx::Point screen) {
+  if (!drag_.active() || index>=positions_.size() || drag_.source()->tab!=At(index).id) {
+    drag_.Cancel();
+    return;
+  }
+  drag_.Release(screen);
+}
 
 void FilesTabModel::Save(const Tab& tab,base::DictValue& item) const {
   item.Set("pinned",tab.pinned);
@@ -493,9 +535,9 @@ ui::ImageModel TabItemImage(const Tab& source,const Entry& item,bool archive) {
   return FileTypeImage(asset,edge);
 }
 
-libcr::TabHoverCard::PreviewContent FilesTabModel::Preview(const Tab& tab) const {
+libcr::TabHoverCard::PreviewContent FilesTabModel::Preview(const Tab& tab, FilesView* single) const {
   if (!tab.active_pane || !tab.pane_host || tab.pane_host->children().empty()) return {};
-  auto* tree=tab.pane_host->children().front().get();
+  views::View* tree=single ? static_cast<views::View*>(single) : tab.pane_host->children().front().get();
   std::vector<TabPreviewPane> panes;
   auto snapshot=[&](auto& self,views::View* node,gfx::Rect bounds)->void {
     if (bounds.IsEmpty()) return;
@@ -680,6 +722,13 @@ void FilesTabModel::FinishSwitch(bool accept) {
   }
 }
 void FilesTabModel::OnKeyEvent(ui::KeyEvent* event) {
+  if (drag_.active() && !drag_.source()->pane.empty() &&
+      event->type()==ui::EventType::kKeyPressed && event->key_code()==ui::VKEY_ESCAPE) {
+    drag_.Cancel(true);
+    if (shell_->GetWidget()) shell_->GetWidget()->ReleaseCapture();
+    event->SetHandled();
+    return;
+  }
   if (switch_order_.empty()) return;
   const auto key=event->key_code();
   if (event->type()==ui::EventType::kKeyReleased &&

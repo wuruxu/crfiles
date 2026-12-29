@@ -22,6 +22,7 @@ namespace views { class View; class ContextMenuController; class DragController;
 namespace ui { class Event; class KeyEvent; }
 namespace crfiles {
 struct TabPreviewPane;
+struct NetworkDevice;
 void NetworkTabPreview(views::View* page, TabPreviewPane& preview);
 class FileOperationManager;
 struct FileIcon;
@@ -47,6 +48,8 @@ struct NetworkFooterState {
   mojom::RemoteWriteAccess write_access = mojom::RemoteWriteAccess::kUnknown;
   bool can_mkdir = true;
   bool can_put = true;
+  bool home = false, scanning = false, has_recent = false, recent = false;
+  bool restoring = false;
 };
 class RemoteConnection : private mojom::RemoteTransferProgress {
  public:
@@ -98,8 +101,13 @@ std::unique_ptr<views::View> CreateNetworkPage(FileOperationManager& operations,
     base::RepeatingCallback<void(RemoteCredentials, int)> open_location,
     base::RepeatingCallback<void(int)> sorted);
 // Implemented beside the ordinary file views, reusing their layout and cells.
-std::unique_ptr<views::View> CreateNetworkDevicesView(const std::vector<mojom::RemoteServerPtr>& servers,
-    const std::set<std::string>& discovered, bool icons, int icon_size, const FileIcon& image, views::ContextMenuController* menu, base::RepeatingCallback<void(std::string)> open);
+using DeviceReorder = base::RepeatingCallback<void(std::string, std::string)>;
+std::unique_ptr<views::View> CreateNetworkDevicesView(const std::vector<NetworkDevice>& servers,
+    bool recent, const std::array<bool, 3>& collapsed, bool icons, int icon_size,
+    const FileIcon& image, views::ContextMenuController* menu, base::RepeatingCallback<void(std::string)> open,
+    base::RepeatingCallback<void(size_t, bool)> collapse, DeviceReorder reorder);
+void AddNetworkLocation(views::View* page);
+void ToggleRecentConnections(views::View* page);
 void SetNetworkDevicesImage(views::View* contents, const FileIcon& image);
 using RemoteRow = std::shared_ptr<const mojom::RemoteEntry>;
 using RemoteRows = std::vector<RemoteRow>;
@@ -146,7 +154,9 @@ std::optional<RemoteCredentials> NetworkPageCredentials(views::View* page);
 mojom::RemoteWriteAccess NetworkPageWriteAccess(views::View* page);
 void ConnectNetworkPage(views::View* page, RemoteCredentials credentials);
 void AdoptNetworkSession(views::View* page, std::unique_ptr<ConnectedRemoteSession> session);
-void PromptNetworkPage(views::View* page, const std::string& address, int scroll = 0);
+void PromptNetworkPage(views::View* page, const std::string& address);
+void RestoreNetworkPage(views::View* page, const RemoteLocation& location, int scroll);
+void ResumeNetworkPage(views::View* page);
 int NetworkPageScroll(views::View* page);
 std::vector<std::string> NetworkPageHistory(views::View* page);
 bool NavigateNetworkPage(views::View* page, const std::string& address);

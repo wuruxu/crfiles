@@ -3,6 +3,7 @@
 #include "crFiles/network/webdav/webdav_provider.h"
 #include "crFiles/crfiles_network_discovery.h"
 #include "crFiles/crfiles_theme.h"
+#include "libcr/webdav/webdav_common.h"
 #include "crFiles/network/smb/smb_provider.h"
 #include <cstdio>
 #include <utility>
@@ -43,8 +44,11 @@ class DiscoveryProvider final : public mojom::RemoteDiscoveryService {
       const bool dav = !peer.dav_path.empty();
       if (peer.port != (dav ? 443 : 445)) address += ":" + base::NumberToString(peer.port);
       auto url = (dav ? "webdavs://" : "smb://") + address + (dav ? peer.dav_path : "/");
-      if (auto location = ParseRemoteLocation(url))
-        servers.push_back(mojom::RemoteServer::New(peer.name, peer.address, peer.port, location->Url(), peer.user));
+      if (auto location = ParseRemoteLocation(url)) {
+        const bool crshare = dav && peer.host == libcr::webdav::CrShareDiscoveryHost(peer.address);
+        servers.push_back(mojom::RemoteServer::New(peer.name, peer.address, peer.port, location->Url(),
+            peer.user, crshare ? "crshare" : peer.device_kind));
+      }
     }
     std::move(callback).Run(std::move(servers));
   }

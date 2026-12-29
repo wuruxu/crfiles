@@ -192,6 +192,8 @@
       <message name="IDS_CRFILES_SPLIT_RIGHT" desc="File pane split controls.">Split right</message>
       <message name="IDS_CRFILES_SPLIT_TOP" desc="File pane split controls.">Split top</message>
       <message name="IDS_CRFILES_SPLIT_BOTTOM" desc="File pane split controls.">Split bottom</message>
+      <message name="IDS_CRFILES_DRAG_PANE" desc="Rearrange file panes by dragging a split handle.">Drag pane</message>
+      <message name="IDS_CRFILES_SWAP_PANES" desc="Rearrange file panes by dragging a split handle.">Swap panes</message>
       <message name="IDS_CRFILES_CLOSE_PANE" desc="File pane split controls.">Close pane</message>
       <message name="IDS_CRFILES_RESIZE_SPLIT" desc="File pane split controls.">Resize split</message>
       <message name="IDS_CRFILES_SHARE_PANE" desc="Shared file panes and local file operations.">Share</message>
@@ -630,6 +632,15 @@
       <message name="IDS_CRFILES_INDEX_REUSED_DOCUMENTS" meaning="crFiles file browser actions" desc="Search, operation center and network browser controls.">Documents searched in memory</message>
       <message name="IDS_CRFILES_INDEX_UPDATED" meaning="crFiles file browser actions" desc="Search, operation center and network browser controls.">Index entries updated</message>
       <message name="IDS_CRFILES_INDEX_FALLBACK" meaning="crFiles file browser actions" desc="Search, operation center and network browser controls.">Some files required a full scan</message>
+      <message name="IDS_CRFILES_NETWORK_RECENT" meaning="crFiles network home" desc="Network device list, status and icon selection.">Recent connections</message>
+      <message name="IDS_CRFILES_NETWORK_PROTOCOL" meaning="crFiles network home" desc="Network device list, status and icon selection.">Protocol</message>
+      <message name="IDS_CRFILES_NETWORK_STATUS" meaning="crFiles network home" desc="Network device list, status and icon selection.">Status</message>
+      <message name="IDS_CRFILES_NETWORK_FOUND" meaning="crFiles network home" desc="Network device list, status and icon selection.">Discovered</message>
+      <message name="IDS_CRFILES_NETWORK_SUCCEEDED" meaning="crFiles network home" desc="Network device list, status and icon selection.">Recently connected</message>
+      <message name="IDS_CRFILES_NETWORK_FAILED" meaning="crFiles network home" desc="Network device list, status and icon selection.">Last connection failed</message>
+      <message name="IDS_CRFILES_NETWORK_ICON" meaning="crFiles network home" desc="Network device list, status and icon selection.">Device icon</message>
+      <message name="IDS_CRFILES_NETWORK_AUTO_ICON" meaning="crFiles network home" desc="Network device list, status and icon selection.">Automatic icon</message>
+      <message name="IDS_CRFILES_NETWORK_SIGN_IN_REQUIRED" meaning="crFiles workspace network restore" desc="Restored remote folder needs sign-in.">Sign in to open this location.</message>
 </messages>
   </release>
 </grit>

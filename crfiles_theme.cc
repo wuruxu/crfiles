@@ -335,13 +335,47 @@ base::DictValue SavedNetworkLocations() {
   base::AutoLock lock(SettingsLock());
   return Data().locations.Clone();
 }
-bool EditNetworkLocation(const std::string& previous, const std::string& url, const std::string& name) {
+bool SetNetworkLocationPinned(const std::string& url, bool pinned) {
+  base::AutoLock lock(SettingsLock());
+  auto next = Data().locations.Clone();
+  auto* record = next.FindDict(url);
+  if (!record) return false;
+  record->Set("pinned", pinned);
+  if (!WriteSection(kLocations, next)) return false;
+  Data().locations = std::move(next);
+  return true;
+}
+bool SaveNetworkLocationOrder(const std::vector<std::string>& urls) {
+  base::AutoLock lock(SettingsLock());
+  auto next = Data().locations.Clone();
+  int rank = 0;
+  for (const auto& url : urls) {
+    auto* record = next.FindDict(url);
+    if (!record) return false;
+    record->Set("order", rank++);
+  }
+  if (!WriteSection(kLocations, next)) return false;
+  Data().locations = std::move(next);
+  return true;
+}
+bool EditNetworkLocation(const std::string& previous, const std::string& url, const std::string& name,
+                         const std::string& device_kind) {
   base::AutoLock lock(SettingsLock());
   auto next = Data().locations.Clone();
   if (previous != url && next.contains(url)) return false;
-  if (!previous.empty() && previous != url) next.Remove(previous);
+  if (!previous.empty() && previous != url) {
+    // Preserve presentation preferences only. Never carry login details to another host.
+    if (auto* record = next.FindDict(previous)) {
+      base::DictValue moved;
+      moved.Set("pinned", record->FindBool("pinned").value_or(false));
+      if (auto rank = record->FindInt("order")) moved.Set("order", *rank);
+      next.Remove(previous);
+      next.Set(url, std::move(moved));
+    }
+  }
   if (!next.contains(url) && next.size() >= 64) return false;
   next.EnsureDict(url)->Set("alias", name);
+  next.EnsureDict(url)->Set("device_kind", device_kind);
   if (!WriteSection(kLocations, next)) return false;
   Data().locations = std::move(next);
   return true;

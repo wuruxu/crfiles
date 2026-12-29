@@ -14,7 +14,7 @@
 #include "crFiles/crfiles_icons.h"
 #include "crFiles/crfiles_theme.h"
 #include "crFiles/grit/crfiles_strings.h"
-#include "crFiles/network/credentials.h"
+#include "crFiles/network/remote_credential_resolver.h"
 #include "ui/base/ime/text_input_flags.h"
 #include "ui/base/l10n/l10n_util.h"
 #include "ui/base/metadata/metadata_header_macros.h"
@@ -119,7 +119,7 @@ class ConnectionBubble final : public RemoteConnectionBubble, public views::Text
                                public ui::EventObserver {
  public:
   ConnectionBubble(views::View* anchor, const RemoteLocation& location, const std::u16string& name,
-                   const std::string& suggested_user, Submit submit, base::OnceClosure dismissed);
+                   const std::string& suggested_user, bool prefill, Submit submit, base::OnceClosure dismissed);
   ~ConnectionBubble() override;
   bool IsOpen() const override;
   void SetBusy(bool busy) override;
@@ -128,7 +128,7 @@ class ConnectionBubble final : public RemoteConnectionBubble, public views::Text
  private:
   void SetExpanded(bool expanded);
   void ToggleAdvanced();
-  void Fill(std::optional<vault::Login> login);
+  void Fill(ResolvedRemoteLogin result);
   bool IsComposing() const;
   bool QueueSubmit();
   void SubmitCredentials();
@@ -154,6 +154,7 @@ class ConnectionBubble final : public RemoteConnectionBubble, public views::Text
   raw_ptr<views::LabelButton> advanced_ = nullptr;
   raw_ptr<views::Textfield> domain_ = nullptr;
   raw_ptr<views::Label> error_;
+  std::string prefilled_source_;
   bool saved_ = false, remembered_ = false, prefilled_ = false;
   bool allow_fill_ = true, busy_ = false, submitting_ = false, closing_ = false;
   views::ViewTracker last_field_;
@@ -164,7 +165,7 @@ class ConnectionBubble final : public RemoteConnectionBubble, public views::Text
 };
 
 ConnectionBubble::ConnectionBubble(views::View* anchor, const RemoteLocation& location,
-    const std::u16string& name, const std::string& suggested_user, Submit submit, base::OnceClosure dismissed)
+    const std::u16string& name, const std::string& suggested_user, bool prefill, Submit submit, base::OnceClosure dismissed)
     : location_(location), submit_(std::move(submit)),
       dialog_(std::make_unique<views::BubbleDialogDelegate>(anchor, views::BubbleBorder::TOP_CENTER)) {
   const auto url = location_.Url();
@@ -232,7 +233,7 @@ ConnectionBubble::ConnectionBubble(views::View* anchor, const RemoteLocation& lo
   outside_ = views::EventMonitor::CreateWindowMonitor(this, owner->GetNativeWindow(),
       {ui::EventType::kMousePressed, ui::EventType::kTouchPressed});
   widget_->Show();
-  vault::ReadLogin(url, base::BindOnce(&ConnectionBubble::Fill, weak_.GetWeakPtr()));
+  if (prefill) RemoteCredentialResolver::Resolve(location_, base::BindOnce(&ConnectionBubble::Fill, weak_.GetWeakPtr()));
 }
 
 ConnectionBubble::~ConnectionBubble() {
@@ -261,7 +262,8 @@ void ConnectionBubble::ToggleAdvanced() {
   if (domain_->GetVisible()) domain_->RequestFocus();
 }
 
-void ConnectionBubble::Fill(std::optional<vault::Login> login) {
+void ConnectionBubble::Fill(ResolvedRemoteLogin result) {
+  const auto& login = result.login;
   if (!IsOpen() || !login || !allow_fill_ || busy_ || IsComposing() || !password_->field()->GetText().empty()) return;
   const auto user = base::UTF8ToUTF16(login->user);
   const auto domain = base::UTF8ToUTF16(login->domain);
@@ -275,8 +277,12 @@ void ConnectionBubble::Fill(std::optional<vault::Login> login) {
   password_->Reveal(false);
   password_->field()->SetText(base::UTF8ToUTF16(login->password));
   password_->field()->ClearEditHistory();
-  remember_->SetChecked(true);
-  remembered_ = prefilled_ = true;
+  // The checkbox only edits this URL. Inheriting a parent login must not
+  // copy it into a new child entry or let this form delete the parent.
+  prefilled_source_ = std::move(result.source);
+  remembered_ = prefilled_source_ == location_.Url();
+  remember_->SetChecked(remembered_);
+  prefilled_ = true;
 }
 
 void ConnectionBubble::SetBusy(bool busy) {
@@ -297,6 +303,7 @@ void ConnectionBubble::ShowError(int message, bool rejected_login) {
   error_->SetText(Text(message));
   error_->SetVisible(true);
   if (rejected_login) {
+    if (prefilled_) RemoteCredentialResolver::Rejected(prefilled_source_);
     allow_fill_ = prefilled_ = false;
     password_->Reveal(false);
     password_->field()->SetText({});
@@ -399,8 +406,8 @@ void ConnectionBubble::StopObserving() {
 
 std::unique_ptr<RemoteConnectionBubble> RemoteConnectionBubble::Show(views::View* anchor,
     const RemoteLocation& location, const std::u16string& name, const std::string& suggested_user,
-    Submit submit, base::OnceClosure dismissed) {
-  return std::make_unique<ConnectionBubble>(anchor, location, name, suggested_user,
+    bool prefill, Submit submit, base::OnceClosure dismissed) {
+  return std::make_unique<ConnectionBubble>(anchor, location, name, suggested_user, prefill,
       std::move(submit), std::move(dismissed));
 }
 }  // namespace crfiles
