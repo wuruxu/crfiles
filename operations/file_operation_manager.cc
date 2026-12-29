@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <utility>
+#include "base/auto_reset.h"
 #include "base/functional/bind.h"
 #include "base/files/file_util.h"
 #include "base/task/thread_pool.h"
@@ -88,7 +89,7 @@ FileOperation::~FileOperation() = default;
 bool FileOperation::NeedsAttention() const {
   return conflict || (finished() && (remote_error || result.failed || result.tags_failed ||
       result.sources_retained || !result.failed_paths.empty() || !result.conflict_path.empty() ||
-      !result.recovery_path.empty()));
+      !result.recovery_path.empty() || !remote_recovery.empty()));
 }
 FileOperationManager::FileOperationManager(FinishedCallback finished, base::RepeatingClosure changed)
     : finished_(std::move(finished)), changed_(std::move(changed)) {}
@@ -98,6 +99,8 @@ void FileOperationManager::Shutdown() {
   weak_.InvalidateWeakPtrs();
   for (const auto& job : jobs_) if (!job->finished()) {
     job->progress.Cancel();
+    job->conflict.reset();
+    job->answer.Reset();
     job->start_remote.Reset();
     job->cancel_remote.Reset();
   }
@@ -110,7 +113,9 @@ FileOperationManager::Job FileOperationManager::Find(uint64_t id) {
   return {};
 }
 void FileOperationManager::Changed() {
+  if (batching_ || stopped_) return;
   ++revision_;
+  SampleProgress();
   changed_.Run();
 }
 void FileOperationManager::Enqueue(OperationKind kind, std::vector<base::FilePath> sources,
@@ -197,18 +202,29 @@ void FileOperationManager::SetBlocked(bool blocked) {
   if (!blocked_) Schedule();
 }
 void FileOperationManager::Schedule() {
-  if (stopped_) return;
+  if (stopped_ || batching_) return;
   if (blocked_) { Changed(); return; }
-  size_t running = std::ranges::count_if(jobs_, [](const Job& job) {
-    return job->state == OperationState::kRunning;
-  });
-  // Earlier waiters reserve their devices too, preserving FIFO for conflicts.
+  // Reserve every live mount before considering a promoted or resumed job.
+  // A blocked worker keeps its locks, but unrelated devices can make progress.
+  constexpr size_t kTransferSlots = 2;
+  constexpr size_t kWorkerLimit = 4;
+  size_t running = 0, workers = 0;
   std::set<uint64_t> reserved;
   std::set<std::string> servers;
-  bool prior = false;
+  bool exclusive_running = false;
   for (const auto& job : jobs_) {
-    if (job->finished()) continue;
-    if (running >= 2 || job->state == OperationState::kResolving) break;
+    if (job->state != OperationState::kRunning) continue;
+    ++workers;
+    if (!job->conflict && (!job->progress.paused() || job->pause_pending)) ++running;
+    exclusive_running |= job->devices.empty() && job->servers.empty();
+    reserved.insert(job->devices.begin(), job->devices.end());
+    servers.insert(job->servers.begin(), job->servers.end());
+  }
+  bool prior = workers != 0;
+  for (const auto& job : jobs_) {
+    if (job->finished() || job->state == OperationState::kRunning) continue;
+    if (exclusive_running || running >= kTransferSlots || workers >= kWorkerLimit ||
+        job->state == OperationState::kResolving) break;
     const bool exclusive = job->devices.empty() && job->servers.empty();
     const bool conflict = exclusive ? prior : std::ranges::any_of(job->devices,
         [&](uint64_t device) { return reserved.contains(device); }) ||
@@ -216,6 +232,7 @@ void FileOperationManager::Schedule() {
     if (job->state == OperationState::kQueued && !conflict && !job->progress.paused()) {
       job->state = OperationState::kRunning;
       ++running;
+      ++workers;
       if (job->start_remote) {
         std::move(job->start_remote).Run();
       } else {
@@ -259,17 +276,21 @@ void FileOperationManager::PausedRemote(uint64_t id) {
   auto job = Find(id);
   if (!job || job->finished() || !job->pause_pending) return;
   job->pause_pending = false;
-  Changed();
+  Schedule();
 }
 void FileOperationManager::Pause(uint64_t id, bool paused) {
   auto job = Find(id);
-  if (!job || job->finished() || job->progress.canceled()) return;
-  if (job->publishing) return;
+  if (!job || job->progress.paused() == paused) return;
+  SetPaused(job, paused);
+  Schedule();
+}
+void FileOperationManager::SetPaused(const Job& job, bool paused) {
+  if (job->finished() || job->progress.canceled() || job->publishing || (paused && job->conflict)) return;
   job->progress.SetPaused(paused);
-  job->pause_pending = paused && job->pause_remote && job->state == OperationState::kRunning;
+  job->pause_pending = paused && !job->remote_title.empty() && !job->local_publish &&
+      job->state == OperationState::kRunning;
   if (job->pause_remote) job->pause_remote.Run(paused);
   if (!paused && job->resume_remote) std::move(job->resume_remote).Run();
-  Schedule();
 }
 void FileOperationManager::Ask(uint64_t id, FileConflict conflict, ConflictReply reply) {
   auto job = Find(id);
@@ -277,30 +298,80 @@ void FileOperationManager::Ask(uint64_t id, FileConflict conflict, ConflictReply
     std::move(reply).Run(ConflictChoice::kCancel, false);
     return;
   }
-  if (job->remaining && (*job->remaining != ConflictChoice::kReplace || conflict.replaceable)) {
-    std::move(reply).Run(*job->remaining, true);
-    return;
+  // A pause requested while the worker was discovering a collision must
+  // not leave the next step waiting with no resume control.
+  if (job->progress.paused()) {
+    job->progress.SetPaused(false);
+    job->pause_pending = false;
+    if (job->pause_remote) job->pause_remote.Run(false);
+  }
+  if (conflict.CanCompare() && conflict.source_size != conflict.target_size)
+    conflict.match = ContentMatch::kDifferent;
+  if (job->remaining) {
+    if (auto resolved = ConflictResolver::Resolve(conflict, *job->remaining)) {
+      std::move(reply).Run(*resolved, true);
+      return;
+    }
   }
   ++job->question;
   job->answer = std::move(reply);
   job->conflict = std::move(conflict);
+  if (job->remaining == ConflictChoice::kSkipIdentical &&
+      job->conflict->match == ContentMatch::kUnknown && job->conflict->CanCompare()) {
+    Compare(id, job->question, true);
+    return;
+  }
+  Schedule();
+}
+void FileOperationManager::Compare(uint64_t id, uint64_t question, bool skip_identical) {
+  auto job = Find(id);
+  if (!job || job->question != question || !job->conflict || !job->answer) return;
+  auto& conflict = *job->conflict;
+  if (conflict.match != ContentMatch::kUnknown || !conflict.CanCompare()) return;
+  if (skip_identical) job->remaining = ConflictChoice::kSkipIdentical;
+  conflict.match = ContentMatch::kComparing;
+  // Invalidate controls from the old row before scheduling any work.
+  ++job->question;
+  Changed();
+  ConflictResolver::Compare(conflict, base::BindOnce(&FileOperationManager::Compared,
+      weak_.GetWeakPtr(), id, job->question));
+}
+void FileOperationManager::Compared(uint64_t id, uint64_t question, ContentMatch match) {
+  auto job = Find(id);
+  if (!job || job->question != question || !job->conflict || !job->answer) return;
+  job->conflict->match = match;
+  ++job->question;
+  if (job->remaining == ConflictChoice::kSkipIdentical && match == ContentMatch::kIdentical) {
+    Answer(id, job->question, ConflictChoice::kSkip, false);
+    return;
+  }
   Changed();
 }
 void FileOperationManager::Answer(uint64_t id, uint64_t question, ConflictChoice choice, bool all) {
   auto job = Find(id);
   if (!job || job->question != question || !job->conflict || !job->answer) return;
   if (choice == ConflictChoice::kCancel) { Cancel(id); return; }
-  if (choice == ConflictChoice::kReplace && !job->conflict->replaceable) return;
+  if (job->conflict->match == ContentMatch::kComparing) return;
+  if (choice == ConflictChoice::kSkipIdentical && job->conflict->match == ContentMatch::kUnknown) {
+    Compare(id, question, true);
+    return;
+  }
+  auto resolved = ConflictResolver::Resolve(*job->conflict, choice);
+  if (!resolved) return;
   if (all) job->remaining = choice;
   job->conflict.reset();
   auto reply = std::move(job->answer);
   Changed();
-  std::move(reply).Run(choice, all);
+  std::move(reply).Run(*resolved, all);
 }
 void FileOperationManager::PauseAll(bool paused) {
-  const auto snapshot = jobs_;
-  for (const auto& job : snapshot)
-    if (job->progress.paused() != paused) Pause(job->id, paused);
+  {
+    base::AutoReset<bool> batch(&batching_, true);
+    const auto snapshot = jobs_;
+    for (const auto& job : snapshot)
+      if (job->progress.paused() != paused) SetPaused(job, paused);
+  }
+  Schedule();
 }
 void FileOperationManager::Promote(uint64_t id) {
   auto job = Find(id);

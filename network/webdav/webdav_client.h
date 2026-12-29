@@ -16,6 +16,9 @@ namespace libcr::pki { struct DeviceProfile; }
 namespace crfiles::dav {
 struct WebDavTrust;
 struct Response {
+  static constexpr int kCertificate = -1;
+  static constexpr int kDisconnected = -2;
+  static constexpr int kTimeout = -3;
   int status = 0;
   int64_t length = -1;
   std::string allow, etag, content_range, ranges, modified;

@@ -3,7 +3,7 @@ module crfiles.mojom;
 import "mojo/public/mojom/base/file.mojom";
 import "mojo/public/mojom/base/time.mojom";
 
-enum RemoteError { kOk, kFailed, kAccessDenied, kInvalidAddress, kTooLarge, kLocalFile, kAlreadyExists, kCertificate, kForbidden, kConflict, kLocked, kUnsupported, kReadOnly, kNotFound, kShareNotFound, kNoSpace, kOffline, kTimeout };
+enum RemoteError { kOk, kFailed, kAccessDenied, kInvalidAddress, kTooLarge, kLocalFile, kAlreadyExists, kCertificate, kForbidden, kConflict, kLocked, kUnsupported, kReadOnly, kNotFound, kShareNotFound, kNoSpace, kOffline, kTimeout, kUnknownHost, kChangedHost, kKeyFile, kRecoveryRequired };
 enum RemoteMutation { kCreateDirectory, kRename, kDeleteFile, kDeleteDirectory, kEnsureDirectory };
 enum RemoteWriteAccess { kUnknown, kWritable, kReadOnly };
 struct RemoteServer { string name; string address; uint16 port; string url; string user; string device_kind; };
@@ -33,7 +33,14 @@ struct RemoteEntry {
   string etag;
   uint64 file_id;
 };
-struct RemoteListing { RemoteError error; array<RemoteEntry> entries; bool limited; bool more; RemoteWriteAccess write_access; RemoteCapabilities? capabilities; };
+// A null replacement always means create-only. A browser-generated token
+// identifies the backup even if the connection drops during publication.
+struct RemoteUpload {
+  mojo_base.mojom.Time modified;
+  RemoteEntry? replacement;
+  string recovery_token;
+};
+struct RemoteListing { RemoteError error; array<RemoteEntry> entries; bool limited; bool more; RemoteWriteAccess write_access; RemoteCapabilities? capabilities; string host_fingerprint; };
 enum RemoteTransferPurpose { kCopy, kPreview, kNearbyReceive, kThumbnail, kQuickPreview };
 interface RemoteTransferProgress {
   Advanced(uint64 bytes, uint64 total);
@@ -60,7 +67,7 @@ interface RemoteService {
   Stream(string path) => (RemoteError error, string url);
   WatchDirectory(string server, string user, string password, string domain, string share, string path,
                  pending_remote<RemoteDirectoryObserver> observer);
-  CopyFile(string source_share, string source, string destination_share, string destination,
+  CopyFile(string source_share, string source, string destination_share, string destination, RemoteUpload? options,
            pending_associated_remote<RemoteTransferProgress> progress) => (RemoteError error);
   Connect(string server, string user, string password, string domain, string share, string path) => (RemoteListing listing);
   List(string share, string path, bool complete) => (RemoteListing listing);
@@ -69,11 +76,13 @@ interface RemoteService {
   // the same copy job. Providers verify the version before appending.
   Download(string share, string path, mojo_base.mojom.File destination, RemoteTransferPurpose purpose, RemoteEntry? checkpoint,
            pending_associated_remote<RemoteTransferProgress> progress) => (RemoteError error);
+  Digest(string share, string path, RemoteEntry version,
+         pending_associated_remote<RemoteTransferProgress> progress) => (string sha256);
   DeleteTree(string share, string path) => (RemoteDeletion state);
   ContinueDelete() => (RemoteDeletion state);
   CancelDelete() => ();
   Mutate(string share, string path, RemoteMutation operation, string target) => (RemoteError error);
-  Upload(string share, string path, mojo_base.mojom.File source, RemoteTransferPurpose purpose,
+  Upload(string share, string path, mojo_base.mojom.File source, RemoteTransferPurpose purpose, RemoteUpload? options,
          pending_associated_remote<RemoteTransferProgress> progress) => (RemoteError error);
   CheckWritable(string share, string path) => (RemoteError error);
 };

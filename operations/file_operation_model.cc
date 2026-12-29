@@ -21,13 +21,10 @@ void FileOperationModel::Update(const FileOperationManager& manager) {
     groups_[section].indices.push_back(i);
     if (job.finished()) continue;
     active_ = true;
-    if (job.publishing || job.progress.canceled()) continue;
+    if (job.conflict || job.publishing || job.progress.canceled()) continue;
     if (job.progress.paused()) can_resume_ = true;
     else can_pause_ = true;
-    // Prefer the running header, then the queue. A conflict can be the
-    // only active job and still needs access to the global controls.
-    if (controls_ == kCount || section == kRunning ||
-        (section == kQueued && controls_ == kAttention)) controls_ = section;
+    if (controls_ == kCount || section == kRunning) controls_ = section;
   }
 
   for (auto section : kOrder) {

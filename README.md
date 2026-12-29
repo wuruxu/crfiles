@@ -652,28 +652,60 @@ the panel or its originating tab keeps jobs running. Quitting cancels pending
 work and releases paused workers. The panel keeps the last 20 completed tasks
 for this session. History remains available separately.
 
-Local, SMB and WebDAV transfers share this panel. Conflicts and failures appear
+Local, SMB, SFTP and WebDAV transfers share this panel. Conflicts and failures appear
 first, followed by running and queued jobs. Pause or resume all eligible jobs
 from the group header, or promote a waiting job. A promoted job still respects
 running jobs' device and server reservations.
+
+The toolbar ring shows progress for running jobs with known totals. It uses
+bytes when available and item counts for operations such as empty file copies.
+Queued jobs count toward the badge without changing the percentage. A warning
+marks conflicts or failures. A check mark appears for three seconds after
+success. Hover for 450 ms to see up to two current transfers. Click the button
+to open the full panel. The ring, preview and panel share one progress sample.
+
+The panel displays the transfer amount and percentage above the speed and
+remaining time. A pending remote pause stays visible until the worker confirms
+it or the transfer reaches an item boundary. The queue creates controls for
+a window of up to 16 rows as you scroll.
 
 **Completed** shows the latest five results first. Choose **Show more** for
 another five. The group collapses while work is pending and opens when the
 last job finishes. Manually expanding or collapsing a group overrides this
 behavior until the group empties. **Clear completed** leaves failures and
 unresolved conflicts in place. Dismiss individual failures with the close button.
+Completed transfers with a known output offer **Copy File Path** and a folder
+button. The folder button looks for a matching pane in the current split first,
+then in other open tabs. Remote destinations also require the same account.
+For batches, these actions use the first successful output. **Keep both**
+uses the name actually assigned by the transfer.
 
-On a name collision, compare sizes and modification times, then skip, keep both
-or cancel. Apply a choice to the remaining eligible conflicts in that job.
-For distinct regular local files, Replace saves the previous file privately,
-checks its identity, size and modification time, then publishes exclusively.
-A failed rollback reports the recovery directory. Existing directories are
-never merged. Same-volume moves first try an exclusive root rename without
+On a name collision, the panel shows both paths, sizes and modification times.
+Choose **Skip**, **Keep both** or **Cancel**. **Compare contents** reads both
+files in blocks and compares SHA-256 digests. Different sizes settle the
+comparison immediately. Matching sizes and dates alone never prove equality.
+For a batch, check **Apply to remaining conflicts** to repeat an action or
+choose a rule. **Skip identical files** compares eligible files and asks about
+differences or unreadable files. **Replace only older files** skips equal or
+newer destinations. Files without reliable dates require a separate decision.
+
+**Replace** applies to distinct local files and network copies with a known
+destination version. Folders never merge and remote moves never replace.
+Local, SMB and SFTP publication moves the old file aside, checks its version
+and publishes the new file exclusively. If rollback or cleanup fails, check
+the recovery path in the panel. On SMB or SFTP, a disconnect during replacement
+can leave a hidden `.crFiles-original-*` backup. WebDAV uses a conditional PUT.
+Uploads request the original modification time where supported. SFTP v3 dates
+have second precision, so a same-size edit within one second may go undetected.
+Same-volume moves first try an exclusive root rename without
 enumerating descendants. Only a failed rename needs a full copy plan.
 
-Jobs sharing a volume run in queue order. Up to
-two jobs can run on independent volumes. Trash operations and requests with
-unknown volume identities run exclusively. A paused job retains its place.
+Jobs sharing a volume run in queue order. The scheduler normally starts up
+to two transfers on independent resources. Paused jobs and those awaiting a
+conflict decision keep their device and server reservations. Other resources
+can use their slots, with at most four workers including blocked jobs. Resuming
+can temporarily bring more than two transfers into progress. Trash operations
+and requests with unknown volume identities run exclusively.
 Network transfers reserve relevant servers and local volumes. They own independent
 workers and can continue after a pane closes. Pause takes effect between
 items. Retry is available for connection failures before the first write.
@@ -859,7 +891,7 @@ header to configure the visible columns.
 In File operations, open a completed local target in its containing folder
 or dismiss an individual finished job. Retry on a failed download can reuse
 the private staging handle and previously staged files while the job remains
-in the current session. SMB checks size and modification time. WebDAV checks
+in the current session. SMB and SFTP check size and modification time. WebDAV checks
 the range response and validator, including Last-Modified for weak ETags.
 Missing range support or version information requires restarting the file.
 A worker crash or timeout with uncertain writer ownership requires fresh
@@ -1659,6 +1691,30 @@ limits, conflict behavior, restart recovery, and the checks still requiring a bu
 and two-device validation.
 
 
+## SFTP network browsing
+
+In **Network**, add a location and choose **SFTP**, or press Ctrl+L and enter
+`sftp://user@host:2222/home/user/`. The default port is 22. Paths start at the
+server's filesystem root. Passwords in addresses are rejected. Servers that
+advertise `_sftp-ssh._tcp.local` can also appear on private IPv4 networks.
+
+Sign in with a password, an absolute path to a private key and optional
+passphrase, or a running SSH agent. On first use, compare the SHA256 host key
+fingerprint with a trusted copy from the server administrator before checking
+the trust box. crFiles remembers the key per host and port and blocks a changed
+key before authentication. **Remember sign-in** uses the system credential
+store. Saving the location alone stores only the account and sign-in method,
+including the key file path if selected. Private key contents stay local.
+
+Use the same panes and file operations panel for browsing, copying, moving
+within an account, renaming and deleting. Copies between servers are relayed
+through local staging. Interrupted downloads can resume when the file size and
+modification time still match. Uploads use a unique temporary file in the
+target folder and rename it on success. A disconnected or terminated worker
+may leave a hidden `.crfiles-*.part` file. Links and special files are omitted
+from browsing and stop recursive copies and deletes. Visible folders refresh
+by polling. Thumbnails, previews and video seeking use dedicated readers.
+
 ## WebDAV network browsing
 
 Open **Network** or press Ctrl+L and enter `webdavs://host:port/dav/` for
@@ -1727,12 +1783,15 @@ keeps up to 96 decoded thumbnails per connection in memory. Each pane has
 at most two isolated thumbnail readers. Cache hits can paint while a reader
 is busy.
 
-Copy and paste or drag files between local, WebDAV and SMB panes. A drag
+Copy and paste or drag files between local, WebDAV, SFTP and SMB panes. A drag
 within one server and login can move items. Hold Ctrl (Option on macOS) to
 copy. Cross-protocol transfers use private temporary storage and retain
 the originals. New uploads require an absent target. COPY and MOVE disable
-overwrite. A strong ETag enables If-Match. Weak tags use the modification
-time when available, so same-second changes can escape detection. A failed
+overwrite. For an explicit replacement, crFiles stages a server-side copy
+locally and sends a conditional PUT. A strong ETag enables If-Match. Weak tags
+use the DAV If condition and Last-Modified. With only an HTTP date, same-second
+changes can escape detection. Servers that support X-OC-Mtime can retain the
+original modification time. A failed
 batch can leave completed items on the server. Locked items report an error.
 The client does not acquire or release WebDAV locks.
 
@@ -1748,7 +1807,7 @@ WebDAV credentials. Codec support depends on the browser.
 
 Samba (SMB) support is off by default. Enable it in **Settings → Experimental**
 and restart crFiles to use `smb://` addresses. When disabled, saved SMB
-receive targets stay inactive. WebDAV and **Network** remain available.
+receive targets stay inactive. WebDAV, SFTP and **Network** remain available.
 
 **Network**, above **Trash**, opens an independent network tab. It discovers
 IPv4 SMB servers advertising `_smb._tcp.local` on local private interfaces.
@@ -1908,8 +1967,8 @@ remote clipboard entries from being reused after the clipboard changes. Cut is
 not offered for remote entries. The file operation center owns each copy job.
 Cancellation stops its SMB workers. Publication to a local folder uses the
 local conflict controls. For an existing remote root, skip its entire subtree,
-keep both under a different name, or cancel. Remote publication never overwrites
-an existing target or merges folders. Errors stop remote uploads at the failed item; already completed
+keep both under a different name, or cancel. Regular file copies also offer
+version-checked replacement. Existing folders are never merged. Errors stop remote uploads at the failed item; already completed
 items remain. Copies using the same server address and login request SMB server-side copy
 for each regular file, including copies between shares. If the server declines
 the operation or cannot use the source key across shares,
@@ -2034,19 +2093,33 @@ are pruned on a later download.
 
 ### Restoring network tabs
 
-Workspace restoration retains the validated folder URL and scroll offset.
-The first time a restored tab becomes visible, crFiles checks the system
-credential store. A matching login opens the original directory silently.
-Manual address entry and discovery clicks still require confirmation.
-Concurrent lookups for the same key share a single read. Up to 16 successful
-lookups remain in memory for up to 10 seconds. Each tab owns its own worker
-and directory listing.
+Each SFTP, WebDAV and SMB pane retains its folder URL, scroll offset and,
+when known, an account and authentication method comparison ID. The workspace
+contains no passwords, key paths or passphrases. A visible pane checks for a
+matching login and opens the original directory. Concurrent lookups for the
+same key share one read. Up to 16 successful lookups remain in memory for up
+to 10 seconds. A rejected login is skipped for 30 seconds or until replaced.
 
-Missing or rejected credentials allow sign-in from the active pane. Automatic
-prompts are limited to one per server in 30 seconds. Other panes keep a
-**Connect** button. A rejected login is skipped for 30 seconds or until it is
-replaced. Network, certificate and directory errors offer **Retry** without
-prompting for a password. No passwords are stored in workspace files.
+If the pane needs your input, select **Sign in** in that pane. Restoring a
+workspace never opens the login form automatically. Address entry and device
+clicks still open the form at their original controls. A successful manual
+sign-in can resume other waiting panes with the same server, port, account,
+authentication method and credential scope. Each pane opens its own connection.
+Without a saved scope, matching is limited to an SFTP endpoint, an SMB share
+or the exact WebDAV path. Closing the signed-in pane withdraws its offer.
+
+Saving a location after a successful SSH agent, unencrypted private key,
+guest SMB or anonymous WebDAV login records that it needs no stored secret.
+A bookmark alone does not enable automatic sign-in. Encrypted keys still
+require a passphrase or a matching entry in the system credential store.
+Review an unknown SSH fingerprint before trusting it. Changed host keys
+and invalid certificates block the connection.
+
+On a temporary network failure, a visible pane retries after 2, 4 and 8
+seconds. **Cancel** stops retries. **Retry** or F5 starts a new attempt.
+The previous listing stays visible with file actions disabled while offline.
+A successful refresh restores the viewport and retains eligible selections.
+Reconnecting never repeats interrupted file changes.
 
 The bundled library is [libsmb2 6.3](https://github.com/sahlberg/libsmb2/tree/libsmb2-6.3).
 Its source, desktop configuration and license are in `third_party/libsmb2`;

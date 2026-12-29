@@ -1,6 +1,7 @@
 // Copyright 2026 The Chromium Authors
 #include "crFiles/crfiles_network.h"
 #include "crFiles/network/webdav/webdav_provider.h"
+#include "crFiles/network/sftp/sftp_provider.h"
 #include "crFiles/crfiles_network_discovery.h"
 #include "crFiles/crfiles_theme.h"
 #include "libcr/webdav/webdav_common.h"
@@ -39,11 +40,13 @@ class DiscoveryProvider final : public mojom::RemoteDiscoveryService {
     if (refresh) discovery_->Refresh();
     std::vector<mojom::RemoteServerPtr> servers;
     for (const auto& peer : peers_) {
-      if (peer.dav_path.empty() && !base::CommandLine::ForCurrentProcess()->HasSwitch("crfiles-discover-smb")) continue;
+      const bool dav = peer.protocol == RemoteProtocol::kWebDav;
+      const bool is_sftp = peer.protocol == RemoteProtocol::kSftp;
+      if (peer.protocol == RemoteProtocol::kSmb &&
+          !base::CommandLine::ForCurrentProcess()->HasSwitch("crfiles-discover-smb")) continue;
       auto address = peer.address;
-      const bool dav = !peer.dav_path.empty();
-      if (peer.port != (dav ? 443 : 445)) address += ":" + base::NumberToString(peer.port);
-      auto url = (dav ? "webdavs://" : "smb://") + address + (dav ? peer.dav_path : "/");
+      if (peer.port != (dav ? 443 : is_sftp ? 22 : 445)) address += ":" + base::NumberToString(peer.port);
+      auto url = (dav ? "webdavs://" : is_sftp ? "sftp://" : "smb://") + address + (dav ? peer.dav_path : "/");
       if (auto location = ParseRemoteLocation(url)) {
         const bool crshare = dav && peer.host == libcr::webdav::CrShareDiscoveryHost(peer.address);
         servers.push_back(mojom::RemoteServer::New(peer.name, peer.address, peer.port, location->Url(),
@@ -118,6 +121,8 @@ int RunRemoteProcess() {
         mojo::PendingReceiver<mojom::RemoteDiscoveryService>(std::move(pipe)));
     receiver.set_disconnect_handler(loop.QuitClosure());
     loop.Run();
+  } else if (base::CommandLine::ForCurrentProcess()->HasSwitch("crfiles-sftp")) {
+    sftp::RunProvider(mojo::PendingReceiver<mojom::RemoteService>(std::move(pipe)));
   } else if (base::CommandLine::ForCurrentProcess()->HasSwitch("crfiles-webdav")) {
     dav::RunProvider(mojo::PendingReceiver<mojom::RemoteService>(std::move(pipe)));
   } else {

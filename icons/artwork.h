@@ -55,6 +55,7 @@ libcr::IconLayers Removable();
 libcr::IconLayers Flash();
 libcr::IconLayers Network();
 libcr::IconLayers Server();
+libcr::IconLayers DavCloud();
 libcr::IconLayers NasDevice();
 libcr::IconLayers WindowsDevice();
 libcr::IconLayers LinuxDevice();

@@ -195,6 +195,7 @@ constexpr FileDesign kFiles[] = {
   {"network-mac", {MacDevice, {A::kIndigo,"M4 4H20V17H4ZM2 17H22L20 20H4Z","M10 17H14","M6 6H18V15H6Z"}}, "network-server"},
   {"network-nas", {NasDevice, {A::kTeal,"M2 3H22V21H2Z","M12 3V21M6 7H8M16 7H18","M6 15H8V17H6ZM16 15H18V17H16Z"}}, "network-server"},
   {"network-server", {Server, {A::kTeal,"M3 3H21V10H3ZM3 14H21V21H3Z","M6 6.5H10M6 17.5H10","M16 5H19V8H16ZM16 16H19V19H16Z"}}},
+  {"network-webdav", {DavCloud, {A::kBlue,"M6 19A5 5 0 0 1 5 9A7 7 0 0 1 18.6 8.5A5.4 5.4 0 0 1 18 19Z","M8 11H16M8 15H13"}}, "network-server"},
   {"network-windows", {WindowsDevice, {A::kBlue,"M2 3H22V17H2Z","M12 5V15M5 10H19M12 17V21M7 21H17"}}, "network-server"},
   {"network-workgroup", {Network, kNetwork}},
   {"package-x-generic", {Archive, kArchive}},

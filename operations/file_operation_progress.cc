@@ -150,6 +150,8 @@ bool CopyWithProgress(const base::FilePath& source, const base::FilePath& target
         if (!file.WriteAtCurrentPosAndCheck(buffer.first(*count))) return false;
         progress.Advance(*count);
       }
+      base::File::Info original;
+      if (input.GetInfo(&original)) file.SetTimes(original.last_accessed, original.last_modified);
       ++progress.entries;
       continue;
     }

@@ -47,7 +47,7 @@ class Delivery {
       target_ = std::move(path); directory_ = directory;
       if (!directory && !file_.IsValid()) return Error::kLocalFile;
     }
-    if (IsWebDavServer(credentials_.location.server) || !connection_.Start(base::BindOnce(&Delivery::Finish, weak_.GetWeakPtr(), Error::kFailed), credentials_.location.server)) return Error::kFailed;
+    if (!IsSmbServer(credentials_.location.server) || !connection_.Start(base::BindOnce(&Delivery::Finish, weak_.GetWeakPtr(), Error::kFailed), credentials_.location.server)) return Error::kFailed;
     activity_ = base::TimeTicks::Now();
     timer_.Start(FROM_HERE, base::Milliseconds(100), this, &Delivery::CheckActivity);
     const auto& c = credentials_;
@@ -79,7 +79,7 @@ class Delivery {
           mojom::RemoteMutation::kEnsureDirectory, {}, base::BindOnce(&Delivery::DirectoryCreated, weak_.GetWeakPtr()));
     } else if (directory_) Finish(Error::kOk);
     else connection_.service()->Upload(credentials_.location.share, target_, std::move(file_),
-        mojom::RemoteTransferPurpose::kNearbyReceive, connection_.ObserveTransfer(
+        mojom::RemoteTransferPurpose::kNearbyReceive, nullptr, connection_.ObserveTransfer(
             base::BindRepeating(&Delivery::UploadProgress, weak_.GetWeakPtr())),
         base::BindOnce(&Delivery::Finish, weak_.GetWeakPtr()));
   }

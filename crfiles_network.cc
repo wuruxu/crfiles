@@ -3,6 +3,7 @@
 #include "crFiles/crfiles_file_access.h"
 #include "crFiles/crfiles_theme.h"
 #include <algorithm>
+#include <utility>
 #include "base/command_line.h"
 #include "base/functional/bind.h"
 #include "base/process/kill.h"
@@ -17,9 +18,13 @@ namespace crfiles {
 int RemoteErrorText(mojom::RemoteError error) {
   using Error = mojom::RemoteError;
   switch (error) {
+    case Error::kUnknownHost: return IDS_CRFILES_SFTP_VERIFY;
+    case Error::kChangedHost: return IDS_CRFILES_SFTP_CHANGED;
+    case Error::kKeyFile: return IDS_CRFILES_SFTP_KEY_ERROR;
     case Error::kLocked: return IDS_CRFILES_DAV_LOCKED;
     case Error::kForbidden: return IDS_CRFILES_DAV_FORBIDDEN;
     case Error::kCertificate: return IDS_CRFILES_DAV_CERTIFICATE;
+    case Error::kRecoveryRequired: return IDS_CRFILES_CONFLICT_RECOVERY;
     case Error::kConflict: return IDS_CRFILES_DAV_CHANGED;
     case Error::kAccessDenied: return IDS_CRFILES_NETWORK_AUTH_ERROR;
     case Error::kInvalidAddress: return IDS_CRFILES_REMOTE_ADDRESS;
@@ -87,6 +92,7 @@ RemoteConnection::~RemoteConnection() { Stop(); }
 void RemoteConnection::TakeOver(RemoteConnection& other, base::OnceClosure disconnected) {
   Stop();
   process_ = std::move(other.process_);
+  sftp_worker_ = std::exchange(other.sftp_worker_, false);
   service_ = std::move(other.service_);
   service_.set_disconnect_handler(std::move(disconnected));
 }
@@ -103,8 +109,9 @@ void RemoteConnection::Stop() {
   discovery_.reset();
   service_.reset();
   if (process_.IsValid()) {
-    // Cancel also interrupts a blocked name lookup or a stuck library call.
-    process_.Terminate(0, false);
+    // Let SFTP abort between chunks and remove its private upload. The
+    // background reaper still terminates a stuck DNS or SSH call.
+    if (!sftp_worker_) process_.Terminate(0, false);
     base::EnsureProcessTerminated(std::move(process_));
   }
 }
@@ -116,11 +123,17 @@ bool RemoteConnection::Start(base::OnceClosure disconnected, std::string_view se
   base::CommandLine command(executable);
   command.AppendSwitch(kRemoteProcessSwitch);
   if (server.empty()) command.AppendSwitch("crfiles-discovery");
-  else if (IsWebDavServer(server)) command.AppendSwitch("crfiles-webdav");
+  else if (IsSftpServer(server)) {
+    auto endpoint = ParseSftpServer(server);
+    if (!endpoint) return false;
+    command.AppendSwitch("crfiles-sftp");
+    command.AppendSwitchASCII("crfiles-ssh-pin", TrustedSftpHost(endpoint->authority));
+  } else if (IsWebDavServer(server)) command.AppendSwitch("crfiles-webdav");
   if (IsSmbEnabledForSession()) command.AppendSwitch("crfiles-discover-smb");
   base::LaunchOptions options;
   mojo::PlatformChannel channel;
   channel.PrepareToPassRemoteEndpoint(&options, &command);
+  sftp_worker_ = IsSftpServer(server);
   process_ = base::LaunchProcess(command, options);
   channel.RemoteProcessLaunchAttempted();
   if (!process_.IsValid()) return false;

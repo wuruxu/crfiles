@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <utility>
 #include "base/strings/escape.h"
+#include "base/strings/string_number_conversions.h"
 #include "base/strings/string_split.h"
 #include "base/strings/string_util.h"
 #include "crFiles/crfiles_theme.h"
@@ -14,23 +15,74 @@ namespace crfiles {
 bool IsWebDavServer(std::string_view server) {
   return base::StartsWith(server, "webdavs://", base::CompareCase::INSENSITIVE_ASCII);
 }
+bool IsSftpServer(std::string_view server) {
+  return base::StartsWith(server, "sftp://", base::CompareCase::INSENSITIVE_ASCII);
+}
+RemoteProtocol ProtocolFor(std::string_view server) {
+  if (IsSftpServer(server)) return RemoteProtocol::kSftp;
+  if (IsWebDavServer(server)) return RemoteProtocol::kWebDav;
+  return RemoteProtocol::kSmb;
+}
+bool IsSmbServer(std::string_view server) { return ProtocolFor(server) == RemoteProtocol::kSmb; }
+
+std::optional<SftpEndpoint> ParseSftpServer(std::string_view server) {
+  if (!IsSftpServer(server) || server.size() > 2048) return std::nullopt;
+  auto authority = server.substr(7);
+  if (authority.find_first_of("/?#\\") != authority.npos ||
+      std::ranges::any_of(authority, [](unsigned char c) { return c <= 32 || c == 127; })) return std::nullopt;
+  SftpEndpoint endpoint;
+  const auto at = authority.find('@');
+  if (at != authority.npos) {
+    auto name = libcr::webdav::DecodePath(authority.substr(0, at));
+    if (!name || name->empty() || name->size() > 255 || name->find(':') != name->npos) return std::nullopt;
+    endpoint.user = *name;
+    authority.remove_prefix(at + 1);
+  }
+  if (authority.empty() || authority.find_first_of("@%") != authority.npos) return std::nullopt;
+  const auto colon = authority.rfind(':');
+  if (colon != authority.npos && !authority.ends_with(']')) {
+    unsigned value = 0;
+    auto port = authority.substr(colon + 1);
+    if (!std::ranges::all_of(port, [](char c) { return base::IsAsciiDigit(c); }) ||
+        !base::StringToUint(port, &value) || !value || value > 65535) return std::nullopt;
+    endpoint.port = static_cast<uint16_t>(value);
+    authority = authority.substr(0, colon);
+  }
+  const GURL url("https://" + std::string(authority) + "/");
+  if (!url.is_valid() || !url.has_host() || url.has_port() ||
+      (!authority.ends_with(']') && authority.find(':') != authority.npos)) return std::nullopt;
+  endpoint.host = url.HostNoBrackets();
+  endpoint.authority = std::string(url.host());
+  if (endpoint.port != 22) endpoint.authority += ":" + base::NumberToString(endpoint.port);
+  return endpoint;
+}
+
 bool IsRemoteAddress(std::string_view address) {
-  return IsWebDavServer(address) || base::StartsWith(address, "smb://", base::CompareCase::INSENSITIVE_ASCII);
+  return !IsSmbServer(address) || base::StartsWith(address, "smb://", base::CompareCase::INSENSITIVE_ASCII);
 }
 std::string RemoteOrigin(std::string_view server) {
-  return IsWebDavServer(server) ? std::string(server) : "smb://" + std::string(server);
+  return !IsSmbServer(server) ? std::string(server) : "smb://" + std::string(server);
 }
 bool RemoteEnabled(std::string_view server) {
-  return IsWebDavServer(server) || IsSmbEnabledForSession();
+  return !IsSmbServer(server) || IsSmbEnabledForSession();
 }
 std::string RemoteLocation::Url() const {
-  if (IsWebDavServer(server)) return server + "/" + libcr::webdav::EncodePath(path);
+  if (!IsSmbServer(server)) return server + "/" + libcr::webdav::EncodePath(path);
   return "smb://" + server + "/" + base::EscapePath(share) +
       (path.empty() ? std::string() : "/" + base::EscapePath(path));
 }
 std::optional<RemoteLocation> ParseRemoteLocation(std::string address) {
   base::TrimWhitespaceASCII(address, base::TRIM_ALL, &address);
   if (address.size() > 16384) return std::nullopt;
+  if (IsSftpServer(address)) {
+    const auto slash = address.find('/', 7);
+    auto endpoint = ParseSftpServer(address.substr(0, slash));
+    auto path = libcr::webdav::DecodePath(slash == address.npos ? "" : address.substr(slash));
+    if (!endpoint || !path) return std::nullopt;
+    std::string server = "sftp://";
+    if (!endpoint->user.empty()) server += base::EscapeQueryParamValue(endpoint->user, false) + "@";
+    return RemoteLocation{server + endpoint->authority, "/", std::move(*path)};
+  }
   if (IsWebDavServer(address)) {
     const auto authority_end = address.find('/', 10);
     const auto authority = address.substr(10, authority_end - 10);

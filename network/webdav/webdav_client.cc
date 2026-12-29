@@ -86,6 +86,7 @@ class Client::Http final : public net::URLRequest::Delegate {
   void Start(std::string method, GURL url, net::HttpRequestHeaders headers, base::File file, base::File::Info info);
   void Read(int size);
   void Close();
+  void TimedOut();
   void OnReceivedRedirect(net::URLRequest*, const net::RedirectInfo&, bool* defer) override;
   void OnAuthRequired(net::URLRequest*, const net::AuthChallengeInfo&) override;
   void OnSSLCertificateError(net::URLRequest*, int, const net::SSLInfo&, bool) override;
@@ -120,6 +121,15 @@ Client::Http::Http(std::string host, const WebDavTrust& trust) {
   context_ = builder.Build();
 }
 Client::Http::~Http() = default;
+void Client::Http::TimedOut() {
+  deadline_.Stop();
+  progress_.Stop();
+  count = -1;
+  response = {};
+  response.status = Response::kTimeout;
+  request_.reset();
+  ready.Signal();
+}
 void Client::Http::Close() {
   deadline_.Stop();
   progress_.Stop();
@@ -159,7 +169,7 @@ void Client::Http::Start(std::string method, GURL url, net::HttpRequestHeaders h
   if (!readers.empty())
     request_->set_upload(std::make_unique<net::ElementsUploadDataStream>(std::move(readers), 0));
   request_->SetExtraRequestHeaders(headers);
-  deadline_.Start(FROM_HERE, base::Seconds(35), this, &Http::Close);
+  deadline_.Start(FROM_HERE, base::Seconds(35), this, &Http::TimedOut);
   request_->Start();
 }
 void Client::Http::OnReceivedRedirect(net::URLRequest*, const net::RedirectInfo&, bool* defer) {
@@ -172,7 +182,7 @@ void Client::Http::OnAuthRequired(net::URLRequest* request, const net::AuthChall
 }
 void Client::Http::OnSSLCertificateError(net::URLRequest*, int, const net::SSLInfo&, bool) {
   deadline_.Stop(); progress_.Stop();
-  response.status = -1;
+  response.status = Response::kCertificate;
   ready.Signal();
 }
 void Client::Http::OnResponseStarted(net::URLRequest* request, int error) {
@@ -187,12 +197,19 @@ void Client::Http::OnResponseStarted(net::URLRequest* request, int error) {
     response.ranges = headers->GetNormalizedHeader("Accept-Ranges").value_or("");
     response.content_range = headers->GetNormalizedHeader("Content-Range").value_or("");
   } else if (net::IsCertificateError(error)) {
-    response.status = -1;
+    response.status = Response::kCertificate;
+  } else if (error == net::ERR_TIMED_OUT || error == net::ERR_CONNECTION_TIMED_OUT) {
+    response.status = Response::kTimeout;
+  } else if (error == net::ERR_INTERNET_DISCONNECTED || error == net::ERR_CONNECTION_CLOSED ||
+             error == net::ERR_CONNECTION_REFUSED || error == net::ERR_CONNECTION_RESET ||
+             error == net::ERR_CONNECTION_ABORTED || error == net::ERR_ADDRESS_UNREACHABLE ||
+             error == net::ERR_NETWORK_CHANGED || error == net::ERR_NAME_NOT_RESOLVED) {
+    response.status = Response::kDisconnected;
   }
   ready.Signal();
 }
 void Client::Http::Read(int size) {
-  deadline_.Start(FROM_HERE, base::Seconds(35), this, &Http::Close);
+  deadline_.Start(FROM_HERE, base::Seconds(35), this, &Http::TimedOut);
   const int result = request_->Read(buffer.get(), size);
   if (result != net::ERR_IO_PENDING) OnReadCompleted(request_.get(), result);
 }
@@ -262,7 +279,7 @@ Response Client::Start(std::string method, std::string path, net::HttpRequestHea
       url.GetWithEmptyPath().spec() != origin_ + "/") return {};
   if (profile_ && !RefreshAuthorization(url.HostNoBrackets())) {
     Response denied;
-    denied.status = -1;
+    denied.status = Response::kCertificate;
     return denied;
   }
   base::File::Info info;

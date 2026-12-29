@@ -20,6 +20,9 @@
 #include "base/task/single_thread_task_runner.h"
 #include "base/task/thread_pool.h"
 #include "base/timer/timer.h"
+#include "base/uuid.h"
+#include "crFiles/network/remote_publication.h"
+#include "crFiles/network/remote_session_coordinator.h"
 #include "build/build_config.h"
 #if BUILDFLAG(IS_WIN)
 #include <windows.h>
@@ -45,12 +48,20 @@ struct ClipboardState {
 };
 ClipboardState& Clipboard() { static base::NoDestructor<ClipboardState> state; return *state; }
 std::string Join(const std::string& a, const std::string& b) { return a.empty() ? b : a + "/" + b; }
+std::u16string ChildUrl(RemoteLocation folder, const std::string& name) {
+  folder.path = Join(folder.path, name);
+  return base::UTF8ToUTF16(folder.Url());
+}
 bool ValidName(const std::string& name) {
   return !name.empty() && name != "." && name != ".." && name.size() <= 1024 && base::IsStringUTF8(name) &&
       !std::ranges::any_of(name, [](unsigned char c) { return c < 32 || c == 127 || c == '/' || c == '\\' || c == ':'; });
 }
+std::string TransferServer(const RemoteLocation& location) {
+  if (auto endpoint = ParseSftpServer(location.server)) return "sftp://" + endpoint->authority;
+  return base::ToLowerASCII(location.server);
+}
 bool SameServerLogin(const RemoteCredentials& from, const RemoteCredentials& to) {
-  return base::EqualsCaseInsensitiveASCII(from.location.server, to.location.server) &&
+  return TransferServer(from.location) == TransferServer(to.location) &&
       from.user == to.user && from.domain == to.domain && from.password == to.password;
 }
 struct CopyItem {
@@ -113,6 +124,11 @@ struct CopyCache {
   // Access is serialized by DownloadNext and its reply. Keep the original
   // file open across retries rather than reopening a path by name.
   base::File partial;
+  base::Time modified;
+  void ClosePartial() {
+    if (partial.IsValid() && !modified.is_null()) partial.SetTimes(base::Time::Now(), modified);
+    partial.Close();
+  }
   ~CopyCache() {
     if (directory.IsValid()) base::ThreadPool::PostTask(FROM_HERE, {base::MayBlock()},
         base::BindOnce([](base::File file, base::FilePath path) {
@@ -133,10 +149,10 @@ class CopyJob : public std::enable_shared_from_this<CopyJob> {
     auto title = source_ && !source_->entries.empty() ? base::UTF8ToUTF16(source_->entries.front()->name) :
         roots_.empty() ? l10n_util::GetStringUTF16(IDS_CRFILES_NETWORK) : roots_.front().BaseName().AsUTF16Unsafe();
     std::set<std::string> servers;
-    if (source_) servers.insert(base::ToLowerASCII(source_->credentials.location.server));
-    if (destination_) servers.insert(base::ToLowerASCII(destination_->location.server));
+    if (source_) servers.insert(TransferServer(source_->credentials.location));
+    if (destination_) servers.insert(TransferServer(destination_->location));
     const bool staged = source_ && (!destination_ || !SameServerLogin(source_->credentials, *destination_) ||
-        (!move_ && IsWebDavServer(source_->credentials.location.server)));
+        (!move_ && !IsSmbServer(source_->credentials.location.server)));
     job_ = operations.EnqueueRemote(move_ ? OperationKind::kMove : OperationKind::kCopy, std::move(title),
         std::move(servers), source_ ? std::vector<base::FilePath>() : roots_, local_destination_, staged,
         base::BindOnce(&CopyJob::ScheduleStart, weak_.GetWeakPtr()),
@@ -169,7 +185,6 @@ class CopyJob : public std::enable_shared_from_this<CopyJob> {
     if (auto job = job_.lock()) {
       if (active_ && job->progress.paused()) active_->service()->SetPaused(false, base::BindOnce([](bool) {}));
       job->pause_remote.Reset();
-      if (manager_) manager_->PausedRemote(job->id);
     }
     active_ = nullptr;
   }
@@ -181,6 +196,7 @@ class CopyJob : public std::enable_shared_from_this<CopyJob> {
     if (!job) return true;
     if (!job->progress.paused()) return false;
     timer_.Stop();
+    if (manager_) manager_->PausedRemote(job->id);
     job->resume_remote = base::BindOnce([](base::WeakPtr<CopyJob> self, void (CopyJob::*run)()) {
       if (self) (self.get()->*run)();
     }, weak_.GetWeakPtr(), step);
@@ -197,12 +213,13 @@ class CopyJob : public std::enable_shared_from_this<CopyJob> {
       if (!source_ || !destination_ || !CanMoveNetworkSelection(*source_, *destination_)) {
         Finish(Error::kInvalidAddress); return;
       }
-      for (const auto& entry : source_->entries) items_.push_back({{}, entry->name, entry->directory});
+      for (const auto& entry : source_->entries) items_.push_back({{}, entry->name, entry->directory, RemoteRow(source_, entry.get()), entry->size, entry->modified});
       ConnectDestination(); return;
     }
     if (source_) {
       if (source_->credentials.location.share.empty() || source_->entries.empty()) { Finish(Error::kInvalidAddress); return; }
-      copy_on_server_ = destination_ && SameServerLogin(source_->credentials, *destination_);
+      copy_on_server_ = destination_ && !IsSftpServer(source_->credentials.location.server) &&
+          SameServerLogin(source_->credentials, *destination_);
       if (copy_on_server_) { ConnectSource(); return; }
       StageSource();
     } else {
@@ -272,11 +289,11 @@ class CopyJob : public std::enable_shared_from_this<CopyJob> {
     base::FilePath local;
     if (cache_) local = cache_->directory.GetPath().Append(base::FilePath::FromUTF8Unsafe(relative));
     RemoteRow version;
-    if (cache_ && !entry.directory) {
+    if (!entry.directory && (cache_ || !relative.contains('/'))) {
       auto copy = std::make_shared<mojom::RemoteEntryPtr>(entry.Clone());
       version = RemoteRow(copy, copy->get());
     }
-    items_.push_back({std::move(local), relative, entry.directory, std::move(version), entry.directory ? 0 : entry.size});
+    items_.push_back({std::move(local), relative, entry.directory, std::move(version), entry.directory ? 0 : entry.size, entry.modified});
   }
   void Enumerate() {
     if (Paused(&CopyJob::Enumerate)) return;
@@ -377,7 +394,7 @@ class CopyJob : public std::enable_shared_from_this<CopyJob> {
     Progress(); const auto item = items_[index_];
     base::ThreadPool::PostTaskAndReplyWithResult(FROM_HERE, {base::MayBlock()},
         base::BindOnce([](std::shared_ptr<CopyCache> cache, CopyItem item) {
-          cache->partial.Close();
+          cache->ClosePartial();
           // Exclusive creation rejects aliases (including case collisions).
           if (item.directory) return std::pair<bool, base::File>(!base::PathExists(item.local) && base::CreateDirectory(item.local), base::File());
           auto available = base::SysInfo::AmountOfFreeDiskSpace(cache->directory.GetPath());
@@ -388,9 +405,12 @@ class CopyJob : public std::enable_shared_from_this<CopyJob> {
           flags |= base::File::FLAG_WIN_SHARE_DELETE;
 #endif
           base::File file(item.local, flags);
-          if (file.IsValid() && item.version) cache->partial = file.Duplicate();
+          if (file.IsValid() && item.version) {
+            cache->partial = file.Duplicate();
+            cache->modified = item.version->modified;
+          }
           return std::pair<bool, base::File>(true, std::move(file));
-        }, cache_, item), base::BindOnce(&CopyJob::DownloadPrepared, weak_.GetWeakPtr()));
+        }, replacement_cache_ ? replacement_cache_ : cache_, item), base::BindOnce(&CopyJob::DownloadPrepared, weak_.GetWeakPtr()));
   }
   void DownloadPrepared(std::pair<bool, base::File> result) {
     if (!result.first) { Finish(Error::kLocalFile); return; }
@@ -398,14 +418,20 @@ class CopyJob : public std::enable_shared_from_this<CopyJob> {
     if (!result.second.IsValid()) { Finish(Error::kLocalFile); return; }
     const auto& location = source_->credentials.location; Watch();
     const auto& item = items_[index_];
-    Transferring(source_worker_);
-    source_worker_.service()->Download(location.share, Join(location.path, items_[index_].relative), std::move(result.second),
-        mojom::RemoteTransferPurpose::kCopy, item.version ? item.version->Clone() : nullptr, source_worker_.ObserveTransfer(
+    auto& worker = replacement_cache_ ? destination_worker_ : source_worker_;
+    Transferring(worker);
+    worker.service()->Download(location.share, Join(location.path, items_[index_].relative), std::move(result.second),
+        mojom::RemoteTransferPurpose::kCopy, item.version ? item.version->Clone() : nullptr, worker.ObserveTransfer(
             base::BindRepeating(&CopyJob::TransferProgress, weak_.GetWeakPtr())),
         base::BindOnce(&CopyJob::Downloaded, weak_.GetWeakPtr()));
   }
   void Downloaded(Error error) {
     EndTransfer(); timer_.Stop();
+    if (replacement_cache_) {
+      if (error != Error::kOk) { Finish(error); return; }
+      UploadNext();
+      return;
+    }
     if (error != Error::kOk) {
       // Only a completed RPC guarantees there is no writer left in the old
       // process. Watchdog/disconnect retries must use a new staging area.
@@ -449,19 +475,89 @@ class CopyJob : public std::enable_shared_from_this<CopyJob> {
     auto job = job_.lock();
     const auto& item = items_[index_];
     if (!job || item.relative.contains('/') || suffix_ >= 100) return false;
+    const auto& location = destination_->location;
     const auto name = OutputName(item.relative);
-    const auto found = existing_.find(name);
+    existing_.erase(name);
+    Watch();
+    destination_worker_.service()->Lookup(location.share, location.path, {name},
+        base::BindOnce(&CopyJob::CollisionPage, weak_.GetWeakPtr(), true));
+    return true;
+  }
+  void DigestProgress(uint64_t, uint64_t) { Watch(); }
+  void ReadDigest(std::string share, std::string path, mojom::RemoteEntryPtr version, DigestReply done) {
+    Watch();
+    destination_worker_.service()->Digest(share, path, std::move(version),
+        destination_worker_.ObserveTransfer(base::BindRepeating(&CopyJob::DigestProgress, weak_.GetWeakPtr())),
+        base::BindOnce([](base::WeakPtr<CopyJob> self, DigestReply reply, const std::string& value) {
+          if (!self) return;
+          self->timer_.Stop();
+          std::move(reply).Run(value);
+        }, weak_.GetWeakPtr(), std::move(done)));
+  }
+  void CollisionPage(bool lookup, mojom::RemoteListingPtr listing) {
+    timer_.Stop();
+    auto job = job_.lock();
+    if (!job || !manager_) return;
+    const auto& item = items_[index_];
+    const auto name = OutputName(item.relative);
+    const auto& to = destination_->location;
+    // Some DAV servers accept PROPFIND only on collections.
+    if (lookup && IsWebDavServer(to.server) &&
+        (listing->error == Error::kUnsupported || listing->error == Error::kForbidden ||
+         listing->error == Error::kInvalidAddress || listing->error == Error::kNotFound)) {
+      Watch();
+      destination_worker_.service()->List(to.share, to.path, true,
+          base::BindOnce(&CopyJob::CollisionPage, weak_.GetWeakPtr(), false));
+      return;
+    }
+    if (listing->error == Error::kOk) {
+      for (auto& entry : listing->entries) {
+        if (entry->name == name) { existing_[name] = std::move(entry); break; }
+      }
+      if (!existing_.contains(name) && listing->more) {
+        Watch();
+        destination_worker_.service()->NextPage(base::BindOnce(&CopyJob::CollisionPage, weak_.GetWeakPtr(), false));
+        return;
+      }
+    }
     FileConflict conflict;
     conflict.name = base::UTF8ToUTF16(name);
-    if (!item.directory) conflict.source_size = move_ ? source_->entries[index_]->size : item.bytes;
-    conflict.source_time = move_ ? source_->entries[index_]->modified :
-        item.version ? item.version->modified : item.local_modified;
+    conflict.source_path = source_ ? ChildUrl(source_->credentials.location, item.relative) : item.local.AsUTF16Unsafe();
+    conflict.target_path = ChildUrl(to, name);
+    if (!item.directory) conflict.source_size = item.bytes;
+    conflict.source_time = item.local_modified;
+    conflict.second_precision = !IsSmbServer(to.server) ||
+        (source_ && !IsSmbServer(source_->credentials.location.server));
+    const auto found = existing_.find(name);
     if (found != existing_.end()) {
-      conflict.target_time = found->second->modified;
-      if (!found->second->directory) conflict.target_size = found->second->size;
+      const auto& target = *found->second;
+      conflict.target_time = target.modified;
+      if (!target.directory) conflict.target_size = target.size;
+      if (!target.directory && !item.directory) {
+        conflict.replaceable = !move_ && (!target.modified.is_null() ||
+            (IsWebDavServer(to.server) && target.etag.starts_with('"')));
+        if (item.local.empty() && item.version) {
+          const auto& from = source_->credentials.location;
+          conflict.source_digest = base::BindOnce(&CopyJob::ReadDigest, weak_.GetWeakPtr(),
+              from.share, Join(from.path, item.relative), item.version->Clone());
+        } else {
+          conflict.source_digest = ConflictResolver::LocalDigest(item.local, item.bytes,
+              source_ ? base::Time() : item.local_modified, conflict.canceled);
+        }
+        conflict.target_digest = base::BindOnce(&CopyJob::ReadDigest, weak_.GetWeakPtr(),
+            to.share, Join(to.path, name), target.Clone());
+      }
     }
     manager_->Ask(job->id, std::move(conflict), base::BindOnce(&CopyJob::CollisionResolved, weak_.GetWeakPtr()));
-    return true;
+  }
+  mojom::RemoteUploadPtr UploadOptions() const {
+    auto options = mojom::RemoteUpload::New();
+    options->modified = items_[index_].local_modified;
+    if (replacement_) {
+      options->replacement = replacement_->Clone();
+      options->recovery_token = recovery_token_;
+    }
+    return options;
   }
   void CollisionResolved(ConflictChoice choice, bool) {
     if (choice == ConflictChoice::kCancel) { Finish(Error::kOk); return; }
@@ -482,6 +578,27 @@ class CopyJob : public std::enable_shared_from_this<CopyJob> {
       }
       return;
     }
+    if (choice == ConflictChoice::kReplace) {
+      auto it = existing_.find(OutputName(root));
+      if (move_ || items_[index_].directory || it == existing_.end() || it->second->directory) {
+        Finish(Error::kConflict);
+        return;
+      }
+      replacement_ = it->second->Clone();
+      if (DavCopy()) {
+        // COPY cannot conditionally replace a particular destination version.
+        // Stage just this item and use a conditional PUT.
+        replacement_cache_ = std::make_shared<CopyCache>();
+        base::ThreadPool::PostTaskAndReplyWithResult(FROM_HERE, {base::MayBlock()},
+            base::BindOnce([](std::shared_ptr<CopyCache> cache) {
+              return cache->directory.CreateUniqueTempDir();
+            }, replacement_cache_), base::BindOnce(&CopyJob::StageReplacement, weak_.GetWeakPtr()));
+      } else {
+        UploadNext();
+      }
+      return;
+    }
+    if (choice != ConflictChoice::kKeepBoth) { Finish(Error::kFailed); return; }
     auto path = base::FilePath::FromUTF8Unsafe(root);
     do {
       const auto suffix = " (" + base::NumberToString(++suffix_) + ")";
@@ -489,6 +606,11 @@ class CopyJob : public std::enable_shared_from_this<CopyJob> {
     } while (suffix_ < 100 && existing_.contains(output_names_[root]));
     if (move_) MoveNext();
     else UploadNext();
+  }
+  void StageReplacement(bool ready) {
+    if (!ready) { Finish(Error::kLocalFile); return; }
+    items_[index_].local = replacement_cache_->directory.GetPath().AppendASCII("data");
+    DownloadNext();
   }
   void MoveNext() {
     if (Paused(&CopyJob::MoveNext)) return;
@@ -500,11 +622,22 @@ class CopyJob : public std::enable_shared_from_this<CopyJob> {
         mojom::RemoteMutation::kRename, Join(to.path, OutputName(items_[index_].relative)),
         base::BindOnce(&CopyJob::Moved, weak_.GetWeakPtr()));
   }
+  void RememberOutput() {
+    const auto& relative = items_[index_].relative;
+    if (relative.find('/') != std::string::npos) return;
+    if (auto job = job_.lock(); job && job->remote_name.empty()) {
+      job->remote_folder = destination_->location.Url();
+      job->remote_name = OutputName(relative);
+      job->remote_destination = ChildUrl(destination_->location, job->remote_name);
+      job->remote_account = RemoteSessionCoordinator::AccountId(destination_->user, destination_->domain);
+    }
+  }
   void Moved(Error error) {
     timer_.Stop();
     if (HandleCollision(error)) return;
     suffix_ = 0;
     if (error != Error::kOk) { Finish(error); return; }
+    RememberOutput();
     CompletedStep(); ++index_; MoveNext();
   }
   void UploadNext() {
@@ -516,26 +649,33 @@ class CopyJob : public std::enable_shared_from_this<CopyJob> {
       Watch();
       destination_worker_.service()->Mutate(location.share, Join(location.path, OutputName(item.relative)), mojom::RemoteMutation::kCreateDirectory, {},
           base::BindOnce(&CopyJob::Created, weak_.GetWeakPtr()));
-    } else if (copy_on_server_) {
+    } else if (copy_on_server_ && !replacement_cache_) {
       Watch();
       const auto& from = source_->credentials.location;
       Transferring(destination_worker_);
+      if (replacement_) recovery_token_ = base::Uuid::GenerateRandomV4().AsLowercaseString();
       destination_worker_.service()->CopyFile(from.share, Join(from.path, item.relative),
-          location.share, Join(location.path, OutputName(item.relative)), destination_worker_.ObserveTransfer(
+          location.share, Join(location.path, OutputName(item.relative)), UploadOptions(), destination_worker_.ObserveTransfer(
               base::BindRepeating(&CopyJob::TransferProgress, weak_.GetWeakPtr())),
           base::BindOnce(&CopyJob::Uploaded, weak_.GetWeakPtr()));
     } else {
       base::ThreadPool::PostTaskAndReplyWithResult(FROM_HERE, {base::MayBlock()},
-          base::BindOnce([](std::shared_ptr<CopyCache> cache, base::FilePath path, bool dav_upload) {
-            if (cache) cache->partial.Close();
+          base::BindOnce([](std::shared_ptr<CopyCache> cache, CopyItem input, bool dav_upload) {
+            const auto& path = input.local;
+            if (cache) cache->ClosePartial();
             if (!RegularLocalEntry(path)) return base::File();
             uint32_t flags = base::File::FLAG_OPEN | base::File::FLAG_READ;
 #if BUILDFLAG(IS_WIN)
             flags |= base::File::FLAG_WIN_SHARE_DELETE;
             if (dav_upload) flags |= base::File::FLAG_ASYNC;
 #endif
-            return base::File(path, flags);
-          }, cache_, item.local, IsWebDavServer(location.server)), base::BindOnce(&CopyJob::UploadPrepared, weak_.GetWeakPtr()));
+            base::File file(path, flags);
+            base::File::Info info;
+            if (!file.IsValid() || !file.GetInfo(&info) || info.is_directory || info.size < 0 ||
+                static_cast<uint64_t>(info.size) != input.bytes ||
+                (!cache && info.last_modified != input.local_modified)) return base::File();
+            return file;
+          }, replacement_cache_ ? replacement_cache_ : cache_, item, IsWebDavServer(location.server)), base::BindOnce(&CopyJob::UploadPrepared, weak_.GetWeakPtr()));
     }
   }
   void Created(Error error) {
@@ -549,13 +689,24 @@ class CopyJob : public std::enable_shared_from_this<CopyJob> {
     if (!file.IsValid()) { Finish(Error::kLocalFile); return; }
     const auto& location = destination_->location; Watch();
     Transferring(destination_worker_);
+    if (replacement_ && !IsWebDavServer(location.server))
+      recovery_token_ = base::Uuid::GenerateRandomV4().AsLowercaseString();
     destination_worker_.service()->Upload(location.share, Join(location.path, OutputName(items_[index_].relative)), std::move(file),
-        mojom::RemoteTransferPurpose::kCopy, destination_worker_.ObserveTransfer(
+        mojom::RemoteTransferPurpose::kCopy, UploadOptions(), destination_worker_.ObserveTransfer(
             base::BindRepeating(&CopyJob::TransferProgress, weak_.GetWeakPtr())),
         base::BindOnce(&CopyJob::Uploaded, weak_.GetWeakPtr()));
   }
   void Uploaded(Error error) {
     EndTransfer(); timer_.Stop();
+    if (replacement_) {
+      if (error != Error::kOk) {
+        Finish(error == Error::kAlreadyExists ? Error::kConflict : error);
+        return;
+      }
+      recovery_token_.clear();
+      replacement_.reset();
+      replacement_cache_.reset();
+    }
     // A WebDAV server may omit Allow entirely. Fall back only after an
     // explicit rejection of the first COPY, never on an ambiguous failure.
     if (error == Error::kUnsupported && index_ == 0 && DavCopy()) {
@@ -565,6 +716,7 @@ class CopyJob : public std::enable_shared_from_this<CopyJob> {
     if (HandleCollision(error)) return;
     suffix_ = 0;
     if (error != Error::kOk) { Finish(error); return; }
+    RememberOutput();
     AdvanceUpload();
   }
   void AdvanceUpload() {
@@ -593,11 +745,17 @@ class CopyJob : public std::enable_shared_from_this<CopyJob> {
     operation->progress.total_bytes = 0;
     operation->progress.preparing = true;
     operation->local_publish = true;
+    const auto& from = source_->credentials.location;
+    for (size_t i = 0; i < roots_.size(); ++i) {
+      const auto& entry = *source_->entries[i];
+      operation->progress.remote_sources[roots_[i]] = {
+          ChildUrl(from, entry.name), entry.modified, !IsSmbServer(from.server)};
+    }
     base::ThreadPool::PostTaskAndReplyWithResult(FROM_HERE,
         {base::MayBlock(), base::WithBaseSyncPrimitives(), base::TaskShutdownBehavior::BLOCK_SHUTDOWN},
         base::BindOnce([](std::shared_ptr<CopyCache> cache, std::vector<base::FilePath> roots,
                           base::FilePath destination, std::shared_ptr<FileOperation> active) {
-          cache->partial.Close();
+          cache->ClosePartial();
           return TransferLocalFiles(std::move(roots), std::move(destination), false, "network-copy", &active->progress);
         }, cache_, roots_, local_destination_, operation), base::BindOnce([](base::WeakPtr<CopyJob> owner,
             FileOperationResult result) {
@@ -627,6 +785,14 @@ class CopyJob : public std::enable_shared_from_this<CopyJob> {
       job->progress.entries = job->progress.total_entries.load();
       job->progress.bytes = job->progress.total_bytes.load();
     }
+    if (!recovery_token_.empty() && (error == Error::kRecoveryRequired || Retryable(error) || job->progress.canceled()))
+      job->remote_recovery = ChildUrl(destination_->location, RecoveryName(recovery_token_));
+    if (error != Error::kOk) {
+      if (!local_destination_.empty()) job->remote_destination = local_destination_.AsUTF16Unsafe();
+      else if (destination_) job->remote_destination = index_ < items_.size() ?
+          ChildUrl(destination_->location, OutputName(items_[index_].relative)) :
+          base::UTF8ToUTF16(destination_->location.Url());
+    }
     const int message = error == Error::kOk ? 0 : RemoteErrorText(error);
     // Only replay failures before the first write. Never replay partial moves.
     if (Retryable(error) && resuming_ && !writing_ && !move_ && !job->progress.canceled()) {
@@ -655,7 +821,9 @@ class CopyJob : public std::enable_shared_from_this<CopyJob> {
   std::optional<RemoteCredentials> destination_;
   base::FilePath local_destination_;
   base::OnceClosure changed_;
-  std::shared_ptr<CopyCache> cache_;
+  std::shared_ptr<CopyCache> cache_, replacement_cache_;
+  mojom::RemoteEntryPtr replacement_;
+  std::string recovery_token_;
   std::map<std::string, mojom::RemoteEntryPtr> existing_;
   std::map<std::string, std::string> output_names_;
   std::set<std::string> skipped_roots_;
@@ -686,16 +854,18 @@ bool ValidNetworkTransferDestination(const NetworkClipboard& source, const Remot
   const auto& to = destination.location;
   if (source.entries.empty() || source.entries.size() > 100000 || from.share.empty() || to.share.empty() ||
       !ParseRemoteLocation(from.Url()) || !ParseRemoteLocation(to.Url())) return false;
-  const bool same_share = base::EqualsCaseInsensitiveASCII(from.server, to.server) &&
+  const bool sftp_path = IsSftpServer(from.server);
+  const auto comparison = sftp_path ? base::CompareCase::SENSITIVE : base::CompareCase::INSENSITIVE_ASCII;
+  const bool same_share = TransferServer(from) == TransferServer(to) &&
       base::EqualsCaseInsensitiveASCII(from.share, to.share);
-  if (same_share && base::EqualsCaseInsensitiveASCII(from.path, to.path)) return false;
+  if (same_share && (sftp_path ? from.path == to.path : base::EqualsCaseInsensitiveASCII(from.path, to.path))) return false;
   std::set<std::string> names;
   for (const auto& entry : source.entries) {
-    if (!entry || !ValidName(entry->name) || !names.insert(base::ToLowerASCII(entry->name)).second) return false;
+    if (!entry || !ValidName(entry->name) || !names.insert(sftp_path ? entry->name : base::ToLowerASCII(entry->name)).second) return false;
     const auto path = Join(from.path, entry->name);
     if (path.size() > 4096 || Join(to.path, entry->name).size() > 4096) return false;
-    if (same_share && entry->directory && (base::EqualsCaseInsensitiveASCII(path, to.path) ||
-        base::StartsWith(to.path, path + "/", base::CompareCase::INSENSITIVE_ASCII))) return false;
+    if (same_share && entry->directory && ((sftp_path ? path == to.path : base::EqualsCaseInsensitiveASCII(path, to.path)) ||
+        base::StartsWith(to.path, path + "/", comparison))) return false;
   }
   return true;
 }

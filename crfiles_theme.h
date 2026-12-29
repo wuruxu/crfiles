@@ -48,7 +48,9 @@ bool EditNetworkLocation(const std::string& previous, const std::string& url, co
                          const std::string& device_kind);
 bool SetNetworkLocationPinned(const std::string& url, bool pinned);
 bool SaveNetworkLocationOrder(const std::vector<std::string>& urls);
-bool SaveNetworkLocation(const std::string& url, const std::string& user, const std::string& domain, bool save);
+bool SaveNetworkLocation(const std::string& url, const std::string& user, const std::string& domain, bool save, bool secretless = false);
+std::string TrustedSftpHost(const std::string& authority);
+bool TrustSftpHost(const std::string& authority, const std::string& fingerprint);
 bool GetSmbEnabledPreference();
 bool SetSmbEnabledPreference(bool enabled);
 bool IsSmbEnabledForSession();

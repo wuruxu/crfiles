@@ -252,7 +252,8 @@ FileOperationResult TransferLocalFiles(std::vector<base::FilePath> sources,
 #endif
     if (!regular) return false;
     if (!move && progress && !plan.valid) return false;
-    std::optional<FileIdentity> destination_id;
+    std::optional<FileIdentity> destination_id, input_id;
+    base::File::Info incoming;
     bool replace = false;
     base::File::Info old;
     if (base::PathExists(target) || base::IsLink(target)) {
@@ -260,15 +261,33 @@ FileOperationResult TransferLocalFiles(std::vector<base::FilePath> sources,
         if (result.conflict_path.empty()) result.conflict_path = target;
         return false;
       }
-      base::File::Info incoming;
       if (!base::GetFileInfo(source, &incoming)) return false;
-      const auto input_id = ReadIdentity(source);
+      input_id = ReadIdentity(source);
       destination_id = ReadIdentity(target);
       const bool known = destination_id && base::GetFileInfo(target, &old);
       const bool replaceable = known && !old.is_directory && !incoming.is_directory &&
           canonical != target && input_id && input_id != destination_id;
-      auto decision = progress->Resolve({target.AsUTF16Unsafe(), incoming.is_directory ? -1 : incoming.size,
-          known && !old.is_directory ? old.size : -1, incoming.last_modified, old.last_modified, replaceable});
+      FileConflict conflict;
+      conflict.name = target.BaseName().AsUTF16Unsafe();
+      auto remote = progress->remote_sources.find(source);
+      if (remote != progress->remote_sources.end()) {
+        conflict.source_path = remote->second.url;
+        conflict.source_time = remote->second.modified;
+        conflict.second_precision = remote->second.second_precision;
+      } else {
+        conflict.source_path = source.AsUTF16Unsafe();
+        conflict.source_time = incoming.last_modified;
+      }
+      conflict.target_path = target.AsUTF16Unsafe();
+      conflict.source_size = incoming.is_directory ? -1 : incoming.size;
+      conflict.target_size = known && !old.is_directory ? old.size : -1;
+      conflict.target_time = old.last_modified;
+      conflict.replaceable = replaceable && RegularEntry(target) && !base::IsLink(source);
+      if (conflict.replaceable) {
+        conflict.source_digest = ConflictResolver::LocalDigest(source, incoming.size, incoming.last_modified, conflict.canceled);
+        conflict.target_digest = ConflictResolver::LocalDigest(target, old.size, old.last_modified, conflict.canceled);
+      }
+      auto decision = progress->Resolve(std::move(conflict));
       if (decision == ConflictChoice::kCancel) return false;
       if (decision == ConflictChoice::kSkip) { log.Cancel(); ++result.skipped; return true; }
       if (!input_id || input_id != ReadIdentity(source)) return false;
@@ -277,7 +296,7 @@ FileOperationResult TransferLocalFiles(std::vector<base::FilePath> sources,
         if (target.empty() || base::IsLink(target)) return false;
         log.SetDestination(target.AsUTF8Unsafe());
       } else {
-        if (!replaceable) return false;
+        if (decision != ConflictChoice::kReplace || !replaceable) return false;
         replace = true;
       }
     }
@@ -285,6 +304,9 @@ FileOperationResult TransferLocalFiles(std::vector<base::FilePath> sources,
     auto publish = [&](const base::FilePath& from) {
       if (progress && !progress->Checkpoint()) return false;
       if (!replace) return Publish(from, target);
+      base::File::Info current;
+      if (input_id != ReadIdentity(source) || !base::GetFileInfo(source, &current) ||
+          current.last_modified != incoming.last_modified || current.size != incoming.size) return false;
       // Capture the existing file without replacement. Verify the captured
       // version, then publish exclusively. Never discard a failed rollback.
       base::ScopedTempDir backup;

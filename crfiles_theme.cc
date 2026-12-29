@@ -380,7 +380,7 @@ bool EditNetworkLocation(const std::string& previous, const std::string& url, co
   Data().locations = std::move(next);
   return true;
 }
-bool SaveNetworkLocation(const std::string& url, const std::string& user, const std::string& domain, bool save) {
+bool SaveNetworkLocation(const std::string& url, const std::string& user, const std::string& domain, bool save, bool secretless) {
   base::AutoLock lock(SettingsLock());
   auto previous = Data().locations.Clone();
   auto* saved = &Data().locations;
@@ -390,10 +390,27 @@ bool SaveNetworkLocation(const std::string& url, const std::string& user, const 
     if (const auto* existing = saved->FindDict(url)) entry = existing->Clone();
     entry.Set("user", user);
     entry.Set("domain", domain);
+    entry.Set("secretless", secretless);
     saved->Set(url, std::move(entry));
   } else saved->Remove(url);
   if (WriteSection(kLocations, *saved)) return true;
   Data().locations = std::move(previous);
+  return false;
+}
+std::string TrustedSftpHost(const std::string& authority) {
+  base::AutoLock lock(SettingsLock());
+  const auto* hosts = Settings().FindDict("sftp_hosts");
+  const auto* value = hosts ? hosts->FindString(authority) : nullptr;
+  return value ? *value : std::string();
+}
+bool TrustSftpHost(const std::string& authority, const std::string& fingerprint) {
+  if (authority.empty() || !fingerprint.starts_with("SHA256:") || fingerprint.size() != 50) return false;
+  base::AutoLock lock(SettingsLock());
+  auto* hosts = Settings().EnsureDict("sftp_hosts");
+  if (const auto* saved = hosts->FindString(authority)) return *saved == fingerprint;
+  hosts->Set(authority, fingerprint);
+  if (Save()) return true;
+  hosts->Remove(authority);
   return false;
 }
 bool GetSmbEnabledPreference() {

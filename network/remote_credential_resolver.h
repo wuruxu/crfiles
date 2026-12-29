@@ -17,6 +17,8 @@ struct ResolvedRemoteLogin {
   std::string source;
   std::optional<vault::Login> login;
   bool rejected = false;
+  bool unavailable = false;
+  bool from_profile = false;
 };
 
 // UI sequence. OS keyring operations run on the vault's sequenced worker.
@@ -27,7 +29,9 @@ class RemoteCredentialResolver {
   static void Save(const std::string& url, std::optional<vault::Login> login,
                    base::OnceCallback<void(bool)> done);
   static void Rejected(const std::string& source);
-  static bool AllowAutomaticPrompt(const std::string& server);
+  // Nearest saved account, without reading or returning any secrets.
+  static std::optional<vault::Login> Profile(const RemoteLocation& location, std::string* scope = nullptr,
+                                             bool* secretless = nullptr);
 };
 
 }  // namespace crfiles

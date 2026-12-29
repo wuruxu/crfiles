@@ -34,7 +34,7 @@ Session& Connections() {
 }
 std::string DisplayName(const RemoteLocation& location) {
   std::string name = location.server;
-  if (!location.share.empty() && !IsWebDavServer(location.server)) name += "/" + location.share;
+  if (!location.share.empty() && IsSmbServer(location.server)) name += "/" + location.share;
   if (!location.path.empty()) name += "/" + location.path;
   return name;
 }

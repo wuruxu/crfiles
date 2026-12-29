@@ -11,6 +11,7 @@
 #include "base/memory/weak_ptr.h"
 #include "crFiles/crfiles_file_operations.h"
 #include "crFiles/operations/file_operation_progress.h"
+#include "crFiles/operations/file_operation_progress_tracker.h"
 
 namespace crfiles {
 struct ArchivePreview;
@@ -38,6 +39,8 @@ struct FileOperation {
   std::u16string remote_title;
   std::u16string remote_current;
   std::u16string remote_destination;
+  std::string remote_folder, remote_name, remote_account;
+  std::u16string remote_recovery;
   int remote_error = 0;
   base::OnceClosure start_remote, cancel_remote, resume_remote, retry_remote;
   bool publishing = false;
@@ -77,6 +80,7 @@ class FileOperationManager {
   void PauseAll(bool paused);
   void Promote(uint64_t id);
   void Ask(uint64_t id, FileConflict conflict, ConflictReply reply);
+  void Compare(uint64_t id, uint64_t question, bool skip_identical);
   void Answer(uint64_t id, uint64_t question, ConflictChoice choice, bool all);
   void Dismiss(uint64_t id);
   void ClearCompleted();
@@ -84,6 +88,8 @@ class FileOperationManager {
   void Shutdown();
   void SetBlocked(bool blocked);
   size_t active() const;
+  const FileOperationProgressTracker& tracker() const { return tracker_; }
+  void SampleProgress() { tracker_.Update(*this); }
   const auto& jobs() const { return jobs_; }
   uint64_t revision() const { return revision_; }
 
@@ -91,6 +97,8 @@ class FileOperationManager {
   using Job = std::shared_ptr<FileOperation>;
   Job Find(uint64_t id);
   void Resolved(Job job, std::set<uint64_t> devices);
+  void Compared(uint64_t id, uint64_t question, ContentMatch match);
+  void SetPaused(const Job& job, bool paused);
   void Schedule();
   void Complete(Job job, FileOperationResult result);
   void Changed();
@@ -99,6 +107,8 @@ class FileOperationManager {
   std::vector<Job> jobs_;
   uint64_t next_id_ = 1;
   uint64_t revision_ = 0;
+  FileOperationProgressTracker tracker_;
+  bool batching_ = false;
   bool blocked_ = false;
   bool stopped_ = false;
   base::WeakPtrFactory<FileOperationManager> weak_{this};

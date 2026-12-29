@@ -24,6 +24,7 @@
 #include "base/task/thread_pool.h"
 #include "crFiles/crfiles_theme.h"
 #include <algorithm>
+#include <memory>
 #include <set>
 #include <map>
 #include <optional>
@@ -110,6 +111,47 @@ class SearchResults : public views::View {
 };
 BEGIN_METADATA(SearchResults)
 END_METADATA
+// Sort only immutable hit metadata. Worker tasks do not access Mojo results,
+// controls, or the page's mutable selection.
+struct SearchOrderKey {
+  explicit SearchOrderKey(const mojom::SearchHit& hit);
+  ~SearchOrderKey();
+  SearchOrderKey(const SearchOrderKey&) = delete;
+  SearchOrderKey& operator=(const SearchOrderKey&) = delete;
+  std::string path;
+  std::u16string name, folder, type;
+  int64_t size, modified;
+  uint32_t rank;
+  bool directory;
+};
+SearchOrderKey::SearchOrderKey(const mojom::SearchHit& hit)
+    : path(hit.path), size(hit.size), modified(hit.modified_us), rank(hit.rank), directory(hit.directory) {}
+SearchOrderKey::~SearchOrderKey() = default;
+
+using SearchKeys = std::vector<std::shared_ptr<const SearchOrderKey>>;
+using SearchOrder = std::pair<SearchKeys, std::vector<size_t>>;
+SearchOrder SortSearchHits(SearchKeys keys, std::vector<std::unique_ptr<SearchOrderKey>> added,
+                           std::vector<size_t> ids, int sort, int group, std::u16string directory_label) {
+  keys.reserve(keys.size() + added.size());
+  for (auto& key : added) {
+    const auto path = base::FilePath::FromUTF8Unsafe(key->path);
+    key->name = base::i18n::ToLower(path.BaseName().AsUTF16Unsafe());
+    key->folder = path.DirName().AsUTF16Unsafe();
+    key->type = key->directory ? directory_label : base::i18n::ToLower(base::FilePath(path.Extension()).AsUTF16Unsafe());
+    keys.push_back(std::move(key));
+  }
+  std::ranges::sort(ids, [&](size_t a, size_t b) {
+    const auto& x = *keys[a];
+    const auto& y = *keys[b];
+    if (group == 22 && x.folder != y.folder) return x.folder < y.folder;
+    if (group == 21 && x.type != y.type) return x.type < y.type;
+    if (sort == 10 && x.rank != y.rank) return x.rank < y.rank;
+    if (sort == 12 && x.size != y.size) return x.size > y.size;
+    if (sort == 13 && x.modified != y.modified) return x.modified > y.modified;
+    return x.name == y.name ? x.path < y.path : x.name < y.name;
+  });
+  return {std::move(keys), std::move(ids)};
+}
 class SearchPage : public views::View, public views::TextfieldController, public ui::SimpleMenuModel::Delegate,
                    public views::ContextMenuController, public views::DragController, public views::ResizeAreaDelegate {
   METADATA_HEADER(SearchPage, views::View)
@@ -615,6 +657,7 @@ class SearchPage : public views::View, public views::TextfieldController, public
   }
   std::u16string Group(size_t id) const {
     if (group_ == 20) return {};
+    if (id < sort_keys_.size()) return group_ == 22 ? sort_keys_[id]->folder : sort_keys_[id]->type;
     const auto path = base::FilePath::FromUTF8Unsafe(hits_[id]->path);
     if (group_ == 22) return path.DirName().AsUTF16Unsafe();
     return hits_[id]->directory ? Text(IDS_CRFILES_FOLDER) :
@@ -641,6 +684,41 @@ class SearchPage : public views::View, public views::TextfieldController, public
     return std::nullopt;
   }
   void Order(bool rebuild = false) {
+    const auto ticket = ++sort_ticket_;
+    if (rebuild) {
+      std::vector<size_t> included;
+      included.reserve(hits_.size());
+      for (size_t id = 0; id < hits_.size(); ++id)
+        if (Included(id)) included.push_back(id);
+      // Invalidate removed/hidden rows immediately, even if a sort is pending.
+      if (hits_.size() >= 512) ApplyOrder(std::move(included));
+      else { SortVisible(ticket, std::move(included)); return; }
+    }
+    SortVisible(ticket, visible_hits_);
+  }
+  void SortVisible(uint64_t ticket, std::vector<size_t> ids) {
+    std::vector<std::unique_ptr<SearchOrderKey>> added;
+    added.reserve(hits_.size() - sort_keys_.size());
+    for (size_t id = sort_keys_.size(); id < hits_.size(); ++id)
+      added.push_back(std::make_unique<SearchOrderKey>(*hits_[id]));
+    auto sort = base::BindOnce(&SortSearchHits, sort_keys_, std::move(added), std::move(ids),
+                               sort_, group_, Text(IDS_CRFILES_FOLDER));
+    if (hits_.size() < 512) {
+      Sorted(ticket, std::move(sort).Run());
+      return;
+    }
+    base::ThreadPool::PostTaskAndReplyWithResult(FROM_HERE, {base::TaskPriority::USER_VISIBLE},
+        std::move(sort), base::BindOnce(&SearchPage::Sorted, weak_.GetWeakPtr(), ticket));
+  }
+  void Sorted(uint64_t ticket, SearchOrder result) {
+    if (ticket != sort_ticket_) return;
+    sort_keys_ = std::move(result.first);
+    // Batches arriving during an explicit sort remain visible until the final order.
+    for (size_t id = sort_keys_.size(); id < hits_.size(); ++id)
+      if (Included(id)) result.second.push_back(id);
+    ApplyOrder(std::move(result.second));
+  }
+  void ApplyOrder(std::vector<size_t> ordered) {
     const int height = results_->row_height();
     const float offset = std::max(0.f, pending_y_.value_or(scroll_->CurrentOffset().y()));
     const auto first_id = ReadingAnchor(offset, height);
@@ -650,25 +728,7 @@ class SearchPage : public views::View, public views::TextfieldController, public
     const auto previous = cursor_ && *cursor_ < visible_hits_.size() ? visible_hits_[*cursor_] : hits_.size();
     CancelRestore();
     anchor_.reset(); cursor_.reset();
-    if (rebuild) {
-      visible_hits_.clear();
-      for (size_t id = 0; id < hits_.size(); ++id)
-        if (Included(id)) visible_hits_.push_back(id);
-    }
-    std::vector<std::u16string> names(hits_.size()), groups(hits_.size());
-    for (size_t id : visible_hits_) {
-      names[id] = base::i18n::ToLower(base::FilePath::FromUTF8Unsafe(hits_[id]->path).BaseName().AsUTF16Unsafe());
-      groups[id] = Group(id);
-    }
-    std::ranges::sort(visible_hits_, [&](size_t a, size_t b) {
-      if (groups[a] != groups[b]) return groups[a] < groups[b];
-      const auto& x = *hits_[a];
-      const auto& y = *hits_[b];
-      if (sort_ == 10 && x.rank != y.rank) return x.rank < y.rank;
-      if (sort_ == 12 && x.size != y.size) return x.size > y.size;
-      if (sort_ == 13 && x.modified_us != y.modified_us) return x.modified_us > y.modified_us;
-      return names[a] == names[b] ? x.path < y.path : names[a] < names[b];
-    });
+    visible_hits_ = std::move(ordered);
     if (focused) {
       if (visible_hits_.empty()) input_->RequestFocus();
       else results_->HoldFocus();
@@ -839,6 +899,7 @@ class SearchPage : public views::View, public views::TextfieldController, public
     rows_timer_.Stop();
     results_->Clear();
     selected_.clear(); removed_.clear(); deleted_paths_.clear(); cursor_.reset(); anchor_.reset();
+    ++sort_ticket_; sort_keys_.clear();
     hits_.clear(); visible_hits_.clear(); query_.clear();
     indexed_ = unreadable_ = scanned_ = skipped_ = 0;
     index_counts_ = {};
@@ -1148,6 +1209,8 @@ class SearchPage : public views::View, public views::TextfieldController, public
   int control_state_ = -1;
   int status_id_ = IDS_CRFILES_SEARCH_READY;
   bool normal_complete_ = false, hidden_started_ = false, hidden_pass_ = false;
+  SearchKeys sort_keys_;
+  uint64_t sort_ticket_ = 0;
   std::vector<size_t> visible_hits_;
   base::CallbackListSubscription scroll_subscription_;
   raw_ptr<views::Label> empty_state_ = nullptr;

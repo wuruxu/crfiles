@@ -54,6 +54,15 @@ libcr::IconLayers Network() {
   return layers;
 }
 
+libcr::IconLayers DavCloud() {
+  static constexpr Layer layers[] = {
+      Shape("M6 19A5 5 0 0 1 5 9A7 7 0 0 1 18.6 8.5A5.4 5.4 0 0 1 18 19Z", C::kBlue),
+      Detail("M8 11H16M8 15H13", C::kOnColor),
+      Mark("M16 14A1 1 0 1 1 15.99 14Z", C::kYellow),
+  };
+  return layers;
+}
+
 libcr::IconLayers Server() {
   static constexpr Layer layers[] = {
       Shape("M5 2H19Q21 2 21 4V9Q21 11 19 11H5Q3 11 3 9V4Q3 2 5 2Z", C::kBlue),

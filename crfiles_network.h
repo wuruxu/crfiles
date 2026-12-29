@@ -67,6 +67,7 @@ class RemoteConnection : private mojom::RemoteTransferProgress {
   mojo::AssociatedReceiver<mojom::RemoteTransferProgress> receiver_{this};
   base::RepeatingCallback<void(uint64_t, uint64_t)> progress_;
   base::Process process_;
+  bool sftp_worker_ = false;
   mojo::Remote<mojom::RemoteService> service_;
   mojo::Remote<mojom::RemoteDiscoveryService> discovery_;
 };
@@ -155,7 +156,8 @@ mojom::RemoteWriteAccess NetworkPageWriteAccess(views::View* page);
 void ConnectNetworkPage(views::View* page, RemoteCredentials credentials);
 void AdoptNetworkSession(views::View* page, std::unique_ptr<ConnectedRemoteSession> session);
 void PromptNetworkPage(views::View* page, const std::string& address);
-void RestoreNetworkPage(views::View* page, const RemoteLocation& location, int scroll);
+void RestoreNetworkPage(views::View* page, const RemoteLocation& location, int scroll, std::string account);
+std::string NetworkPageAccount(views::View* page);
 void ResumeNetworkPage(views::View* page);
 int NetworkPageScroll(views::View* page);
 std::vector<std::string> NetworkPageHistory(views::View* page);
@@ -164,6 +166,7 @@ std::string NetworkPageUrl(views::View* page);
 bool NetworkPageCanGo(views::View* page, int delta);
 void NetworkPageGo(views::View* page, int delta);
 void RefreshNetworkPage(views::View* page);
+void RevealNetworkFile(views::View* page, std::string name);
 void StopNetworkPage(views::View* page);
 }
 #endif

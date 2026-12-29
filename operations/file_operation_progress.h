@@ -3,6 +3,8 @@
 #define CRFILES_OPERATIONS_FILE_OPERATION_PROGRESS_H_
 
 #include <atomic>
+#include <map>
+#include "crFiles/operations/conflict_resolver.h"
 #include <optional>
 #include "base/functional/callback.h"
 #include "base/time/time.h"
@@ -12,17 +14,6 @@
 #include "base/synchronization/waitable_event.h"
 
 namespace crfiles {
-
-enum class ConflictChoice { kSkip, kKeepBoth, kReplace, kCancel };
-struct FileConflict {
-  std::u16string name;
-  int64_t source_size = -1;
-  int64_t target_size = -1;
-  base::Time source_time;
-  base::Time target_time;
-  bool replaceable = false;
-};
-using ConflictReply = base::OnceCallback<void(ConflictChoice, bool)>;
 
 // One worker writes the counters. Only the UI sequence changes the run gate.
 // A checkpoint is never held across publication, tag migration or rollback.
@@ -48,6 +39,13 @@ class FileOperationProgress {
   std::atomic_uint64_t transferred{0};
   void Advance(uint64_t count);
   base::RepeatingCallback<void(FileConflict, ConflictReply)> ask;
+  // A remote download may be staged locally before the final publication.
+  struct RemoteSource {
+    std::u16string url;
+    base::Time modified;
+    bool second_precision;
+  };
+  std::map<base::FilePath, RemoteSource> remote_sources;
   ConflictChoice Resolve(FileConflict conflict);
 
  private:

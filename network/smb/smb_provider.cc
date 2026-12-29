@@ -1,5 +1,6 @@
 // Copyright 2026 The Chromium Authors
 #include "crFiles/crfiles_network.h"
+#include "crFiles/network/remote_publication.h"
 #include "crFiles/network/smb/smb_provider.h"
 #include "crFiles/network/media_stream.h"
 #include <algorithm>
@@ -534,7 +535,29 @@ class SmbSession {
     for (const auto& child : tree_) expected_.erase(child.first);
     tree_.clear(); delete_share_.clear(); scan_index_ = 0; deleted_ = 0; deleting_ = false;
   }
-  Error Upload(std::string share, std::string path, base::File source, Purpose purpose, ProgressRemote remote) {
+  std::string Digest(std::string share, std::string path, mojom::RemoteEntryPtr version, ProgressRemote remote) {
+    CloseDirectory(); CloseFile();
+    if (!Name(share) || !Path(path) || version->directory || Mount(share) != Error::kOk ||
+        OpenExisting(path, false, file_) != Error::kOk) return {};
+    smb2_stat_64 info{};
+    auto valid = [&] { return !smb2_fstat(context_, file_, &info) && Matches(*version, info); };
+    RemoteDigest digest(version->size, std::move(remote));
+    bool ok = valid();
+    std::array<uint8_t, 65536> bytes;
+    const auto limit = std::min<uint32_t>(bytes.size(), smb2_get_max_read_size(context_));
+    uint64_t offset = 0;
+    while (ok && offset < version->size) {
+      const auto n = smb2_pread(context_, file_, bytes.data(), limit, offset);
+      ok = n > 0 && static_cast<size_t>(n) <= bytes.size() &&
+          digest.Add(base::span(bytes).first(static_cast<size_t>(n)));
+      if (ok) offset += n;
+    }
+    ok = ok && valid();
+    CloseFile();
+    return ok ? digest.Finish() : std::string();
+  }
+  Error Upload(std::string share, std::string path, base::File source, Purpose purpose,
+               mojom::RemoteUploadPtr options, ProgressRemote remote) {
     CloseDirectory(); CloseFile();
     uint64_t bytes = 0;
     if (!Name(share) || share == "IPC$" || !Path(path)) return Error::kInvalidAddress;
@@ -544,7 +567,8 @@ class SmbSession {
     if (purpose == Purpose::kNearbyReceive && total > kSmbNearbyFileLimit) return Error::kTooLarge;
     const auto mounted = Mount(share);
     if (mounted != Error::kOk) return mounted;
-    const auto opened = BeginUpload(path);
+    if (purpose != Purpose::kCopy && options) return Error::kInvalidAddress;
+    const auto opened = BeginUpload(path, options.get());
     if (opened != Error::kOk) return opened;
     TransferReporter progress(std::move(remote));
     auto fail = [this](Error error) { CloseFile(); return error; };
@@ -552,10 +576,10 @@ class SmbSession {
     if (transferred != Error::kOk) return fail(transferred);
     base::File::Info final_info;
     if (!source.GetInfo(&final_info) || final_info.size < 0 || static_cast<uint64_t>(final_info.size) != total || final_info.last_modified != info.last_modified) return fail(Error::kLocalFile);
-    return PublishUpload(path);
+    return PublishUpload(path, options.get());
   }
 
-  Error CopyFile(std::string source_share, std::string source, std::string destination_share, std::string destination, ProgressRemote remote) {
+  Error CopyFile(std::string source_share, std::string source, std::string destination_share, std::string destination, mojom::RemoteUploadPtr options, ProgressRemote remote) {
     const bool same_share = base::EqualsCaseInsensitiveASCII(source_share, destination_share);
     if (!Name(source_share) || !Name(destination_share) || base::EqualsCaseInsensitiveASCII(source_share, "IPC$") ||
         base::EqualsCaseInsensitiveASCII(destination_share, "IPC$") || source.empty() || destination.empty() ||
@@ -579,7 +603,7 @@ class SmbSession {
     if (!context_) return error;
     if (!SelectTree(destination_tree)) return Error::kFailed;
     if (error != Error::kOk) return error;
-    error = BeginUpload(destination);
+    error = BeginUpload(destination, options.get());
     if (error == Error::kOk) {
       TransferReporter progress(std::move(remote));
       error = CopyContents(source, input, source_tree, destination_tree, progress);
@@ -588,7 +612,7 @@ class SmbSession {
     smb2_close(context_, input);
     if (!SelectTree(destination_tree)) return Error::kFailed;
     if (error != Error::kOk) { CloseFile(); return error; }
-    return PublishUpload(destination);
+    return PublishUpload(destination, options.get());
   }
 
   // The parent normally terminates this dedicated worker when the pane hides.
@@ -629,11 +653,15 @@ class SmbSession {
     copy_source_share_ = share;
     return Error::kOk;
   }
-  Error BeginUpload(const std::string& path) {
+  Error BeginUpload(const std::string& path, const mojom::RemoteUpload* options = nullptr) {
     smb2_stat_64 existing{};
     const int found = smb2_stat(context_, path.c_str(), &existing);
-    if (found == 0) return Error::kAlreadyExists;
-    if (found != -ENOENT) return Status(found);
+    if (options && options->replacement) {
+      if (found || !Matches(*options->replacement, existing)) return Error::kConflict;
+    } else {
+      if (!found) return Error::kAlreadyExists;
+      if (found != -ENOENT) return Status(found);
+    }
     const auto slash = path.rfind('/');
     const auto temporary = (slash == std::string::npos ? std::string() : path.substr(0, slash + 1)) +
         ".crFiles-upload-" + base::Uuid::GenerateRandomV4().AsLowercaseString();
@@ -645,15 +673,42 @@ class SmbSession {
     upload_temporary_ = temporary;
     return Error::kOk;
   }
-  Error PublishUpload(const std::string& path) {
+  bool SetUploadTime(base::Time modified) {
+    if (modified <= base::Time::UnixEpoch()) return true;
+    smb2_file_basic_info info{};
+    info.last_write_time.tv_sec = modified.ToTimeT();
+    info.last_write_time.tv_usec = (modified - base::Time::UnixEpoch()).InMicroseconds() % 1000000;
+    smb2_set_info_request request{};
+    request.info_type = SMB2_0_INFO_FILE;
+    request.file_info_class = SMB2_FILE_BASIC_INFORMATION;
+    base::span(request.file_id).copy_from(base::span(*smb2_get_file_id(file_)));
+    request.input_data = &info;
+    bool done = false;
+    // Some shares deny attribute writes. Metadata is best effort, a lost
+    // transport still prevents publication.
+    auto* pdu = smb2_cmd_set_info_async(context_, &request,
+        [](smb2_context*, int, void*, void* opaque) { *static_cast<bool*>(opaque) = true; }, &done);
+    if (!pdu) return true;
+    smb2_queue_pdu(context_, pdu);
+    return WaitForReply(done);
+  }
+  Error PublishUpload(const std::string& path, const mojom::RemoteUpload* options = nullptr) {
+    if (options && !SetUploadTime(options->modified)) return Error::kOffline;
     const int flushed = smb2_fsync(context_, file_);
     if (flushed < 0) { CloseFile(); return Status(flushed); }
     auto* file = std::exchange(file_, nullptr);
     const int closed = smb2_close(context_, file);
     if (closed < 0) { CloseFile(); return Status(closed); }
-    // Publish only a complete file. The server performs a non-overwriting rename.
-    const int renamed = smb2_rename(context_, upload_temporary_.c_str(), path.c_str());
-    if (renamed < 0) { CloseFile(); return Status(renamed); }
+    const auto result = PublishRemoteFile(upload_temporary_, path, options,
+        [this](const std::string& name, const mojom::RemoteEntry& version) {
+          smb2_stat_64 info{};
+          return context_ && !smb2_stat(context_, name.c_str(), &info) && Matches(version, info);
+        },
+        [this](const std::string& from, const std::string& to) {
+          return Status(smb2_rename(context_, from.c_str(), to.c_str()));
+        },
+        [this](const std::string& name) { return smb2_unlink(context_, name.c_str()) == 0; });
+    if (result != Error::kOk) { CloseFile(); return result; }
     upload_temporary_.clear();
     return Error::kOk;
   }
@@ -1077,10 +1132,10 @@ class SmbProvider : public mojom::RemoteService {
         RemoteCredentials{{server, share, path}, user, password, domain}, std::move(observer)));
   }
   void CopyFile(const std::string& source_share, const std::string& source, const std::string& destination_share, const std::string& destination,
-                ProgressRemote progress, CopyFileCallback callback) override {
+                mojom::RemoteUploadPtr options, ProgressRemote progress, CopyFileCallback callback) override {
     if (reader_) { std::move(callback).Run(Error::kForbidden); return; }
     worker_->PostTaskAndReplyWithResult(FROM_HERE, base::BindOnce(&SmbSession::CopyFile, session_,
-        source_share, source, destination_share, destination, std::move(progress)), std::move(callback));
+        source_share, source, destination_share, destination, std::move(options), std::move(progress)), std::move(callback));
   }
   void Connect(const std::string& server, const std::string& user, const std::string& password,
                const std::string& domain, const std::string& share, const std::string& path, ConnectCallback callback) override {
@@ -1118,11 +1173,13 @@ class SmbProvider : public mojom::RemoteService {
     worker_->PostTaskAndReplyWithResult(FROM_HERE,
         base::BindOnce(&SmbSession::Mutate, session_, share, path, operation, target), std::move(callback));
   }
+  void Digest(const std::string& share, const std::string& path, mojom::RemoteEntryPtr version,
+              ProgressRemote progress, DigestCallback callback) override;
   void Upload(const std::string& share, const std::string& path, base::File source,
-              Purpose purpose, ProgressRemote progress, UploadCallback callback) override {
+              Purpose purpose, mojom::RemoteUploadPtr options, ProgressRemote progress, UploadCallback callback) override {
     if (reader_) { std::move(callback).Run(Error::kForbidden); return; }
     worker_->PostTaskAndReplyWithResult(FROM_HERE, base::BindOnce(&SmbSession::Upload, session_, share, path,
-        std::move(source), purpose, std::move(progress)), std::move(callback));
+        std::move(source), purpose, std::move(options), std::move(progress)), std::move(callback));
   }
   void CheckWritable(const std::string& share, const std::string& path, CheckWritableCallback callback) override {
     if (reader_) { std::move(callback).Run(Error::kForbidden); return; }
@@ -1145,6 +1202,12 @@ SmbProvider::SmbProvider(mojo::PendingReceiver<mojom::RemoteService> receiver, b
 SmbProvider::~SmbProvider() {
   session_->StopWatch();
   worker_->PostTask(FROM_HERE, base::BindOnce([](std::shared_ptr<SmbSession>) {}, std::move(session_)));
+}
+void SmbProvider::Digest(const std::string& share, const std::string& path, mojom::RemoteEntryPtr version,
+                         ProgressRemote progress, DigestCallback callback) {
+  if (reader_) { std::move(callback).Run({}); return; }
+  worker_->PostTaskAndReplyWithResult(FROM_HERE, base::BindOnce(&SmbSession::Digest, session_, share,
+      path, std::move(version), std::move(progress)), std::move(callback));
 }
 void SmbProvider::SetPaused(bool paused, SetPausedCallback done) {
   if (!paused) {

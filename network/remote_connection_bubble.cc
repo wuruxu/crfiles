@@ -16,6 +16,8 @@
 #include "crFiles/grit/crfiles_strings.h"
 #include "crFiles/network/remote_credential_resolver.h"
 #include "ui/base/ime/text_input_flags.h"
+#include "ui/base/models/simple_combobox_model.h"
+#include "ui/views/controls/combobox/combobox.h"
 #include "ui/base/l10n/l10n_util.h"
 #include "ui/base/metadata/metadata_header_macros.h"
 #include "ui/base/metadata/metadata_impl_macros.h"
@@ -124,8 +126,12 @@ class ConnectionBubble final : public RemoteConnectionBubble, public views::Text
   bool IsOpen() const override;
   void SetBusy(bool busy) override;
   void ShowError(int message, bool rejected_login) override;
+  void VerifyHost(const std::string& fingerprint) override;
 
  private:
+  void SelectAuthentication(const std::string& option);
+  void UpdateAuthentication();
+  void ChangeAuthentication();
   void SetExpanded(bool expanded);
   void ToggleAdvanced();
   void Fill(ResolvedRemoteLogin result);
@@ -149,6 +155,11 @@ class ConnectionBubble final : public RemoteConnectionBubble, public views::Text
   raw_ptr<views::View> form_;
   raw_ptr<views::Textfield> user_;
   raw_ptr<PasswordRow> password_;
+  raw_ptr<views::Combobox> authentication_ = nullptr;
+  raw_ptr<views::Textfield> key_ = nullptr;
+  raw_ptr<views::Checkbox> trust_ = nullptr;
+  raw_ptr<views::Label> fingerprint_ = nullptr;
+  std::string pending_pin_;
   raw_ptr<views::Checkbox> remember_;
   raw_ptr<views::Checkbox> save_ = nullptr;
   raw_ptr<views::LabelButton> advanced_ = nullptr;
@@ -169,7 +180,8 @@ ConnectionBubble::ConnectionBubble(views::View* anchor, const RemoteLocation& lo
     : location_(location), submit_(std::move(submit)),
       dialog_(std::make_unique<views::BubbleDialogDelegate>(anchor, views::BubbleBorder::TOP_CENTER)) {
   const auto url = location_.Url();
-  const bool smb = !IsWebDavServer(location_.server);
+  const bool smb = IsSmbServer(location_.server);
+  const auto endpoint = ParseSftpServer(location_.server);
   dialog_->set_shadow(views::BubbleBorder::STANDARD_SHADOW);
   dialog_->set_adjust_if_offscreen(true);
   dialog_->set_close_on_deactivate(false);
@@ -185,6 +197,17 @@ ConnectionBubble::ConnectionBubble(views::View* anchor, const RemoteLocation& lo
   form_->SetLayoutManager(std::make_unique<Layout>(Layout::Orientation::kVertical, gfx::Insets(), 10));
   user_ = AddField(form_, smb ? IDS_CRFILES_NETWORK_USER : IDS_CRFILES_DAV_USER, this);
   user_->SetText(base::UTF8ToUTF16(suggested_user));
+  if (endpoint) {
+    std::vector<ui::SimpleComboboxModel::Item> methods;
+    methods.emplace_back(Text(IDS_CRFILES_NETWORK_PASSWORD));
+    methods.emplace_back(Text(IDS_CRFILES_SFTP_KEY));
+    methods.emplace_back(Text(IDS_CRFILES_SFTP_AGENT));
+    authentication_ = form_->AddChildView(std::make_unique<views::Combobox>(
+        std::make_unique<ui::SimpleComboboxModel>(std::move(methods))));
+    authentication_->SetAccessibleName(Text(IDS_CRFILES_SFTP_METHOD));
+    authentication_->SetCallback(base::BindRepeating(&ConnectionBubble::ChangeAuthentication, weak_.GetWeakPtr()));
+    key_ = AddField(form_, IDS_CRFILES_SFTP_PATH, this);
+  }
   password_ = form_->AddChildView(std::make_unique<PasswordRow>(this));
   auto* choices = form_->AddChildView(std::make_unique<views::View>());
   auto* row = choices->SetLayoutManager(std::make_unique<Layout>(Layout::Orientation::kHorizontal, gfx::Insets(), 12));
@@ -193,14 +216,30 @@ ConnectionBubble::ConnectionBubble(views::View* anchor, const RemoteLocation& lo
       base::BindRepeating([](ConnectionBubble* bubble) { bubble->allow_fill_ = false; }, base::Unretained(this))));
   remember_->SetMultiLine(true);
   row->SetFlexForView(remember_, 1);
-  auto saved = SavedNetworkLocations();
-  const auto* record = saved.FindDict(url);
-  saved_ = record != nullptr;
+  saved_ = SavedNetworkLocations().contains(url);
+  const auto profile = RemoteCredentialResolver::Profile(location_);
   save_ = choices->AddChildView(std::make_unique<views::Checkbox>(Text(IDS_CRFILES_NETWORK_SAVE_LOCATION)));
   save_->SetMultiLine(true);
   save_->SetChecked(saved_);
   row->SetFlexForView(save_, 1);
-  if (record && record->FindString("user")) user_->SetText(base::UTF8ToUTF16(*record->FindString("user")));
+  if (profile) user_->SetText(base::UTF8ToUTF16(profile->user));
+  if (endpoint) {
+    if (!endpoint->user.empty()) {
+      user_->SetText(base::UTF8ToUTF16(endpoint->user));
+      user_->SetReadOnly(true);
+    }
+    SelectAuthentication(profile ? profile->domain : std::string());
+    fingerprint_ = form_->AddChildView(std::make_unique<views::Label>());
+    fingerprint_->SetMultiLine(true);
+    fingerprint_->SetAllowCharacterBreak(true);
+    fingerprint_->SetSelectable(true);
+    fingerprint_->SetMaximumWidth(360);
+    fingerprint_->SetHorizontalAlignment(gfx::ALIGN_LEFT);
+    fingerprint_->SetVisible(false);
+    trust_ = form_->AddChildView(std::make_unique<views::Checkbox>(Text(IDS_CRFILES_SFTP_TRUST)));
+    trust_->SetMultiLine(true);
+    trust_->SetVisible(false);
+  }
   if (smb) {
     advanced_ = form_->AddChildView(std::make_unique<views::LabelButton>(
         base::BindRepeating(&ConnectionBubble::ToggleAdvanced, weak_.GetWeakPtr()), Text(IDS_CRFILES_NETWORK_ADVANCED)));
@@ -208,9 +247,7 @@ ConnectionBubble::ConnectionBubble(views::View* anchor, const RemoteLocation& lo
     advanced_->SetImageLabelSpacing(6);
     advanced_->SetBorder(views::CreateEmptyBorder(gfx::Insets::VH(4, 0)));
     domain_ = AddField(form_, IDS_CRFILES_NETWORK_DOMAIN, this);
-    if (record) {
-      if (auto* domain = record->FindString("domain")) domain_->SetText(base::UTF8ToUTF16(*domain));
-    }
+    if (profile) domain_->SetText(base::UTF8ToUTF16(profile->domain));
     SetExpanded(!domain_->GetText().empty());
   }
   error_ = form_->AddChildView(std::make_unique<views::Label>());
@@ -262,6 +299,39 @@ void ConnectionBubble::ToggleAdvanced() {
   if (domain_->GetVisible()) domain_->RequestFocus();
 }
 
+void ConnectionBubble::SelectAuthentication(const std::string& option) {
+  authentication_->SetSelectedIndex(option == "agent" ? 2 : option.starts_with("key:") ? 1 : 0);
+  key_->SetText(option.starts_with("key:") ? base::UTF8ToUTF16(option.substr(4)) : std::u16string());
+  UpdateAuthentication();
+}
+void ConnectionBubble::UpdateAuthentication() {
+  const auto index = authentication_->GetSelectedIndex().value_or(0);
+  key_->SetVisible(index == 1);
+  password_->SetVisible(index != 2);
+  const auto label = Text(index == 1 ? IDS_CRFILES_SFTP_PASSPHRASE : IDS_CRFILES_NETWORK_PASSWORD);
+  password_->field()->SetPlaceholderText(label);
+  password_->field()->SetAccessibleName(label);
+  remember_->SetText(Text(IDS_CRFILES_SFTP_REMEMBER));
+  if (widget_) dialog_->SizeToContents();
+}
+void ConnectionBubble::ChangeAuthentication() {
+  allow_fill_ = prefilled_ = false;
+  password_->Reveal(false);
+  password_->field()->SetText({});
+  password_->field()->ClearEditHistory();
+  UpdateAuthentication();
+}
+void ConnectionBubble::VerifyHost(const std::string& fingerprint) {
+  if (!IsOpen() || !trust_) return;
+  pending_pin_ = fingerprint;
+  fingerprint_->SetText(Text(IDS_CRFILES_SFTP_VERIFY) + u"\n" + base::UTF8ToUTF16(fingerprint));
+  fingerprint_->SetVisible(true);
+  trust_->SetChecked(false);
+  trust_->SetVisible(true);
+  dialog_->SizeToContents();
+  trust_->RequestFocus();
+}
+
 void ConnectionBubble::Fill(ResolvedRemoteLogin result) {
   const auto& login = result.login;
   if (!IsOpen() || !login || !allow_fill_ || busy_ || IsComposing() || !password_->field()->GetText().empty()) return;
@@ -273,6 +343,7 @@ void ConnectionBubble::Fill(ResolvedRemoteLogin result) {
     domain_->SetText(domain);
     SetExpanded(true);
   }
+  if (authentication_) SelectAuthentication(login->domain);
   user_->SetText(user);
   password_->Reveal(false);
   password_->field()->SetText(base::UTF8ToUTF16(login->password));
@@ -280,7 +351,7 @@ void ConnectionBubble::Fill(ResolvedRemoteLogin result) {
   // The checkbox only edits this URL. Inheriting a parent login must not
   // copy it into a new child entry or let this form delete the parent.
   prefilled_source_ = std::move(result.source);
-  remembered_ = prefilled_source_ == location_.Url();
+  remembered_ = !result.from_profile && prefilled_source_ == location_.Url();
   remember_->SetChecked(remembered_);
   prefilled_ = true;
 }
@@ -308,7 +379,8 @@ void ConnectionBubble::ShowError(int message, bool rejected_login) {
     password_->Reveal(false);
     password_->field()->SetText({});
     password_->field()->ClearEditHistory();
-    password_->field()->RequestFocus();
+    if (password_->GetVisible()) password_->field()->RequestFocus();
+    else if (authentication_) authentication_->RequestFocus();
   } else {
     dialog_->SetButtonLabel(kConnect, Text(IDS_CRFILES_OPERATIONS_RETRY));
   }
@@ -337,7 +409,7 @@ bool ConnectionBubble::HandleKeyEvent(views::Textfield* field, const ui::KeyEven
 }
 
 bool ConnectionBubble::IsComposing() const {
-  return user_->IsIMEComposing() || password_->field()->IsIMEComposing() || (domain_ && domain_->IsIMEComposing());
+  return (key_ && key_->IsIMEComposing()) || user_->IsIMEComposing() || password_->field()->IsIMEComposing() || (domain_ && domain_->IsIMEComposing());
 }
 
 bool ConnectionBubble::QueueSubmit() {
@@ -353,12 +425,33 @@ bool ConnectionBubble::QueueSubmit() {
 void ConnectionBubble::SubmitCredentials() {
   submitting_ = false;
   if (!IsOpen() || busy_) return;
+  std::string option = domain_ ? base::UTF16ToUTF8(domain_->GetText()) : std::string();
+  if (authentication_) {
+    const auto index = authentication_->GetSelectedIndex().value_or(0);
+    if (user_->GetText().empty()) { user_->RequestFocus(); return; }
+    if (index == 1) {
+      const auto path = base::UTF16ToUTF8(key_->GetText());
+      if (path.empty()) { key_->RequestFocus(); return; }
+      option = "key:" + path;
+    } else if (index == 2) option = "agent";
+    if (trust_->GetVisible()) {
+      if (!trust_->GetChecked()) { trust_->RequestFocus(); return; }
+      auto endpoint = ParseSftpServer(location_.server);
+      if (!endpoint || !TrustSftpHost(endpoint->authority, pending_pin_)) {
+        ShowError(IDS_CRFILES_NETWORK_SAVE_ERROR, false);
+        return;
+      }
+      pending_pin_.clear();
+      fingerprint_->SetVisible(false);
+      trust_->SetVisible(false);
+    }
+  }
   RemoteLoginPreferences preferences;
   if (save_ && (saved_ || save_->GetChecked())) preferences.save_location = save_->GetChecked();
   if (remembered_ || remember_->GetChecked()) preferences.remember_password = remember_->GetChecked();
   submit_.Run(RemoteCredentials{location_, base::UTF16ToUTF8(user_->GetText()),
       base::UTF16ToUTF8(password_->field()->GetText()),
-      domain_ ? base::UTF16ToUTF8(domain_->GetText()) : std::string()}, preferences);
+      std::move(option)}, preferences);
 }
 
 // Native IME menus can take activation. Dismiss on an actual press in the
@@ -370,7 +463,7 @@ void ConnectionBubble::OnEvent(const ui::Event& event) {
 }
 
 void ConnectionBubble::OnDidChangeFocus(views::View*, views::View* after) {
-  if (after) last_field_.SetView(after == user_ || after == password_->field() || after == domain_ ? after : nullptr);
+  if (after) last_field_.SetView(after == user_ || after == password_->field() || after == domain_ || after == key_ ? after : nullptr);
 }
 
 void ConnectionBubble::OnWidgetActivationChanged(views::Widget* widget, bool active) {

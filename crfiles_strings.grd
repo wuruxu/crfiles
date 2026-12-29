@@ -202,6 +202,8 @@
       <message name="IDS_CRFILES_PANE_NAME_ERROR" desc="Shared file panes and local file operations.">Enter a shorter name without control characters.</message>
       <message name="IDS_CRFILES_FILE_OPERATION_ERROR" desc="Shared file panes and local file operations.">Some file operations could not be completed. Existing items were not overwritten.</message>
       <message name="IDS_CRFILES_OPERATIONS" meaning="crFiles IDS_CRFILES_OPERATIONS" desc="Local file operation task list and controls.">File operations</message>
+      <message name="IDS_CRFILES_OPERATIONS_PUBLISHING" meaning="crFiles IDS_CRFILES_OPERATIONS_PUBLISHING" desc="File operation status and queue controls.">Saving files…</message>
+      <message name="IDS_CRFILES_OPERATIONS_PROMOTE" meaning="crFiles IDS_CRFILES_OPERATIONS_PROMOTE" desc="File operation status and queue controls.">Move to front of queue</message>
       <message name="IDS_CRFILES_OPERATIONS_QUEUED" meaning="crFiles IDS_CRFILES_OPERATIONS_QUEUED" desc="Local file operation task list and controls.">Queued</message>
       <message name="IDS_CRFILES_OPERATIONS_CANCELING" meaning="crFiles IDS_CRFILES_OPERATIONS_CANCELING" desc="Local file operation task list and controls.">Canceling…</message>
       <message name="IDS_CRFILES_OPERATIONS_RETRY" meaning="crFiles IDS_CRFILES_OPERATIONS_RETRY" desc="Local file operation task list and controls.">Retry</message>
@@ -510,8 +512,19 @@
       <message name="IDS_CRFILES_SYNC_REQUEST_ERROR" desc="Specific cause of a failure to start or prepare synchronization.">Could not start this sync request. Check existing sync relationships and try again.</message>
       <message name="IDS_CRFILES_SYNC_LIMIT_ERROR" desc="Specific cause of a failure to start or prepare synchronization.">The sync relationship or pending request limit has been reached.</message>
       <message name="IDS_CRFILES_REMOTE_SEARCHING" desc="Network browser" meaning="crFiles WebDAV">Searching for servers…</message>
-      <message name="IDS_CRFILES_REMOTE_EMPTY" desc="Network browser" meaning="crFiles WebDAV">No servers found. Enter a webdavs:// or smb:// address.</message>
-      <message name="IDS_CRFILES_REMOTE_ADDRESS" desc="Network browser" meaning="crFiles WebDAV">Enter a valid webdavs:// or smb:// address.</message>
+      <message name="IDS_CRFILES_SFTP_METHOD" desc="SFTP connection dialog" meaning="crFiles SFTP">Authentication method</message>
+      <message name="IDS_CRFILES_SFTP_KEY" desc="SFTP connection dialog" meaning="crFiles SFTP">Private key</message>
+      <message name="IDS_CRFILES_SFTP_AGENT" desc="SFTP connection dialog" meaning="crFiles SFTP">SSH agent</message>
+      <message name="IDS_CRFILES_SFTP_PATH" desc="SFTP connection dialog" meaning="crFiles SFTP">Absolute path to private key</message>
+      <message name="IDS_CRFILES_SFTP_PASSPHRASE" desc="SFTP connection dialog" meaning="crFiles SFTP">Key passphrase (optional)</message>
+      <message name="IDS_CRFILES_SFTP_REMEMBER" desc="SFTP connection dialog" meaning="crFiles SFTP">Remember sign-in</message>
+      <message name="IDS_CRFILES_SFTP_VERIFY" desc="SFTP connection dialog" meaning="crFiles SFTP">Verify the SSH host fingerprint before connecting.</message>
+      <message name="IDS_CRFILES_SFTP_TRUST" desc="SFTP connection dialog" meaning="crFiles SFTP">I trust this host key</message>
+      <message name="IDS_CRFILES_SFTP_CHANGED" desc="SFTP connection dialog" meaning="crFiles SFTP">The SSH host key has changed. Connection blocked.</message>
+      <message name="IDS_CRFILES_SFTP_KEY_ERROR" desc="SFTP connection dialog" meaning="crFiles SFTP">Cannot read the private key. Check the path and permissions.</message>
+      <message name="IDS_CRFILES_SFTP_AUTH" desc="SFTP connection dialog" meaning="crFiles SFTP">SSH authentication failed. Check your account and sign-in method.</message>
+      <message name="IDS_CRFILES_REMOTE_EMPTY" desc="Network browser" meaning="crFiles WebDAV">No servers found. Enter a webdavs://, sftp:// or smb:// address.</message>
+      <message name="IDS_CRFILES_REMOTE_ADDRESS" desc="Network browser" meaning="crFiles WebDAV">Enter a valid webdavs://, sftp:// or smb:// address.</message>
       <message name="IDS_CRFILES_DAV_STREAM" desc="Play remote media" meaning="crFiles WebDAV">Stream in browser</message>
       <message name="IDS_CRFILES_DAV_USER" desc="Network browser" meaning="crFiles WebDAV">Username</message>
       <message name="IDS_CRFILES_DAV_AUTH" desc="Network browser" meaning="crFiles WebDAV">Check your WebDAV username and password.</message>
@@ -606,6 +619,15 @@
       <message name="IDS_CRFILES_TAB_CLOSE_RIGHT" meaning="crFiles tab strip TAB_CLOSE_RIGHT" desc="File manager tab strip">Close tabs to the right</message>
       <message name="IDS_CRFILES_TAB_PREVIEW_ITEMS" meaning="crFiles tab preview item count" desc="Number of directory entries shown by the current view filters. [ICU Syntax]">{0, plural, one {# item} other {# items}}</message>
       <message name="IDS_CRFILES_ACTION_REQUIRED" meaning="crFiles file browser actions" desc="Search, operation center and network browser controls.">Needs attention</message>
+      <message name="IDS_CRFILES_CONFLICT_EXISTS" meaning="crFiles file conflicts" desc="File operations panel for duplicate names.">An item with this name already exists.</message>
+      <message name="IDS_CRFILES_CONFLICT_COMPARE" meaning="crFiles file conflicts" desc="File operations panel for duplicate names.">Compare contents</message>
+      <message name="IDS_CRFILES_CONFLICT_COMPARING" meaning="crFiles file conflicts" desc="File operations panel for duplicate names.">Comparing contents…</message>
+      <message name="IDS_CRFILES_CONFLICT_IDENTICAL" meaning="crFiles file conflicts" desc="File operations panel for duplicate names.">Contents are identical.</message>
+      <message name="IDS_CRFILES_CONFLICT_DIFFERENT" meaning="crFiles file conflicts" desc="File operations panel for duplicate names.">Contents differ.</message>
+      <message name="IDS_CRFILES_CONFLICT_UNAVAILABLE" meaning="crFiles file conflicts" desc="File operations panel for duplicate names.">Could not compare contents.</message>
+      <message name="IDS_CRFILES_CONFLICT_SKIP_IDENTICAL" meaning="crFiles file conflicts" desc="File operations panel for duplicate names.">Skip identical files</message>
+      <message name="IDS_CRFILES_CONFLICT_REPLACE_OLDER" meaning="crFiles file conflicts" desc="File operations panel for duplicate names.">Replace only older files</message>
+      <message name="IDS_CRFILES_CONFLICT_RECOVERY" meaning="crFiles file conflicts" desc="File operations panel for duplicate names.">Check this location for the original file.</message>
       <message name="IDS_CRFILES_APPLY_REMAINING" meaning="crFiles file browser actions" desc="Search, operation center and network browser controls.">Apply to remaining conflicts</message>
       <message name="IDS_CRFILES_CLEAR_INDEX" meaning="crFiles file browser actions" desc="Search, operation center and network browser controls.">Disable and clear this folder’s index</message>
       <message name="IDS_CRFILES_COMPLETED" meaning="crFiles file browser actions" desc="Search, operation center and network browser controls.">Completed</message>
@@ -640,6 +662,12 @@
       <message name="IDS_CRFILES_NETWORK_FAILED" meaning="crFiles network home" desc="Network device list, status and icon selection.">Last connection failed</message>
       <message name="IDS_CRFILES_NETWORK_ICON" meaning="crFiles network home" desc="Network device list, status and icon selection.">Device icon</message>
       <message name="IDS_CRFILES_NETWORK_AUTO_ICON" meaning="crFiles network home" desc="Network device list, status and icon selection.">Automatic icon</message>
+      <message name="IDS_CRFILES_REMOTE_SIGN_IN" meaning="crFiles network recovery" desc="Network pane sign-in and reconnection status or action.">Sign in</message>
+      <message name="IDS_CRFILES_REMOTE_SIGN_AGAIN" meaning="crFiles network recovery" desc="Network pane sign-in and reconnection status or action.">Sign in again</message>
+      <message name="IDS_CRFILES_REMOTE_REVIEW" meaning="crFiles network recovery" desc="Network pane sign-in and reconnection status or action.">Review</message>
+      <message name="IDS_CRFILES_REMOTE_LOOKUP" meaning="crFiles network recovery" desc="Network pane sign-in and reconnection status or action.">Checking saved sign-in…</message>
+      <message name="IDS_CRFILES_REMOTE_VAULT_UNAVAILABLE" meaning="crFiles network recovery" desc="Network pane sign-in and reconnection status or action.">The credential store is unavailable. Sign in manually.</message>
+      <message name="IDS_CRFILES_REMOTE_RETRYING" meaning="crFiles network recovery" desc="Network pane sign-in and reconnection status or action.">Offline. Retrying…</message>
       <message name="IDS_CRFILES_NETWORK_SIGN_IN_REQUIRED" meaning="crFiles workspace network restore" desc="Restored remote folder needs sign-in.">Sign in to open this location.</message>
 </messages>
   </release>

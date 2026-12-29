@@ -26,7 +26,7 @@ struct SharedLookups {
   base::OneShotTimer expiry;
   uint64_t revision = 0;
   std::map<std::pair<uint64_t, std::string>, std::vector<Reply>> pending;
-  std::map<std::string, base::TimeTicks> rejected, prompts;
+  std::map<std::string, base::TimeTicks> rejected;
 };
 SharedLookups& Shared() {
   static base::NoDestructor<SharedLookups> state;
@@ -66,23 +66,36 @@ struct Request {
   size_t depth = 0;
 };
 
-bool Parent(Request& request) {
-  auto& candidate = request.candidate;
-  if (IsWebDavServer(candidate.server)) {
+bool Parent(RemoteLocation& candidate, size_t depth) {
+  if (!IsSmbServer(candidate.server)) {
     // Only canonical directory boundaries, never string prefixes, sibling
     // mounts, or a different authority. Bound vault work on deep input.
-    if (candidate.path.empty() || request.depth >= 32) return false;
+    if (candidate.path.empty() || depth >= 32) return false;
     const auto slash = candidate.path.rfind('/');
     candidate.path.resize(slash == std::string::npos ? 0 : slash);
   } else if (!candidate.path.empty()) {
-    candidate.path.clear();
+    if (depth >= 32) return false;
+    const auto slash = candidate.path.rfind('/');
+    candidate.path.resize(slash == std::string::npos ? 0 : slash);
   } else if (!candidate.share.empty()) {
     candidate.share.clear();
   } else {
     return false;
   }
-  ++request.depth;
   return true;
+}
+
+bool CanRestoreProfile(const RemoteLocation& location, const base::DictValue& record,
+                       const std::string& user, const std::string& option) {
+  // Only successful sign-ins can set secretless. A named bookmark alone
+  // never grants guest access or authorizes a private key.
+  if (!record.FindBool("secretless").value_or(false)) {
+    // Older saved SSH agent profiles never required a password.
+    return IsSftpServer(location.server) && !user.empty() && option == "agent";
+  }
+  if (IsSftpServer(location.server))
+    return !user.empty() && (option == "agent" || option.starts_with("key:"));
+  return user.empty() && (IsSmbServer(location.server) || option.empty());
 }
 
 void ResolveNext(Request request) {
@@ -106,6 +119,10 @@ void ResolveNext(Request request) {
       }
       request.user = *user;
       request.domain = value;
+      if (CanRestoreProfile(request.candidate, *record, *user, value)) {
+        std::move(request.done).Run({key, vault::Login{*user, {}, value}, false, false, true});
+        return;
+      }
     }
   }
   Read(key, base::BindOnce([](Request current, vault::Lookup result) {
@@ -114,12 +131,15 @@ void ResolveNext(Request request) {
       RemoteCredentialResolver::Resolve(current.target, std::move(current.done));
       return;
     }
-    if (result.missing && Parent(current)) {
+    if (result.missing && Parent(current.candidate, current.depth++)) {
       ResolveNext(std::move(current));
       return;
     }
-    if (!result.login || (current.user &&
-        (*current.user != result.login->user || current.domain != result.login->domain))) {
+    if (!result.login) {
+      std::move(current.done).Run({{}, std::nullopt, false, !result.missing});
+      return;
+    }
+    if (current.user && (*current.user != result.login->user || current.domain != result.login->domain)) {
       std::move(current.done).Run({});
       return;
     }
@@ -158,10 +178,25 @@ void RemoteCredentialResolver::Rejected(const std::string& source) {
   state.rejected[source] = now + base::Seconds(30);
 }
 
-bool RemoteCredentialResolver::AllowAutomaticPrompt(const std::string& server) {
-  auto& prompts = Shared().prompts;
-  const auto now = base::TimeTicks::Now();
-  std::erase_if(prompts, [now](const auto& item) { return item.second <= now; });
-  return prompts.emplace(RemoteOrigin(server), now + base::Seconds(30)).second;
+std::optional<vault::Login> RemoteCredentialResolver::Profile(const RemoteLocation& location,
+    std::string* scope, bool* secretless) {
+  if (scope) scope->clear();
+  if (secretless) *secretless = false;
+  const auto saved = SavedNetworkLocations();
+  auto candidate = location;
+  size_t depth = 0;
+  do {
+    if (const auto* record = saved.FindDict(candidate.Url())) {
+      const auto* user = record->FindString("user");
+      const auto* option = record->FindString("domain");
+      if (user) {
+        if (scope) *scope = candidate.Url();
+        vault::Login login{*user, {}, option ? *option : std::string()};
+        if (secretless) *secretless = CanRestoreProfile(candidate, *record, login.user, login.domain);
+        return login;
+      }
+    }
+  } while (Parent(candidate, depth++));
+  return std::nullopt;
 }
 }  // namespace crfiles

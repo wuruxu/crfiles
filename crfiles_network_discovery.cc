@@ -42,6 +42,7 @@ namespace crfiles {
 namespace {
 #if BUILDFLAG(ENABLE_MDNS)
 constexpr char kService[] = "_smb._tcp.local";
+constexpr char kSftpService[] = "_sftp-ssh._tcp.local";
 constexpr size_t kMaxPeers = 128;
 constexpr size_t kMaxInterfaces = 16;
 constexpr size_t kMaxAddressesPerPeer = 8;
@@ -297,14 +298,17 @@ class Browser : public net::MDnsListener::Delegate {
     std::vector<Candidate> candidates;
     size_t instances = 0;
     size_t local_services = 0;
-    for (const char* service : {kService, libcr::webdav::kService}) {
+    for (const char* service : {kService, libcr::webdav::kService, kSftpService}) {
       const bool dav = std::string_view(service) == libcr::webdav::kService;
+      const bool is_sftp = std::string_view(service) == kSftpService;
       const auto* command = base::CommandLine::ForCurrentProcess();
-      if (command->HasSwitch("crfiles-smb-discover") ? dav :
-          (!dav && !command->HasSwitch("crfiles-discover-smb"))) continue;
+      if (command->HasSwitch("crfiles-smb-discover") ? (dav || is_sftp) :
+          (!dav && !is_sftp && !command->HasSwitch("crfiles-discover-smb"))) continue;
       for (const auto* ptr : Read(net::dns_protocol::kTypePTR, service)) {
         if (++instances > kMaxPeers) break;
         RemotePeer peer;
+        peer.protocol = is_sftp ? RemoteProtocol::kSftp :
+            dav ? RemoteProtocol::kWebDav : RemoteProtocol::kSmb;
         peer.instance = ptr->rdata<net::PtrRecordRdata>()->ptrdomain();
         if (peer.instance.ends_with('.')) peer.instance.pop_back();
         const std::string suffix = std::string(".") + service;

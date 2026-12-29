@@ -122,6 +122,11 @@ copy("app_icon") {
   outputs = [ "$root_out_dir/crfiles_resources/{{source_file_part}}" ]
 }
 
+copy("ssh_license") {
+  sources = [ "//libcr/third_party/libssh2/COPYING" ]
+  outputs = [ "$root_out_dir/libssh2-LICENSE.txt" ]
+}
+
 copy("smb_license") {
   sources = [ "third_party/libsmb2/LICENCE-LGPL-2.1.txt" ]
   outputs = [ "$root_out_dir/libsmb2-LICENSE.txt" ]
@@ -198,6 +203,16 @@ crfiles_sources = [
   "network/remote_credential_resolver.h",
   "network/remote_connection_bubble.cc",
   "network/remote_connection_bubble.h",
+  "network/remote_connection_state.cc",
+  "network/remote_connection_state.h",
+  "network/remote_restore_controller.cc",
+  "network/remote_restore_controller.h",
+  "network/remote_session_coordinator.cc",
+  "network/remote_session_coordinator.h",
+  "network/remote_state_view.cc",
+  "network/remote_state_view.h",
+  "network/remote_publication.cc",
+  "network/remote_publication.h",
   "network/remote_location.cc",
   "network/remote_location.h",
   "network/smb/smb_provider.cc",
@@ -208,6 +223,8 @@ crfiles_sources = [
   "network/credentials.h",
   "network/webdav/webdav_client.cc",
   "network/webdav/webdav_client.h",
+  "network/sftp/sftp_provider.cc",
+  "network/sftp/sftp_provider.h",
   "network/webdav/webdav_provider.cc",
   "network/webdav/webdav_provider.h",
   "network/webdav/webdav_trust.cc",
@@ -245,14 +262,24 @@ crfiles_sources = [
   "crfiles_file_icons.h",
   "crfiles_file_operations.cc",
   "crfiles_file_operations.h",
+  "operations/conflict_resolver.cc",
+  "operations/conflict_resolver.h",
   "operations/file_operation_bubble.cc",
   "operations/file_operation_bubble.h",
+  "operations/file_operation_conflict_view.cc",
+  "operations/file_operation_conflict_view.h",
+  "operations/file_operation_indicator.cc",
+  "operations/file_operation_indicator.h",
   "operations/file_operation_manager.cc",
   "operations/file_operation_manager.h",
   "operations/file_operation_model.cc",
   "operations/file_operation_model.h",
   "operations/file_operation_progress.cc",
   "operations/file_operation_progress.h",
+  "operations/file_operation_progress_tracker.cc",
+  "operations/file_operation_progress_tracker.h",
+  "operations/file_operation_presenter.cc",
+  "operations/file_operation_presenter.h",
   "crfiles_frame_view.cc",
   "crfiles_frame_view.h",
   "crfiles_heic_thumbnail.cc",
@@ -571,6 +598,7 @@ executable("crFiles") {
       "//libcr",
       "//libcr:icons",
       "//libcr:pki",
+      "//libcr:sftp",
       "//libcr:webdav",
       "//libcr:tab_strip",
       "//libcr:svg",
@@ -652,6 +680,7 @@ executable("crFiles") {
     ":crfiles_resources_pak",
     ":file_icons",
     ":smb_license",
+    ":ssh_license",
     "//crpdf:resources",
   ]
   # Keep the editor executable and its resources out of crFiles packages.

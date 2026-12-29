@@ -1,5 +1,6 @@
 // Copyright 2026 The Chromium Authors
 #include "crFiles/network/webdav/webdav_provider.h"
+#include "crFiles/network/remote_publication.h"
 
 #include <algorithm>
 #include <array>
@@ -39,7 +40,9 @@ using Headers = net::HttpRequestHeaders;
 Error Status(int status) {
   switch (status) {
     case 200: case 201: case 204: return Error::kOk;
-    case -1: return Error::kCertificate;
+    case Response::kCertificate: return Error::kCertificate;
+    case Response::kTimeout: case 408: case 504: return Error::kTimeout;
+    case Response::kDisconnected: case 502: case 503: return Error::kOffline;
     case 401: return Error::kAccessDenied;
     case 404: return Error::kNotFound;
     case 507: return Error::kNoSpace;
@@ -110,18 +113,19 @@ class Provider final : public mojom::RemoteService {
   void Download(const std::string&, const std::string& path, base::File destination,
       Purpose purpose, mojom::RemoteEntryPtr checkpoint, Progress progress, DownloadCallback callback) override;
   void Upload(const std::string&, const std::string& path, base::File source,
-      Purpose, Progress progress, UploadCallback callback) override;
+      Purpose, mojom::RemoteUploadPtr, Progress progress, UploadCallback callback) override;
+  void Digest(const std::string&, const std::string&, mojom::RemoteEntryPtr, Progress, DigestCallback) override;
   void Mutate(const std::string&, const std::string& path, Mutation operation,
       const std::string& target, MutateCallback callback) override;
   void CopyFile(const std::string&, const std::string& source, const std::string&,
-      const std::string& destination, Progress, CopyFileCallback callback) override;
+      const std::string& destination, mojom::RemoteUploadPtr, Progress, CopyFileCallback callback) override;
   void DeleteTree(const std::string&, const std::string& path, DeleteTreeCallback callback) override;
   void ContinueDelete(ContinueDeleteCallback callback) override;
   void CancelDelete(CancelDeleteCallback callback) override;
   void CheckWritable(const std::string&, const std::string&, CheckWritableCallback callback) override;
  private:
   Listing Open(const std::string& path, bool complete);
-  Listing Page();
+  Listing Page(std::string_view requested = {});
   void Remember(const mojom::RemoteEntry& entry);
   Headers Conditions(const std::string& path) const;
   Error Change(std::string method, const std::string& path, const std::string& target = {});
@@ -150,8 +154,28 @@ void Provider::WatchDirectory(const std::string&, const std::string&, const std:
 void Provider::ProbeAccess(const std::string&, const std::string&, ProbeAccessCallback done) {
   std::move(done).Run(mojom::RemoteWriteAccess::kUnknown, mojom::RemoteWriteAccess::kUnknown);
 }
-void Provider::Lookup(const std::string&, const std::string&, const std::vector<std::string>&, LookupCallback done) {
-  std::move(done).Run(Failed(Error::kUnsupported));
+void Provider::Lookup(const std::string& share, const std::string& folder,
+                      const std::vector<std::string>& names, LookupCallback done) {
+  if (share != "/" || names.size() != 1 || !libcr::webdav::ValidSegment(names.front())) {
+    std::move(done).Run(Failed(Error::kInvalidAddress));
+    return;
+  }
+  const auto path = folder.empty() ? names.front() : folder + "/" + names.front();
+  if (!ValidPath(path)) { std::move(done).Run(Failed(Error::kInvalidAddress)); return; }
+  parser_.reset();
+  Headers headers;
+  headers.SetHeader("Depth", "0");
+  const auto response = client_.Start("PROPFIND", Resource(path), std::move(headers));
+  if (response.status != 207) {
+    std::move(done).Run(Failed(Status(response.status) == Error::kOk ? Error::kFailed : Status(response.status)));
+    return;
+  }
+  folder_ = folder;
+  names_.clear();
+  parser_.emplace(open_xml(std::make_unique<Input>(client_)));
+  auto listing = Page(names.front());
+  parser_.reset();
+  std::move(done).Run(std::move(listing));
 }
 void Provider::SetPaused(bool, SetPausedCallback done) { std::move(done).Run(false); }
 void Provider::OpenReader(const std::string& server, const std::string& user,
@@ -275,7 +299,7 @@ void Provider::Remember(const mojom::RemoteEntry& entry) {
   auto key = folder_.empty() ? entry.name : folder_ + "/" + entry.name;
   versions_.Put(key, Version{entry.etag, entry.modified, entry.directory});
 }
-Listing Provider::Page() {
+Listing Provider::Page(std::string_view requested) {
   if (!parser_) return Failed(Error::kFailed);
   auto listing = mojom::RemoteListing::New();
   const auto prefix = folder_.empty() ? std::string() : folder_ + "/";
@@ -284,7 +308,8 @@ Listing Provider::Page() {
     if (!row.ok) { parser_.reset(); client_.Close(); return Failed(Error::kFailed); }
     if (row.end) {
       parser_.reset();
-      if (!saw_self_) return Failed(Error::kInvalidAddress);
+      if (requested.empty() ? !saw_self_ : listing->entries.size() != 1)
+        return Failed(Error::kInvalidAddress);
       return listing;
     }
     std::string href = String(row.href);
@@ -299,17 +324,18 @@ Listing Provider::Page() {
     }
     auto decoded = libcr::webdav::DecodePath(href);
     if (!decoded) return Failed(Error::kInvalidAddress);
-    if (*decoded == folder_) { saw_self_ = row.directory; continue; }
+    if (requested.empty() && *decoded == folder_) { saw_self_ = row.directory; continue; }
     if (!decoded->starts_with(prefix)) return Failed(Error::kInvalidAddress);
     auto name = decoded->substr(prefix.size());
-    if (!libcr::webdav::ValidSegment(name) || !names_.insert(name).second)
+    if ((!requested.empty() && name != requested) ||
+        !libcr::webdav::ValidSegment(name) || !names_.insert(name).second)
       return Failed(Error::kInvalidAddress);
     if (names_.size() > 100000) { parser_.reset(); return Failed(Error::kTooLarge); }
     uint64_t length = 0;
     if (!row.size.empty() && !base::StringToUint64(String(row.size), &length)) return Failed(Error::kFailed);
     auto entry = mojom::RemoteEntry::New(std::move(name), row.directory, length,
         Date(row.modified), Date(row.created), row.etag.size() <= 512 ? String(row.etag) : std::string(), 0);
-    Remember(*entry);
+    if (requested.empty()) Remember(*entry);
     listing->entries.push_back(std::move(entry));
   }
   listing->more = true;
@@ -345,6 +371,12 @@ Error Provider::Change(std::string method, const std::string& path, const std::s
   }
   const auto response = client_.Start(method, Resource(path, directory), std::move(headers));
   if (method == "COPY" && (response.status == 405 || response.status == 501)) return Error::kUnsupported;
+  if (response.status == 412 && !target.empty()) {
+    // Overwrite: F and a stale source can both yield 412.
+    const auto current = client_.Start("HEAD", Resource(path, directory), Conditions(path));
+    if (current.status == 200 && client_.Start("HEAD", Resource(target, directory)).status == 200)
+      return Error::kAlreadyExists;
+  }
   if (response.status == 405 && method == "MKCOL") return Error::kAlreadyExists;
   return Status(response.status);
 }
@@ -359,7 +391,8 @@ void Provider::Mutate(const std::string&, const std::string& path, Mutation oper
   std::move(callback).Run(error);
 }
 void Provider::CopyFile(const std::string&, const std::string& source, const std::string&,
-    const std::string& target, Progress, CopyFileCallback callback) {
+    const std::string& target, mojom::RemoteUploadPtr options, Progress, CopyFileCallback callback) {
+  if (options && options->replacement) { std::move(callback).Run(Error::kUnsupported); return; }
   std::move(callback).Run(target.empty() ? Error::kInvalidAddress : Change("COPY", source, target));
 }
 void Provider::DeleteTree(const std::string&, const std::string& path, DeleteTreeCallback callback) {
@@ -374,8 +407,41 @@ void Provider::CheckWritable(const std::string&, const std::string&, CheckWritab
   // Nearby receive targets require a positive server-side write probe.
   std::move(callback).Run(Error::kForbidden);
 }
+bool MatchesFile(const Response& meta, const mojom::RemoteEntry& entry) {
+  if (meta.status != 200 || entry.directory || meta.length < 0 ||
+      static_cast<uint64_t>(meta.length) != entry.size ||
+      (!entry.etag.empty() && meta.etag != entry.etag)) return false;
+  return Strong(entry.etag) || (!entry.modified.is_null() &&
+      meta.modified == net::HttpUtil::TimeFormatHTTP(entry.modified));
+}
+void Provider::Digest(const std::string&, const std::string& path, mojom::RemoteEntryPtr version,
+                      Progress progress, DigestCallback callback) {
+  auto read = [&]() -> std::string {
+    if (!ValidPath(path) || version->directory) return {};
+    parser_.reset();
+    const auto resource = Resource(path);
+    const auto meta = client_.Start("HEAD", resource);
+    if (!MatchesFile(meta, *version)) return {};
+    Headers headers;
+    ApplyVersion(meta, headers);
+    const auto response = client_.Start("GET", resource, std::move(headers));
+    if (response.status != 200 || !SameVersion(meta, response)) return {};
+    RemoteDigest digest(version->size, std::move(progress));
+    std::array<uint8_t, 65536> bytes;
+    for (;;) {
+      const int count = client_.Read(bytes);
+      if (count < 0) return {};
+      if (!count) break;
+      if (!digest.Add(base::span(bytes).first(static_cast<size_t>(count)))) return {};
+    }
+    const auto after = client_.Start("HEAD", resource);
+    return MatchesFile(after, *version) && SameVersion(meta, after) ? digest.Finish() : std::string();
+  };
+  std::move(callback).Run(read());
+}
 void Provider::Upload(const std::string&, const std::string& path, base::File source,
-    Purpose, Progress progress, UploadCallback callback) {
+    Purpose purpose, mojom::RemoteUploadPtr options, Progress progress, UploadCallback callback) {
+  if (options && purpose != Purpose::kCopy) { std::move(callback).Run(Error::kInvalidAddress); return; }
   if (reader_) { std::move(callback).Run(Error::kForbidden); return; }
   if (!source.IsValid() || !ValidPath(path)) { std::move(callback).Run(Error::kInvalidAddress); return; }
   parser_.reset();
@@ -384,13 +450,32 @@ void Provider::Upload(const std::string&, const std::string& path, base::File so
   const int64_t length = source.GetLength();
   if (length < 0) { std::move(callback).Run(Error::kLocalFile); return; }
   Headers headers;
-  headers.SetHeader("If-None-Match", "*");
+  const bool replacing = options && options->replacement;
+  if (replacing) {
+    const auto& original = *options->replacement;
+    const auto meta = client_.Start("HEAD", Resource(path));
+    if (original.name != path.substr(path.rfind('/') + 1) || !MatchesFile(meta, original)) {
+      std::move(callback).Run(Error::kConflict);
+      return;
+    }
+    ApplyVersion(meta, headers);
+    // A DAV entity-tag condition also detects a deleted destination and
+    // same-second edits on servers such as crShare that issue weak tags.
+    if (meta.etag.starts_with("W/") && Strong(meta.etag.substr(2)) &&
+        net::HttpUtil::IsValidHeaderValue(meta.etag))
+      headers.SetHeader("If", "([" + meta.etag + "])");
+  } else {
+    headers.SetHeader("If-None-Match", "*");
+  }
+  if (options && options->modified > base::Time::UnixEpoch())
+    headers.SetHeader("X-OC-Mtime", base::NumberToString((options->modified - base::Time::UnixEpoch()).InSeconds()));
   const auto response = client_.Start("PUT", Resource(path), std::move(headers), std::move(source),
       base::BindRepeating([](mojo::AssociatedRemote<mojom::RemoteTransferProgress>* remote,
                              uint64_t total, uint64_t sent) {
         if (remote->is_bound()) (*remote)->Advanced(sent, total);
       }, base::Unretained(&reporter), static_cast<uint64_t>(length)));
-  std::move(callback).Run(response.status == 412 ? Error::kAlreadyExists : Status(response.status));
+  std::move(callback).Run(response.status == 412 ?
+      (replacing ? Error::kConflict : Error::kAlreadyExists) : Status(response.status));
 }
 
 void Provider::Download(const std::string&, const std::string& path, base::File destination,

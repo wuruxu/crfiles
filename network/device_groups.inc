@@ -117,7 +117,7 @@ DeviceRow::DeviceRow(const NetworkDevice& device, bool tiles, int edge, const Fi
   const auto indicator = IndicatorFor(device.status);
   const auto title = base::UTF8ToUTF16(device.name);
   const auto address = base::UTF8ToUTF16(url_);
-  const std::u16string protocol = IsWebDavServer(url_) ? u"WebDAV" : u"SMB";
+  const std::u16string protocol = IsSftpServer(url_) ? u"SFTP" : IsWebDavServer(url_) ? u"WebDAV" : u"SMB";
   const auto description = title + u" · " + protocol + u" · " + Text(indicator.label) + u"\n" + address;
   SetAccessibleName(description);
   SetTooltipCallback(base::BindRepeating([](std::u16string value) { return value; }, description));

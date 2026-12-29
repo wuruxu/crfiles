@@ -29,6 +29,7 @@ class RemoteConnectionBubble {
   virtual ~RemoteConnectionBubble() = default;
   virtual bool IsOpen() const = 0;
   virtual void SetBusy(bool busy) = 0;
+  virtual void VerifyHost(const std::string& fingerprint) = 0;
   virtual void ShowError(int message, bool rejected_login) = 0;
 };
 

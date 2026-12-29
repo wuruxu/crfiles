@@ -12,6 +12,7 @@
 
 #include "base/functional/callback.h"
 #include "base/threading/thread.h"
+#include "crFiles/network/remote_location.h"
 
 namespace crfiles {
 
@@ -22,6 +23,7 @@ struct RemotePeer {
   std::string host;
   std::string address;
   uint16_t port = 0;
+  RemoteProtocol protocol = RemoteProtocol::kSmb;
   std::string dav_path, user, device_kind;
   bool operator==(const RemotePeer&) const = default;
 };
