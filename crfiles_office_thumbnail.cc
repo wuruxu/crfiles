@@ -27,18 +27,22 @@
 
 namespace crfiles {
 namespace {
+using croffice::preview::Failure;
+using croffice::preview::Format;
+using croffice::preview::Quality;
+
 struct Request {
-  Request(base::File input, mojom::DocumentKind format, int size, std::shared_ptr<std::atomic_bool> token)
+  Request(base::File input, Format format, int size, std::shared_ptr<std::atomic_bool> token)
       : file(std::move(input)), kind(format), edge(size), canceled(std::move(token)) {}
   bool Stopped() const { return abandoned.load() || (canceled && canceled->load()); }
   base::File file;
-  mojom::DocumentKind kind;
+  Format kind;
   int edge;
   std::shared_ptr<std::atomic_bool> canceled;
   std::atomic_bool abandoned{false};
   base::WaitableEvent done{base::WaitableEvent::ResetPolicy::MANUAL,base::WaitableEvent::InitialState::NOT_SIGNALED};
   // Queue pressure, launch failures, pipe failures and timeouts are transient.
-  DocumentThumbnail result{{},false,true};
+  DocumentThumbnail result{{},Quality::kUnavailable,Failure::kTransient};
 };
 
 // One process across panes. Keep a hover ahead of any outstanding icon work.
@@ -120,16 +124,20 @@ class Connection {
       cancellation_.reset();
       deadline_ = std::min(deadline_,now + base::Milliseconds(150));
     }
-    if (now >= deadline_) Finish(true);
+    if (now >= deadline_) {
+      active_->result.failure=Failure::kTimeout;
+      Finish(true);
+    }
   }
-  void Received(std::shared_ptr<Request> request, mojom::PreviewStatus status, mojom::OfficeBitmapPtr image) {
+  void Received(std::shared_ptr<Request> request, Quality quality, Failure failure, mojom::OfficeBitmapPtr image) {
     if (request != active_) return;
     if (request->Stopped()) return Finish(false);
     if (!image) {
-      request->result.retry = status != mojom::PreviewStatus::kUnavailable;
+      if (quality!=Quality::kUnavailable || failure==Failure::kNone) return Finish(true);
+      request->result.failure = failure;
       return Finish(false);
     }
-    if (status == mojom::PreviewStatus::kRetry || status == mojom::PreviewStatus::kUnavailable)
+    if (quality==Quality::kUnavailable || failure==Failure::kCancelled || failure==Failure::kDrawingNote)
       return Finish(true);
     uint32_t edge = request->edge;
     if (!image->width || image->width>edge || !image->height || image->height>edge ||
@@ -143,8 +151,8 @@ class Connection {
       bitmap.setImmutable();
       request->result.image = gfx::ImageSkia::CreateFrom1xBitmap(bitmap);
       request->result.image.MakeThreadSafe();
-      request->result.upgrade = status == mojom::PreviewStatus::kRendered;
-      request->result.retry = false;
+      request->result.quality = quality;
+      request->result.failure = failure;
     }
     Finish(false);
   }
@@ -179,28 +187,33 @@ struct Host {
 
 DocumentThumbnail LoadDocumentThumbnail(const base::FilePath& path, int edge,
                                    const std::shared_ptr<std::atomic_bool>& canceled) {
-  if (edge<=0 || edge>croffice::preview::kMaxEdge || (canceled && canceled->load())) return {};
+  if (edge<=0 || edge>croffice::preview::kMaxEdge) return {{},Quality::kUnavailable,Failure::kResourceLimit};
+  if (canceled && canceled->load()) return {{},Quality::kUnavailable,Failure::kCancelled};
   base::File input(path,base::File::FLAG_OPEN|base::File::FLAG_READ);
-  if (!input.IsValid()) return {{},false,input.error_details()==base::File::FILE_ERROR_IN_USE ||
-      input.error_details()==base::File::FILE_ERROR_TOO_MANY_OPENED || input.error_details()==base::File::FILE_ERROR_IO};
+  if (!input.IsValid()) {
+    const bool retry=input.error_details()==base::File::FILE_ERROR_IN_USE ||
+        input.error_details()==base::File::FILE_ERROR_TOO_MANY_OPENED || input.error_details()==base::File::FILE_ERROR_IO;
+    return {{},Quality::kUnavailable,retry ? Failure::kTransient : Failure::kInvalidPackage};
+  }
   const auto length = input.GetLength();
-  if (length<=0) return {{},false,length<0};
+  if (length<=0) return {{},Quality::kUnavailable,length<0 ? Failure::kTransient : Failure::kNoContent};
   static base::NoDestructor<Host> host;
   const auto kind = croffice::preview::IsMarkdownPath(path) ?
-      mojom::DocumentKind::kMarkdown : mojom::DocumentKind::kOoxml;
+      Format::kMarkdown : Format::kOoxml;
   auto request = std::make_shared<Request>(std::move(input),kind,edge,canceled);
   if (!host->runner || !host->runner->PostTask(FROM_HERE,base::BindOnce([](std::shared_ptr<Request> item) {
         static base::NoDestructor<Connection> connection;
         connection->Submit(std::move(item));
-      },request))) return {{},false,true};
+      },request))) return {{},Quality::kUnavailable,Failure::kTransient};
   auto deadline = base::TimeTicks::Now()+base::Seconds(12);
   while (!request->done.TimedWait(base::Milliseconds(50))) {
     if (request->Stopped() || base::TimeTicks::Now()>=deadline) {
-      const bool retry = !request->Stopped();
+      const bool stopped = request->Stopped();
       request->abandoned = true;
-      return {{},false,retry};
+      return {{},Quality::kUnavailable,stopped ? Failure::kCancelled : Failure::kTimeout};
     }
   }
-  return request->Stopped() ? DocumentThumbnail() : std::move(request->result);
+  if (request->Stopped()) return {{},Quality::kUnavailable,Failure::kCancelled};
+  return std::move(request->result);
 }
 }  // namespace crfiles

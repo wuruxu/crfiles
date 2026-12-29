@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license in LICENSE.
 #include "crFiles/crfiles_file_access.h"
 #include "crFiles/crfiles_thumbnail_cache.h"
+#include "crOffice/preview/office_preview.h"
 #include <algorithm>
 #include <functional>
 #include <iterator>
@@ -72,12 +73,10 @@ std::string CacheKey(const base::FilePath& path, const base::File::Info& info, i
   key.WriteInt64(info.creation_time.ToDeltaSinceWindowsEpoch().InMicroseconds());
   key.WriteInt(edge); key.WriteInt(static_cast<int>(kN32_SkColorType));
   if (path.MatchesFinalExtension(FILE_PATH_LITERAL(".svg"))) key.WriteString("svg-v3");
-  if (path.MatchesExtension(FILE_PATH_LITERAL(".docx"))) key.WriteString("docx-preview-v2");
-  if (path.MatchesExtension(FILE_PATH_LITERAL(".xlsx"))) {
-    key.WriteString("xlsx-preview-v2");
-    key.WriteString(base::i18n::GetConfiguredLocale());
-  }
-  if (path.MatchesExtension(FILE_PATH_LITERAL(".pptx"))) key.WriteString("pptx-preview-v2");
+  const bool sheet=path.MatchesExtension(FILE_PATH_LITERAL(".xlsx"));
+  if (croffice::preview::IsOoxmlPath(path))
+    key.WriteString(croffice::preview::kOoxmlRenderVersion);
+  if (sheet) key.WriteString(base::i18n::GetConfiguredLocale());
   return base::HexEncode(crypto::hash::Sha256(key.AsBytes())) + ".thumb";
 }
 scoped_refptr<base::SequencedTaskRunner> DiskWriter();

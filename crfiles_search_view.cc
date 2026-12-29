@@ -28,6 +28,7 @@
 #include <set>
 #include <map>
 #include <optional>
+#include <utility>
 #include <vector>
 #include "base/functional/bind.h"
 #include "base/callback_list.h"
@@ -148,7 +149,8 @@ SearchOrder SortSearchHits(SearchKeys keys, std::vector<std::unique_ptr<SearchOr
     if (sort == 10 && x.rank != y.rank) return x.rank < y.rank;
     if (sort == 12 && x.size != y.size) return x.size > y.size;
     if (sort == 13 && x.modified != y.modified) return x.modified > y.modified;
-    return x.name == y.name ? x.path < y.path : x.name < y.name;
+    if (x.name != y.name) return x.name < y.name;
+    return x.path == y.path ? a < b : x.path < y.path;
   });
   return {std::move(keys), std::move(ids)};
 }
@@ -346,6 +348,7 @@ class SearchPage : public views::View, public views::TextfieldController, public
       return;
     }
     if (id >= 10 && id <= 22) {
+      if (id == group_ || id == sort_) return;
       if (id >= 20) group_ = id;
       else sort_ = id;
       Order();
@@ -396,7 +399,7 @@ class SearchPage : public views::View, public views::TextfieldController, public
       }
     }
     if (std::ranges::any_of(visible_hits_, [&](size_t id) { return removed_.contains(id); })) {
-      Order(true);
+      FilterVisible();
       SyncPreview();
     }
   }
@@ -656,12 +659,18 @@ class SearchPage : public views::View, public views::TextfieldController, public
     if (it != results_->rows().end()) it->second->RequestFocus();
   }
   std::u16string Group(size_t id) const {
-    if (group_ == 20) return {};
-    if (id < sort_keys_.size()) return group_ == 22 ? sort_keys_[id]->folder : sort_keys_[id]->type;
+    if (display_group_ == 20) return {};
+    if (id < sort_keys_.size()) return display_group_ == 22 ? sort_keys_[id]->folder : sort_keys_[id]->type;
     const auto path = base::FilePath::FromUTF8Unsafe(hits_[id]->path);
-    if (group_ == 22) return path.DirName().AsUTF16Unsafe();
+    if (display_group_ == 22) return path.DirName().AsUTF16Unsafe();
     return hits_[id]->directory ? Text(IDS_CRFILES_FOLDER) :
         base::i18n::ToLower(base::FilePath(path.Extension()).AsUTF16Unsafe());
+  }
+  std::u16string GroupHeading(size_t index) const {
+    if (display_group_ == 20) return {};
+    auto heading = Group(visible_hits_[index]);
+    if (index && heading == Group(visible_hits_[index - 1])) return {};
+    return heading;
   }
   bool Included(size_t id) const {
     return !removed_.contains(id) && (hidden_ || !hits_[id]->hidden);
@@ -683,18 +692,22 @@ class SearchPage : public views::View, public views::TextfieldController, public
       if (Included(visible_hits_[i - 1])) return visible_hits_[i - 1];
     return std::nullopt;
   }
-  void Order(bool rebuild = false) {
+  void FilterVisible() {
+    // Removing entries preserves the current order, even during a live search.
+    // A sort already in flight will also check eligibility before publishing.
+    auto retained = visible_hits_;
+    if (std::erase_if(retained, [&](size_t id) { return !Included(id); }))
+      ApplyOrder(std::move(retained), display_group_);
+  }
+  void Order() {
     const auto ticket = ++sort_ticket_;
-    if (rebuild) {
-      std::vector<size_t> included;
-      included.reserve(hits_.size());
-      for (size_t id = 0; id < hits_.size(); ++id)
-        if (Included(id)) included.push_back(id);
-      // Invalidate removed/hidden rows immediately, even if a sort is pending.
-      if (hits_.size() >= 512) ApplyOrder(std::move(included));
-      else { SortVisible(ticket, std::move(included)); return; }
-    }
-    SortVisible(ticket, visible_hits_);
+    // A second sort can supersede a pending reveal of hidden results. Always
+    // take the full eligible set, including hits not yet on screen.
+    std::vector<size_t> included;
+    included.reserve(hits_.size());
+    for (size_t id = 0; id < hits_.size(); ++id)
+      if (Included(id)) included.push_back(id);
+    SortVisible(ticket, std::move(included));
   }
   void SortVisible(uint64_t ticket, std::vector<size_t> ids) {
     std::vector<std::unique_ptr<SearchOrderKey>> added;
@@ -713,39 +726,75 @@ class SearchPage : public views::View, public views::TextfieldController, public
   void Sorted(uint64_t ticket, SearchOrder result) {
     if (ticket != sort_ticket_) return;
     sort_keys_ = std::move(result.first);
+    std::erase_if(result.second, [&](size_t id) { return !Included(id); });
     // Batches arriving during an explicit sort remain visible until the final order.
     for (size_t id = sort_keys_.size(); id < hits_.size(); ++id)
       if (Included(id)) result.second.push_back(id);
-    ApplyOrder(std::move(result.second));
+    ApplyOrder(std::move(result.second), group_);
   }
-  void ApplyOrder(std::vector<size_t> ordered) {
+  void ApplyOrder(std::vector<size_t> ordered, int grouping) {
+    if (ordered == visible_hits_ && grouping == display_group_) return;
     const int height = results_->row_height();
     const float offset = std::max(0.f, pending_y_.value_or(scroll_->CurrentOffset().y()));
     const auto first_id = ReadingAnchor(offset, height);
     const float within_row = offset - static_cast<int>(offset / height) * height;
+    const size_t missing = ordered.size();
+    std::vector<size_t> positions(hits_.size(), missing);
+    for (size_t i = 0; i < ordered.size(); ++i) positions[ordered[i]] = i;
+    const auto remap = [&](std::optional<size_t> index) -> std::optional<size_t> {
+      if (!index || *index >= visible_hits_.size()) return std::nullopt;
+      const size_t next = positions[visible_hits_[*index]];
+      if (next == missing) return std::nullopt;
+      return next;
+    };
+    cursor_ = remap(cursor_);
+    anchor_ = remap(anchor_);
+    if (!anchor_) anchor_ = cursor_;
     auto* focus = GetFocusManager() ? GetFocusManager()->GetFocusedView() : nullptr;
     const bool focused = focus && results_->Contains(focus);
-    const auto previous = cursor_ && *cursor_ < visible_hits_.size() ? visible_hits_[*cursor_] : hits_.size();
     CancelRestore();
-    anchor_.reset(); cursor_.reset();
-    visible_hits_ = std::move(ordered);
-    if (focused) {
-      if (visible_hits_.empty()) input_->RequestFocus();
-      else results_->HoldFocus();
+    if (first_id && positions[*first_id] != missing) {
+      const float target = static_cast<float>(positions[*first_id]) * height + within_row;
+      if (target != scroll_->CurrentOffset().y()) pending_y_ = target;
     }
-    results_->Clear();
-    RenderResults();
-    if (!visible_hits_.empty()) {
-      const auto it = std::ranges::find(visible_hits_, previous);
-      if (it != visible_hits_.end()) cursor_ = static_cast<size_t>(it - visible_hits_.begin());
-      anchor_ = cursor_;
-      restore_focus_ = focused;
-      if (first_id) {
-        const auto first = std::ranges::find(visible_hits_, *first_id);
-        if (first != visible_hits_.end())
-          pending_y_ = static_cast<float>(first - visible_hits_.begin()) * height + within_row;
+
+    // Keep views, match highlighting and button focus attached to the hit.
+    // Only a changed group heading alters an existing row's contents.
+    auto old_order = std::exchange(visible_hits_, std::move(ordered));
+    display_group_ = grouping;
+    auto& rows = results_->rows();
+    std::map<size_t, raw_ptr<SearchResultRow>> previous;
+    previous.swap(rows);
+    for (auto& [old_index, handle] : previous) {
+      auto* row = handle.get();
+      const size_t index = positions[old_order[old_index]];
+      if (index == missing || row->group() != GroupHeading(index)) {
+        if (focus && row->Contains(focus)) {
+          focus = nullptr;
+          if (visible_hits_.empty()) input_->RequestFocus();
+          else results_->HoldFocus();
+        }
+        handle = nullptr;
+        results_->RemoveChildViewT(row);
+        continue;
       }
-      if (pending_y_ || focused) scroll_->InvalidateLayout();
+      row->SetResultPosition(index, visible_hits_.size());
+      row->Select(selected_.contains(visible_hits_[index]));
+      rows.emplace(index, row);
+      if (old_index != index) {
+        row->SetBounds(0, static_cast<int>(index) * height, results_->width(), height);
+        row_order_dirty_ = true;
+      }
+    }
+    if (focused && visible_hits_.empty() && results_->HasFocus()) input_->RequestFocus();
+    restore_focus_ = focused && results_->HasFocus();
+    RenderResults();
+    if (pending_y_) scroll_->InvalidateLayout();
+    // Materialize the target viewport before the next paint. Waiting for the
+    // normal scroll throttle here would leave a blank frame after a large sort.
+    if (IsDrawn() && !visible_hits_.empty()) {
+      rows_timer_.Stop();
+      UpdateVisibleRows();
     }
     PaintStatus();
   }
@@ -900,6 +949,8 @@ class SearchPage : public views::View, public views::TextfieldController, public
     results_->Clear();
     selected_.clear(); removed_.clear(); deleted_paths_.clear(); cursor_.reset(); anchor_.reset();
     ++sort_ticket_; sort_keys_.clear();
+    display_group_ = group_;
+    row_order_dirty_ = false;
     hits_.clear(); visible_hits_.clear(); query_.clear();
     indexed_ = unreadable_ = scanned_ = skipped_ = 0;
     index_counts_ = {};
@@ -1018,7 +1069,8 @@ class SearchPage : public views::View, public views::TextfieldController, public
     conditions_changed_.Run();
     if (!job_ && !normal_complete_ && HasSearchString()) { RunSearch(); return; }
     std::erase_if(selected_, [&](size_t i) { return !hidden_ && hits_[i]->hidden; });
-    Order(true);
+    if (hidden_) Order();
+    else FilterVisible();
     SyncPreview();
     if (hidden_ && normal_complete_ && !hidden_started_ && !job_ && hits_.size() < 10000) {
       StartPass(true); return;
@@ -1119,9 +1171,13 @@ class SearchPage : public views::View, public views::TextfieldController, public
   }
   void UpdateVisibleRows() {
     if (!IsDrawn() || !results_->width()) return;
-    const auto viewport = scroll_->GetVisibleRect();
+    auto viewport = scroll_->GetVisibleRect();
     if (viewport.IsEmpty()) return;
     const int row_height = results_->row_height();
+    if (pending_y_) {
+      const int limit = std::max(0, static_cast<int>(visible_hits_.size()) * row_height - viewport.height());
+      viewport.set_y(std::clamp(static_cast<int>(*pending_y_), 0, limit));
+    }
     const size_t first = static_cast<size_t>(std::max(0, viewport.y() / row_height - 3));
     const size_t last = std::min(visible_hits_.size(), static_cast<size_t>(std::max(0, viewport.bottom() / row_height + 4)));
     auto* focused = GetFocusManager() ? GetFocusManager()->GetFocusedView() : nullptr;
@@ -1133,7 +1189,10 @@ class SearchPage : public views::View, public views::TextfieldController, public
         auto* obsolete = it->second.get();
         if (focused && obsolete->Contains(focused)) { focused = nullptr; input_->RequestFocus(); }
         it = materialized.erase(it); results_->RemoveChildViewT(obsolete);
-      } else ++it;
+      } else {
+        it->second->SetResultPosition(it->first, visible_hits_.size());
+        ++it;
+      }
     }
     std::optional<libcr::TabSearchPattern> pattern;
     bool added = false;
@@ -1142,24 +1201,23 @@ class SearchPage : public views::View, public views::TextfieldController, public
       if (!pattern && !query_.empty()) pattern.emplace(base::UTF8ToUTF16(query_));
       const auto& hit = hits_[visible_hits_[i]];
       const auto path = base::FilePath::FromUTF8Unsafe(hit->path);
-      const auto group = group_ != 20 && (!i || Group(visible_hits_[i - 1]) != Group(visible_hits_[i])) ?
-          Group(visible_hits_[i]) : std::u16string();
+      const auto group = GroupHeading(i);
       auto* result = results_->AddChildView(std::make_unique<SearchResultRow>(
           *hit, scope_.multiple ? base::FilePath() : root_, group, display_content_, pattern ? &*pattern : nullptr,
           base::BindRepeating(&SearchPage::Activate, weak_.GetWeakPtr(), visible_hits_[i]),
           base::BindRepeating(reveal_, path),
-          base::BindRepeating(&SearchPage::TogglePreview, weak_.GetWeakPtr(), i),
-          base::BindRepeating(&SearchPage::SelectRow, weak_.GetWeakPtr(), i),
+          base::BindRepeating(&SearchPage::TogglePreview, weak_.GetWeakPtr()),
+          base::BindRepeating(&SearchPage::SelectRow, weak_.GetWeakPtr()),
           ResultKeyHandler()));
       result->set_context_menu_controller(this);
       result->set_drag_controller(this);
       result->Select(selected_.contains(visible_hits_[i]));
-      result->GetViewAccessibility().SetPosInSet(static_cast<int>(i + 1));
-      result->GetViewAccessibility().SetSetSize(static_cast<int>(visible_hits_.size()));
+      result->SetResultPosition(i, visible_hits_.size());
       materialized.emplace(i, result); added = true;
       result->SetBounds(0, static_cast<int>(i) * row_height, results_->width(), row_height);
     }
-    if (added) {
+    if (added || row_order_dirty_) {
+      row_order_dirty_ = false;
       size_t order = 0;
       for (const auto& [index, row] : materialized) results_->ReorderChildView(row.get(), order++);
       results_->InvalidateLayout();
@@ -1194,7 +1252,8 @@ class SearchPage : public views::View, public views::TextfieldController, public
   std::optional<float> pending_y_;
   uint64_t restore_ticket_ = 0;
   bool restore_focus_ = false;
-  int sort_ = 10, group_ = 20;
+  int sort_ = 10, group_ = 20, display_group_ = 20;
+  bool row_order_dirty_ = false;
   SearchCounts index_counts_, index_base_;
   bool refresh_index_ = false, index_fallback_ = false;
   uint64_t indexed_ = 0, indexed_base_ = 0, unreadable_ = 0, unreadable_base_ = 0;

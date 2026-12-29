@@ -23,5 +23,12 @@ ui::ImageModel FilesIconImage(const gfx::VectorIcon& icon, ui::ColorId ink, int 
 void SetFilesButtonIcon(views::ImageButton* button, const gfx::VectorIcon& icon,
                         int edge = 20, ui::ColorId ink = ui::kColorIcon);
 ui::ImageModel FileTypeImage(std::string_view asset, int edge, const gfx::ImageSkia& classic = {});
+// Decorate only the displayed copy. Keep the decoded page reusable for hover,
+// drag images, and other themes and display scales.
+// Reserve room before resizing so the page only passes through one filter.
+inline constexpr int DocumentThumbnailPageEdge(int edge) {
+  return edge < 48 ? edge : edge - (edge >= 96 ? 6 : 4);
+}
+ui::ImageModel DocumentThumbnailImage(const gfx::ImageSkia& page, std::string_view asset, int edge);
 }  // namespace crfiles
 #endif

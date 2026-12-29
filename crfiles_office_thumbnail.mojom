@@ -1,4 +1,5 @@
 module crfiles.mojom;
+import "crOffice/preview/preview_types.mojom";
 import "mojo/public/mojom/base/file.mojom";
 import "mojo/public/mojom/base/shared_memory.mojom";
 
@@ -9,11 +10,9 @@ struct OfficeBitmap {
   mojo_base.mojom.ReadOnlySharedMemoryRegion pixels;
 };
 
-enum DocumentKind { kOoxml, kMarkdown };
-
-enum PreviewStatus { kUnavailable, kRetry, kPartial, kEmbedded, kRendered };
-
 interface OfficePreview {
-  Render(mojo_base.mojom.ReadOnlyFile file, DocumentKind kind, uint32 edge,
-         handle<message_pipe> cancellation) => (PreviewStatus status, OfficeBitmap? bitmap);
+  Render(mojo_base.mojom.ReadOnlyFile file, croffice.mojom.PreviewFormat format,
+         uint32 edge, handle<message_pipe> cancellation)
+      => (croffice.mojom.PreviewQuality quality,
+          croffice.mojom.PreviewFailure failure, OfficeBitmap? bitmap);
 };

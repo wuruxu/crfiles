@@ -437,7 +437,10 @@ mojom("crfiles_network_mojom") {
 
 mojom("crfiles_office_thumbnail_mojom") {
   sources = [ "crfiles_office_thumbnail.mojom" ]
-  public_deps = [ "//mojo/public/mojom/base" ]
+  public_deps = [
+    "//crOffice:office_preview_mojom",
+    "//mojo/public/mojom/base",
+  ]
 }
 
 mojom("crfiles_search_mojom") {

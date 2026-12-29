@@ -6239,8 +6239,9 @@ class FilesView : public views::View, public views::TextfieldController, public 
     hover_scheduler_.Start(false);
     hover_decode_running_ = true;
     const auto canceled = hover_cancel_;
+    const int edge = IsDocumentThumbnailPath(hover_path_) ? croffice::preview::kMaxEdge : 720;
     base::ThreadPool::PostTaskAndReplyWithResult(FROM_HERE, {base::MayBlock(), base::WithBaseSyncPrimitives(), base::TaskPriority::USER_VISIBLE},
-        base::BindOnce(&LoadCachedThumbnail, hover_path_, 720, canceled, nullptr),
+        base::BindOnce(&LoadCachedThumbnail, hover_path_, edge, canceled, nullptr),
         base::BindOnce(&FilesView::HoverImageLoaded, weak_.GetWeakPtr(), canceled));
   }
   void HoverImageLoaded(CancelFlag canceled, gfx::ImageSkia image) {
@@ -10165,6 +10166,20 @@ class FilesView : public views::View, public views::TextfieldController, public 
 #endif
     const bool allow_thumbnail = !IsTextThumbnailPath(entry.path) || (options.icons && edge > 48);
     auto& visual = Current().visuals[entry.path];
+    auto thumbnail_model = [&] {
+      const bool decorate = edge >= 48 && (IsDocumentThumbnailPath(entry.path) ||
+          entry.path.MatchesExtension(FILE_PATH_LITERAL(".pdf")));
+      if (!visual.thumbnail_display_only &&
+          (visual.thumbnail_display.isNull() || visual.thumbnail_display_edge != edge)) {
+        const int content_edge = decorate ? DocumentThumbnailPageEdge(edge) : edge;
+        visual.thumbnail_display = ThumbnailImage(visual.thumbnail, content_edge);
+        visual.thumbnail_display_edge = edge;
+      }
+      if (!decorate) return ui::ImageModel::FromImageSkia(visual.thumbnail_display);
+      const auto asset = croffice::preview::IsMarkdownPath(entry.path) ? "text-markdown" :
+          BundledFileIconAsset(entry.path, entry.mime, false);
+      return DocumentThumbnailImage(visual.thumbnail_display, asset, edge);
+    };
     if (visual.thumbnail_display_only && (visual.thumbnail_display_edge != edge || !allow_thumbnail ||
         !visual.thumbnail_display.HasRepresentation(display_scale))) {
       visual.thumbnail_display = {}; visual.thumbnail_display_only = false;
@@ -10176,23 +10191,15 @@ class FilesView : public views::View, public views::TextfieldController, public 
           cached.thumbnail.HasRepresentation(display_scale)) {
         visual.thumbnail_display = cached.thumbnail; visual.thumbnail_display_edge = edge;
         visual.thumbnail_display_only = true; visual.thumbnail_attempted = true;
-        return ui::ImageModel::FromImageSkia(visual.thumbnail_display);
+        return thumbnail_model();
       }
-      if (visual.thumbnail_display_only) return ui::ImageModel::FromImageSkia(visual.thumbnail_display);
+      if (visual.thumbnail_display_only) return thumbnail_model();
       if (!entry.directory) {
         visual.thumbnail = FindMemoryThumbnail(entry.path, entry.size, entry.modified, kFileIconSizes.back());
         if (!visual.thumbnail.isNull()) visual.thumbnail_attempted = true;
       }
     }
-    if (allow_thumbnail && !visual.thumbnail.isNull()) {
-      // ImageSkia retains generated representations for each device scale.
-      // Keep only the current display size, bounded by materialized rows.
-      if (visual.thumbnail_display.isNull() || visual.thumbnail_display_edge != edge) {
-        visual.thumbnail_display = ThumbnailImage(visual.thumbnail, edge);
-        visual.thumbnail_display_edge = edge;
-      }
-      return ui::ImageModel::FromImageSkia(visual.thumbnail_display);
-    }
+    if (allow_thumbnail && !visual.thumbnail.isNull()) return thumbnail_model();
     if (!Current().visuals[entry.path].images[options.icon_index].isNull())
       return Current().visuals[entry.path].images[options.icon_index].Model();
     if (auto cached = FindCachedFileIcon(entry.path, entry.mime, entry.directory, edge); cached && !cached->isNull())

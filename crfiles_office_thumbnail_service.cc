@@ -26,32 +26,24 @@ mojom::OfficeBitmapPtr Share(const SkBitmap& bitmap, int edge) {
 // cooperative cancellation fails or the hard deadline expires.
 class OfficePreviewService final : public mojom::OfficePreview {
  public:
-  void Render(base::File file, mojom::DocumentKind kind, uint32_t edge,
+  void Render(base::File file, croffice::preview::Format format, uint32_t edge,
               mojo::ScopedMessagePipeHandle cancellation, RenderCallback callback) override {
-    if (!file.IsValid() || !edge || edge>croffice::preview::kMaxEdge) {
-      std::move(callback).Run(mojom::PreviewStatus::kUnavailable,nullptr);
-      return;
-    }
-    const int size = static_cast<int>(edge);
-    using croffice::preview::Format;
-    const auto format = kind==mojom::DocumentKind::kMarkdown ? Format::kMarkdown : Format::kOoxml;
-    using croffice::preview::Mode;
-    const auto mode = size<=croffice::preview::kThumbnailEdge ? Mode::kPreferEmbedded : Mode::kPreferFirstPage;
-    auto cancelled=[&] { return !cancellation.is_valid() || cancellation->QuerySignalsState().peer_closed(); };
-    auto result = croffice::preview::RenderPreview(file,format,{size,size},mode,cancelled);
+    using croffice::preview::Failure;
     using croffice::preview::Quality;
-    using mojom::PreviewStatus;
-    if (result.bitmap.drawsNothing() || cancelled()) {
-      using croffice::preview::Failure;
-      const bool retry=result.failure==Failure::kTimeout || result.failure==Failure::kCancelled;
-      std::move(callback).Run(retry ? PreviewStatus::kRetry : PreviewStatus::kUnavailable,nullptr);
-      return;
-    }
-    auto shared = Share(result.bitmap,size);
-    auto status = !shared ? PreviewStatus::kRetry :
-        result.quality==Quality::kRendered ? PreviewStatus::kRendered :
-        result.quality==Quality::kEmbedded ? PreviewStatus::kEmbedded : PreviewStatus::kPartial;
-    std::move(callback).Run(status,std::move(shared));
+    if (format==croffice::preview::Format::kBoard)
+      return std::move(callback).Run(Quality::kUnavailable,Failure::kUnsupported,nullptr);
+    if (!edge || edge>croffice::preview::kMaxEdge)
+      return std::move(callback).Run(Quality::kUnavailable,Failure::kResourceLimit,nullptr);
+    auto cancelled=[&] { return !cancellation.is_valid() || cancellation->QuerySignalsState().peer_closed(); };
+    auto result=croffice::preview::RenderPreview(file,format,croffice::preview::ThumbnailRequest(edge),cancelled);
+    if (cancelled())
+      return std::move(callback).Run(Quality::kUnavailable,Failure::kCancelled,nullptr);
+    if (result.bitmap.drawsNothing())
+      return std::move(callback).Run(Quality::kUnavailable,result.failure,nullptr);
+    auto shared=Share(result.bitmap,edge);
+    if (!shared)
+      return std::move(callback).Run(Quality::kUnavailable,Failure::kTransient,nullptr);
+    std::move(callback).Run(result.quality,result.failure,std::move(shared));
   }
 };
 }  // namespace

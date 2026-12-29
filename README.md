@@ -914,15 +914,19 @@ replace a newer preview.
 DOCX, XLSX and PPTX thumbnails use the stored Office poster when available.
 A separate process renders the first page, the active visible worksheet or the
 first slide when the poster is missing or a larger hover preview is requested.
-The renderer takes a read-only file handle and returns pixels and a quality
-status. An incomplete page falls back to the poster when available. Only a
+The renderer takes a read-only file handle and reports image quality separately
+from the failure reason. Incomplete pages fall back to a poster when available.
+Partial pages and transient fallback images never enter the disk cache. Only a
 successful full preview can replace an existing row thumbnail in memory or
-on disk. Each Office format has an independent cache version. Spreadsheet
-cache keys also include the locale. Transient helper failures get up to two
-retries while the row remains in range. The document
-limit for layout is 64 MiB. Larger files can still display an embedded poster.
-On Linux, Windows and macOS the crFiles helper runs the shared
-`//crOffice:office_preview` renderer with `--office-preview-service`.
+on disk. crFiles and crOffice use a shared OOXML renderer version in their
+separate caches. Spreadsheet cache keys also include the locale. Transient
+helper failures get up to two retries while the row remains in range.
+Layout accepts files up to 512 MiB with separate limits for decompressed
+parts and decoded pixels. Larger files can still display an embedded poster.
+On Linux, Windows and macOS the crFiles helper runs `//crOffice:office_preview`
+with `--office-preview-service`. Its `//crOffice:office_render_core` backend
+also renders the crOffice recent documents page. For DOCX it can render
+header and footer images, including VML picture watermarks on blank pages.
 It approximates layout and uses stored spreadsheet values. The Linux shared
 build includes the renderer in `libcr.so`. No crOffice installation or editor
 resources are required.
@@ -930,8 +934,9 @@ Files that cannot be previewed keep their normal icon. Opening a document still
 uses its associated application.
 
 Markdown files (`.md`, `.markdown`, `.mdown`, `.mkd`) use the same helper and
-renderer in List and Icon modes. The preview reads up to 12 KiB and 64 lines
-of UTF-8 or BOM-marked UTF-16. It draws headings, emphasis, links, lists,
+renderer as the crOffice recent documents page. The preview normally reads
+up to 12 KiB and 64 lines of UTF-8 or BOM-marked UTF-16. Embedded drawing
+markers can extend the prefix to 256 KiB. It draws headings, emphasis, links, lists,
 tasks, quotes, tables and fenced code with basic highlighting. It skips
 closed YAML front matter when body text follows, joins soft-wrapped paragraphs
 and preserves nested list indentation. Image references

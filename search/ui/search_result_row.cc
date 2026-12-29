@@ -42,9 +42,9 @@ std::u16string SingleLine(const std::string& text) {
 int SearchResultRow::Height(bool content) { return LineHeight() * (content ? 4 : 2) + 22; }
 SearchResultRow::SearchResultRow(const mojom::SearchHit& hit, const base::FilePath& root,
     const std::u16string& group, bool content, libcr::TabSearchPattern* pattern,
-    base::RepeatingClosure open, base::RepeatingClosure reveal, base::RepeatingClosure preview,
-    base::RepeatingCallback<void(int)> select, base::RepeatingCallback<bool(const ui::KeyEvent&)> key)
-    : views::Button(std::move(open)), directory_(hit.directory), select_(std::move(select)), key_(std::move(key)) {
+    base::RepeatingClosure open, base::RepeatingClosure reveal, base::RepeatingCallback<void(size_t)> preview,
+    base::RepeatingCallback<void(size_t, int)> select, base::RepeatingCallback<bool(const ui::KeyEvent&)> key)
+    : views::Button(std::move(open)), directory_(hit.directory), group_(group), select_(std::move(select)), key_(std::move(key)) {
   SetFocusBehavior(FocusBehavior::ALWAYS);
   SetRequestFocusOnPress(true);
   views::InstallRoundRectHighlightPathGenerator(this, gfx::Insets(), 8);
@@ -108,7 +108,13 @@ SearchResultRow::SearchResultRow(const mojom::SearchHit& hit, const base::FilePa
   if (content && hit.occurrences) {
     auto count = base::FormatNumber(std::min<uint32_t>(64, hit.occurrences));
     if (hit.occurrences > 64 || hit.partial) count += u"+";
-    preview_ = AddChildView(std::make_unique<views::LabelButton>(std::move(preview), count));
+    // A row can move while a background sort completes. Resolve its position
+    // at click time, just like selection, rather than capturing the old index.
+    auto action_at_row = base::BindRepeating([](SearchResultRow* row,
+        const base::RepeatingCallback<void(size_t)>& callback) {
+      callback.Run(row->index_);
+    }, base::Unretained(this), std::move(preview));
+    preview_ = AddChildView(std::make_unique<views::LabelButton>(std::move(action_at_row), count));
     preview_->SetImageModel(STATE_NORMAL, FilesIconImage(vector_icons::kSearchIcon, ui::kColorSysOnSurface, 16));
     const auto action = l10n_util::GetStringUTF16(IDS_CRFILES_SEARCH_OCCURRENCES) + u" " + count;
     preview_->SetAccessibleName(action);
@@ -174,6 +180,14 @@ void SearchResultRow::Layout(PassKey) {
   location_->SetBounds(text_x, y, available, line);
   LayoutSuperclass<views::Button>(this);
 }
+void SearchResultRow::SetResultPosition(size_t index, size_t total) {
+  if (!total_ || index_ != index)
+    GetViewAccessibility().SetPosInSet(static_cast<int>(index + 1));
+  if (total_ != total)
+    GetViewAccessibility().SetSetSize(static_cast<int>(total));
+  index_ = index;
+  total_ = total;
+}
 void SearchResultRow::Select(bool selected) {
   if (selected_ == selected) return;
   selected_ = selected;
@@ -217,7 +231,7 @@ bool SearchResultRow::OnKeyPressed(const ui::KeyEvent& event) {
 }
 void SearchResultRow::NotifyClick(const ui::Event& event) {
   if (event.IsMouseEvent()) {
-    select_.Run(event.flags());
+    select_.Run(index_, event.flags());
     if (event.AsMouseEvent()->GetClickCount() != 2 &&
         (!directory_ || !GetFileViewPreferences().single_click_folders ||
          !event.AsMouseEvent()->IsOnlyLeftMouseButton() || event.AsMouseEvent()->GetClickCount() != 1 ||

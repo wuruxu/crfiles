@@ -154,12 +154,14 @@ gfx::ImageSkia LoadThumbnailImpl(const base::FilePath& path, int maximum_edge,
     const std::shared_ptr<std::atomic_bool>& canceled, bool decode, bool* retry_document = nullptr) {
   if (retry_document) *retry_document = false;
   auto stopped = [&] { return canceled && canceled->load(std::memory_order_relaxed); };
-  if (stopped() || maximum_edge <= 0 || maximum_edge > 720) return {};
+  if (stopped() || maximum_edge <= 0) return {};
+  const bool document = IsDocumentThumbnailPath(path);
+  if (maximum_edge > (document ? croffice::preview::kMaxEdge : 720)) return {};
   auto epoch = ObserveFileCachePath(path, false);
   const auto revision = epoch->revision.load();
   base::File::Info before;
   if (!base::GetFileInfo(path, &before) || before.is_directory || stopped()) return {};
-  if (IsDocumentThumbnailPath(path) && before.size <= 0) return {};
+  if (document && before.size <= 0) return {};
   const ThumbnailKey key{path, before.size, before.last_modified, before.creation_time, maximum_edge};
   auto& cache = Thumbnails();
   {
@@ -181,12 +183,16 @@ gfx::ImageSkia LoadThumbnailImpl(const base::FilePath& path, int maximum_edge,
   auto image = memory_only ? gfx::ImageSkia() : ReadDiskThumbnail(path, before, maximum_edge, canceled);
   const bool disk_hit = !image.isNull();
   bool upgrade = false;
+  bool persist = !memory_only;
+  bool transient = false;
   if (!disk_hit) {
     if (!decode || stopped()) return {};
-    if (IsDocumentThumbnailPath(path)) {
+    if (document) {
       auto result = LoadDocumentThumbnail(path, maximum_edge, canceled);
-      if (retry_document) *retry_document = result.retry;
-      upgrade = result.upgrade;
+      transient = croffice::preview::IsTransient(result.failure);
+      if (retry_document) *retry_document = transient && result.image.isNull() && !stopped();
+      upgrade = croffice::preview::CanUpgrade(result.quality,result.failure);
+      persist = persist && croffice::preview::CanPersist(result.quality,result.failure);
       image = std::move(result.image);
     } else {
       image = LoadImagePreviewCancelable(path, maximum_edge, canceled);
@@ -197,7 +203,7 @@ gfx::ImageSkia LoadThumbnailImpl(const base::FilePath& path, int maximum_edge,
   if (!base::GetFileInfo(path, &after) || after.is_directory || before.size != after.size ||
       before.last_modified != after.last_modified || before.creation_time != after.creation_time) return {};
   if (!epoch->Matches(revision) || stopped()) return {};
-  if (!disk_hit && !memory_only) WriteDiskThumbnail(path, after, maximum_edge, image, canceled);
+  if (!disk_hit && persist) WriteDiskThumbnail(path, after, maximum_edge, image, canceled);
   // Reuse the rendered hover page for the row, including when the initial
   // icon job was canceled. Keep only a small, independent bitmap in the row.
   gfx::ImageSkia row;
@@ -213,7 +219,7 @@ gfx::ImageSkia LoadThumbnailImpl(const base::FilePath& path, int maximum_edge,
       bitmap.setImmutable();
       row = gfx::ImageSkia::CreateFrom1xBitmap(bitmap);
       row.MakeThreadSafe();
-      if (!memory_only) WriteDiskThumbnail(path,after,edge,row,canceled,true);
+      if (persist) WriteDiskThumbnail(path,after,edge,row,canceled,true);
     }
   }
   base::AutoLock guard(cache.lock);
@@ -222,14 +228,14 @@ gfx::ImageSkia LoadThumbnailImpl(const base::FilePath& path, int maximum_edge,
     auto row_key = key;
     std::get<4>(row_key) = edge;
     StoreThumbnail(cache,row_key,row,epoch,revision);
-  } else if (maximum_edge == edge && IsDocumentThumbnailPath(path)) {
+  } else if (maximum_edge == edge && document) {
     // A slower disk probe or an icon already queued before the hover may
     // finish last. Keep the newer rendered row for this file version.
     auto existing = cache.index.find(key);
     if (existing != cache.index.end() && existing->second->epoch->Matches(existing->second->revision))
       return existing->second->image;
   }
-  StoreThumbnail(cache,key,image,std::move(epoch),revision);
+  if (!transient) StoreThumbnail(cache,key,image,std::move(epoch),revision);
   return image;
 }
 }

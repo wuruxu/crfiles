@@ -17,12 +17,14 @@ class SearchResultRow final : public views::Button {
  public:
   SearchResultRow(const mojom::SearchHit& hit, const base::FilePath& root,
                   const std::u16string& group, bool content, libcr::TabSearchPattern* pattern,
-                  base::RepeatingClosure open, base::RepeatingClosure reveal, base::RepeatingClosure preview,
-                  base::RepeatingCallback<void(int)> select,
+                  base::RepeatingClosure open, base::RepeatingClosure reveal, base::RepeatingCallback<void(size_t)> preview,
+                  base::RepeatingCallback<void(size_t, int)> select,
                   base::RepeatingCallback<bool(const ui::KeyEvent&)> key);
   ~SearchResultRow() override;
   static int Height(bool content);
   void Select(bool selected);
+  void SetResultPosition(size_t index, size_t total);
+  const std::u16string& group() const { return group_; }
 
  private:
   void Layout(PassKey) override;
@@ -33,9 +35,12 @@ class SearchResultRow final : public views::Button {
   void NotifyClick(const ui::Event& event) override;
   void PaintState();
   const bool directory_;
+  const std::u16string group_;
+  size_t index_ = 0;
+  size_t total_ = 0;
   bool selected_ = false;
   bool keyboard_focus_ = true;
-  base::RepeatingCallback<void(int)> select_;
+  base::RepeatingCallback<void(size_t, int)> select_;
   base::RepeatingCallback<bool(const ui::KeyEvent&)> key_;
   raw_ptr<views::ImageView> image_ = nullptr;
   raw_ptr<libcr::TabSearchMatchLabel> name_ = nullptr, summary_ = nullptr, extra_ = nullptr, location_ = nullptr;
