@@ -501,7 +501,11 @@
   <translation id="1993777348306088825">다채로운 색상</translation>
   <translation id="4663683976202513115">클래식</translation>
 <translation id="624949103576924766">서버 검색 중…</translation>
-<translation id="512104266106274293">서버를 찾을 수 없습니다. webdavs://, sftp:// 또는 smb:// 주소를 입력하세요.</translation>
+  <translation id="9079631388041133331">네트워크 서버를 찾을 수 없음</translation>
+  <translation id="5890268873200313312">서버 주소</translation>
+  <translation id="856003953468519017">올바른 서버 주소를 입력하세요.</translation>
+  <translation id="8893636436636175237">SMB가 꺼져 있습니다. 설정에서 SMB를 켜고 crFiles를 다시 시작하세요.</translation>
+  <translation id="2708414247418115943">서버 보기</translation>
 <translation id="2496759811985238160">올바른 webdavs://, sftp:// 또는 smb:// 주소를 입력하세요.</translation>
 <translation id="3923844913201884320">사용자 이름</translation>
 <translation id="2859463511235940901">WebDAV 사용자 이름과 비밀번호를 확인하세요.</translation>

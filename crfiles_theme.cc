@@ -413,6 +413,19 @@ bool TrustSftpHost(const std::string& authority, const std::string& fingerprint)
   hosts->Remove(authority);
   return false;
 }
+std::string LastNetworkScheme() {
+  base::AutoLock lock(SettingsLock());
+  const auto* scheme = Settings().FindString("last_network_scheme");
+  return scheme ? *scheme : std::string();
+}
+void RememberNetworkScheme(const std::string& scheme) {
+  if (scheme != "webdavs://" && scheme != "sftp://" && scheme != "smb://") return;
+  base::AutoLock lock(SettingsLock());
+  const auto* previous = Settings().FindString("last_network_scheme");
+  if (previous && *previous == scheme) return;
+  Settings().Set("last_network_scheme", scheme);
+  QueuePreferences();
+}
 bool GetSmbEnabledPreference() {
   base::AutoLock lock(SettingsLock());
   return Settings().FindBool("smb_enabled").value_or(false);

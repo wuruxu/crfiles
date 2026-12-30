@@ -73,10 +73,11 @@ std::string CacheKey(const base::FilePath& path, const base::File::Info& info, i
   key.WriteInt64(info.creation_time.ToDeltaSinceWindowsEpoch().InMicroseconds());
   key.WriteInt(edge); key.WriteInt(static_cast<int>(kN32_SkColorType));
   if (path.MatchesFinalExtension(FILE_PATH_LITERAL(".svg"))) key.WriteString("svg-v3");
-  const bool sheet=path.MatchesExtension(FILE_PATH_LITERAL(".xlsx"));
-  if (croffice::preview::IsOoxmlPath(path))
-    key.WriteString(croffice::preview::kOoxmlRenderVersion);
-  if (sheet) key.WriteString(base::i18n::GetConfiguredLocale());
+  if (croffice::preview::IsOoxmlPath(path)) {
+    key.WriteString(croffice::preview::OoxmlRenderVersion(path));
+    if (path.MatchesExtension(FILE_PATH_LITERAL(".xlsx")))
+      key.WriteString(base::i18n::GetConfiguredLocale());
+  }
   return base::HexEncode(crypto::hash::Sha256(key.AsBytes())) + ".thumb";
 }
 scoped_refptr<base::SequencedTaskRunner> DiskWriter();

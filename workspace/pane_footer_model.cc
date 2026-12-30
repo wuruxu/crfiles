@@ -13,7 +13,9 @@ PaneFooterModel::Items PaneFooterModel::Actions() const {
       items[kNewFolder] = items[kMore] = page == Page::kFolder;
       break;
     case Page::kDiscovery:
-      items[kAdd] = items[kRefresh] = items[kRecent] = true;
+      items[kAdd] = !quick_connect;
+      items[kRefresh] = true;
+      items[kRecent] = has_recent;
       items[kScanning] = scanning;
       break;
     case Page::kRemote:

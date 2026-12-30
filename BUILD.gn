@@ -199,6 +199,8 @@ crfiles_sources = [
   "network/device_catalog.cc",
   "network/device_catalog.h",
   "network/device_groups.inc",
+  "network/quick_connect_view.cc",
+  "network/quick_connect_view.h",
   "network/remote_credential_resolver.cc",
   "network/remote_credential_resolver.h",
   "network/remote_connection_bubble.cc",

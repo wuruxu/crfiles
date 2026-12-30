@@ -49,6 +49,7 @@ struct NetworkFooterState {
   bool can_mkdir = true;
   bool can_put = true;
   bool home = false, scanning = false, has_recent = false, recent = false;
+  bool quick_connect = false;
   bool restoring = false;
 };
 class RemoteConnection : private mojom::RemoteTransferProgress {

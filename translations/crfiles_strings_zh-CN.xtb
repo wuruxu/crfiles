@@ -501,7 +501,11 @@
   <translation id="1993777348306088825">多彩</translation>
   <translation id="4663683976202513115">经典</translation>
 <translation id="624949103576924766">正在搜索服务器…</translation>
-<translation id="512104266106274293">未找到服务器。请输入 webdavs://、sftp:// 或 smb:// 地址。</translation>
+  <translation id="9079631388041133331">未发现网络服务器</translation>
+  <translation id="5890268873200313312">服务器地址</translation>
+  <translation id="856003953468519017">请输入有效的服务器地址。</translation>
+  <translation id="8893636436636175237">SMB 已停用。请在设置中启用并重启 crFiles。</translation>
+  <translation id="2708414247418115943">查看服务器</translation>
 <translation id="2496759811985238160">请输入有效的 webdavs://、sftp:// 或 smb:// 地址。</translation>
 <translation id="3923844913201884320">用户名</translation>
 <translation id="2859463511235940901">请检查 WebDAV 用户名和密码。</translation>

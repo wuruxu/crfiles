@@ -10676,7 +10676,9 @@ class FilesView : public views::View, public views::TextfieldController, public 
         .page = state.home ? Page::kDiscovery : state.show_actions ? Page::kRemote : Page::kMessage,
         .can_share = state.show_actions && IsSmbServer(network_url),
         .scanning = animate,
-        .cancel = (state.show_actions || state.restoring) && state.busy};
+        .cancel = (state.show_actions || state.restoring) && state.busy,
+        .quick_connect = state.quick_connect,
+        .has_recent = state.has_recent || state.recent};
     network_new_folder_->SetEnabled(state.connected && !state.busy && state.can_mkdir);
     network_paste_->SetEnabled(state.connected && !state.busy && state.can_put);
     if (actions_changed) footer_->SetBackground(std::make_unique<FooterBackground>(

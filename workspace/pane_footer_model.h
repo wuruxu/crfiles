@@ -21,6 +21,8 @@ struct PaneFooterModel {
   bool can_share = false;
   bool scanning = false;
   bool cancel = false;
+  bool quick_connect = false;
+  bool has_recent = false;
   bool operator==(const PaneFooterModel&) const = default;
   Items Actions() const;
 };

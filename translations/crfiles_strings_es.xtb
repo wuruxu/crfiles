@@ -501,7 +501,11 @@
   <translation id="1993777348306088825">Multicolor</translation>
   <translation id="4663683976202513115">Clásico</translation>
 <translation id="624949103576924766">Buscando servidores…</translation>
-<translation id="512104266106274293">No se encontraron servidores. Introduce una dirección webdavs://, sftp:// o smb://.</translation>
+  <translation id="9079631388041133331">No se han encontrado servidores en la red</translation>
+  <translation id="5890268873200313312">Dirección del servidor</translation>
+  <translation id="856003953468519017">Introduce una dirección de servidor válida.</translation>
+  <translation id="8893636436636175237">SMB está desactivado. Actívalo en Configuración y reinicia crFiles.</translation>
+  <translation id="2708414247418115943">Ver servidores</translation>
 <translation id="2496759811985238160">Introduce una dirección webdavs://, sftp:// o smb:// válida.</translation>
 <translation id="3923844913201884320">Nombre de usuario</translation>
 <translation id="2859463511235940901">Comprueba tu nombre de usuario y contraseña de WebDAV.</translation>

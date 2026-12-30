@@ -1,7 +1,7 @@
 // Copyright 2026 The Chromium Authors
 #include "crFiles/crfiles_icons.h"
 #include "crFiles/crfiles_theme.h"
-#include "crFiles/browser/file_state.h"
+#include "crFiles/network/quick_connect_view.h"
 #include "crFiles/crfiles_network.h"
 #include "crFiles/browser/directory_model.h"
 #include "crFiles/browser/file_navigation.h"
@@ -356,8 +356,19 @@ class NetworkPage : public views::View,
     remote_state_ = AddChildView(std::make_unique<RemoteStateView>(
         base::BindRepeating(&NetworkPage::StateAction, base::Unretained(this))));
     layout->SetFlexForView(remote_state_, 1);
-    state_ = AddChildView(CreateFileState());
-    layout->SetFlexForView(state_, 1);
+    // Very short split panes still need access to the address and actions.
+    quick_scroll_ = AddChildView(std::make_unique<views::ScrollView>(
+        views::ScrollView::ScrollWithLayers::kEnabled));
+    quick_scroll_->SetUseContentsPreferredSize(true);
+    quick_scroll_->SetHorizontalScrollBarMode(views::ScrollView::ScrollBarMode::kDisabled);
+    quick_scroll_->SetBackgroundColor(std::nullopt);
+    quick_scroll_->SetVisible(false);
+    quick_ = quick_scroll_->SetContents(std::make_unique<QuickConnectView>(
+        base::BindRepeating(&NetworkPage::QuickConnect, base::Unretained(this)),
+        base::BindRepeating(&NetworkPage::AddLocation, base::Unretained(this)),
+        base::BindRepeating(&NetworkPage::Refresh, base::Unretained(this)),
+        base::BindRepeating(&NetworkPage::ShowDevices, base::Unretained(this))));
+    layout->SetFlexForView(quick_scroll_, 1);
     status_ = AddChildView(std::make_unique<views::Label>());
     status_->SetHorizontalAlignment(gfx::ALIGN_LEFT); status_->SetMultiLine(true);
     // Preferred-size contents receive bounds through the layered scrolling
@@ -417,7 +428,26 @@ class NetworkPage : public views::View,
         base::BindOnce(&NetworkPage::FolderCreated, weak_.GetWeakPtr()));
   }
   void CancelOperation() { if (busy_) Cancel(); }
-  void AddLocation() { EditLocation({}); }
+  void AddLocation() {
+    EditLocation({}, quick_scroll_->GetVisible() ? quick_->Address() : std::string());
+  }
+  void ShowDevices() {
+    if (busy_ || servers_.empty() || device_mode_) return;
+    RequestFocus();
+    quick_scroll_->SetVisible(false);
+    UpdateStatusPresentation();
+  }
+  void QuickConnect(std::string address) {
+    // As for a device row, leave input dispatch before transferring focus.
+    base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(FROM_HERE,
+        base::BindOnce(&NetworkPage::ShowQuickConnection, weak_.GetWeakPtr(), std::move(address)));
+  }
+  void ShowQuickConnection(const std::string& address) {
+    if (device_mode_ || busy_ || connection_bubble_ || !quick_->IsDrawn()) return;
+    const auto location = ParseRemoteLocation(address);
+    if (!location || !RemoteEnabled(location->server)) return;
+    ShowConnection(quick_->anchor(), base::UTF8ToUTF16(address), *location, {});
+  }
   void ToggleRecent() {
     if (device_mode_ || busy_ || (!recent_ && !HasRecentConnections())) return;
     CloseFileMenu();
@@ -1130,6 +1160,7 @@ class NetworkPage : public views::View,
     if (busy_) return;
     if (device_mode_) { if (connected_) Load({}, {}); else ShowCredentials(); return; }
     Stop(); running_ = false; share_.clear(); path_.clear(); server_address_.clear();
+    discovery_error_ = 0;
     ResetList();
     advertised_.clear(); servers_.clear(); SetStatus(Text(IDS_CRFILES_REMOTE_SEARCHING)); Busy(false);
     RefreshCatalog();
@@ -1220,6 +1251,7 @@ class NetworkPage : public views::View,
     Stop(); running_ = false;
     if (device_mode_) ResetList();
     else {
+      discovery_error_ = reason;
       advertised_.clear();
       RefreshCatalog(true);
     }
@@ -1268,9 +1300,17 @@ class NetworkPage : public views::View,
     auto text = drop_text_.empty() ? status_text_ : drop_text_;
     status_->SetText(text);
     const bool restoring = restore_->state().busy();
-    const bool empty_home = !device_mode_ && servers_.empty() && !text.empty();
+    // An unsolicited discovery result must not destroy a draft, an IME
+    // composition or the credential bubble's anchor.
+    const bool empty_home = !device_mode_ && !recent_ &&
+        (servers_.empty() || (quick_scroll_->GetVisible() && (quick_->Editing() || connection_bubble_)));
     const bool recovery = device_mode_ && !connected_ && !restore_->pending();
-    UpdateFileState(state_, empty_home ? text : std::u16string());
+    quick_scroll_->SetVisible(empty_home);
+    if (empty_home) {
+      const bool failed = discovery_error_ && !busy_ && servers_.empty();
+      quick_->Present(failed ? Text(discovery_error_) : text,
+                      discovery_feedback_.IsRunning(), failed, busy_, servers_.size());
+    }
     if (recovery) {
       // Keep the anchor stable while the form verifies a login.
       auto state = restore_->state();
@@ -1296,7 +1336,7 @@ class NetworkPage : public views::View,
     status_->SetVisible(!empty_home && !recovery && !has_footer && !text.empty());
     if (!has_footer) return;
     const bool blocking = busy_ && !automatic_reload_;
-    const bool summary = (!device_mode_ || connected_) && !blocking && text.empty();
+    const bool summary = !empty_home && (!device_mode_ || connected_) && !blocking && text.empty();
     if (text.empty() && !blocking) {
       if (connected_) {
         text = Visible().empty() ? std::u16string() :
@@ -1321,10 +1361,11 @@ class NetworkPage : public views::View,
         .show_summary = summary, .text = std::move(text), .write_access = WriteAccess(),
         .can_mkdir = !capabilities_ || capabilities_->can_mkdir,
         .can_put = !capabilities_ || capabilities_->can_put,
-        .home = !device_mode_, .scanning = discovery_feedback_.IsRunning() && IsDrawn(),
-        .has_recent = has_recent_, .recent = !device_mode_ && recent_, .restoring = restoring});
+        .home = !device_mode_, .scanning = !empty_home && discovery_feedback_.IsRunning() && IsDrawn(),
+        .has_recent = has_recent_, .recent = !device_mode_ && recent_,
+        .quick_connect = empty_home, .restoring = restoring});
   }
-  void EditLocation(std::string previous) {
+  void EditLocation(std::string previous, std::string initial = {}) {
     if (busy_ || device_mode_) return;
     auto dialog = std::make_unique<views::DialogDelegate>();
     auto saved = SavedNetworkLocations();
@@ -1346,10 +1387,11 @@ class NetworkPage : public views::View,
     auto* protocol = form->AddChildView(std::make_unique<views::Combobox>(
         std::make_unique<ui::SimpleComboboxModel>(std::move(protocols))));
     protocol->SetAccessibleName(Text(IDS_CRFILES_NETWORK_PROTOCOL));
-    protocol->SetSelectedIndex(IsSftpServer(previous) ? 1 :
-        previous.starts_with("smb://") && IsSmbEnabledForSession() ? 2 : 0);
+    const auto& value = previous.empty() ? initial : previous;
+    protocol->SetSelectedIndex(IsSftpServer(value) ? 1 :
+        IsRemoteAddress(value) && IsSmbServer(value) && IsSmbEnabledForSession() ? 2 : 0);
     auto* address = field(IDS_CRFILES_DEVICE_ADDRESS);
-    address->SetText(base::UTF8ToUTF16(previous));
+    address->SetText(base::UTF8ToUTF16(value));
     address->SetPlaceholderText(u"webdavs://");
     protocol->SetCallback(base::BindRepeating([](views::Combobox* picker, views::Textfield* address_input) {
       const auto choice = picker->GetSelectedIndex().value_or(0);
@@ -1407,6 +1449,10 @@ class NetworkPage : public views::View,
         return false;
       }
       if (!original.empty() && original != parsed->Url()) ForgetRecentConnection(original);
+      if (original.empty() && page->quick_scroll_->GetVisible()) {
+        page->quick_->Clear();
+        page->quick_scroll_->SetVisible(false);
+      }
       page->recent_ = false;
       page->collapsed_[0] = false;
       if (page->running_) page->RefreshCatalog(true);
@@ -1548,6 +1594,10 @@ class NetworkPage : public views::View,
       return;
     }
     authentication_deadline_.Stop(); authenticating_ = false;
+    const auto& server = credentials.location.server;
+    RememberNetworkScheme(IsSftpServer(server) ? "sftp://" :
+                          IsWebDavServer(server) ? "webdavs://" : "smb://");
+    if (!device_mode_ && quick_scroll_->GetVisible()) quick_->Clear();
     const bool save_failed = preferences.save_location.has_value() &&
         !SaveNetworkLocation(credentials.location.Url(), credentials.user, credentials.domain,
                              *preferences.save_location, credentials.password.empty());
@@ -2819,7 +2869,9 @@ class NetworkPage : public views::View,
   std::unique_ptr<RemoteConnectionBubble> connection_bubble_;
   raw_ptr<views::View> list_;
   raw_ptr<RemoteStateView> remote_state_;
-  raw_ptr<views::Label> state_ = nullptr;
+  raw_ptr<views::ScrollView> quick_scroll_ = nullptr;
+  raw_ptr<QuickConnectView> quick_ = nullptr;
+  int discovery_error_ = 0;
   raw_ptr<AnimatedScrollView> scroll_;
   raw_ptr<views::Label> status_;
   std::optional<int> restored_scroll_;

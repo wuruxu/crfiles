@@ -54,6 +54,8 @@ bool TrustSftpHost(const std::string& authority, const std::string& fingerprint)
 bool GetSmbEnabledPreference();
 bool SetSmbEnabledPreference(bool enabled);
 bool IsSmbEnabledForSession();
+std::string LastNetworkScheme();
+void RememberNetworkScheme(const std::string& scheme);
 bool GetSystemTrayEnabled();
 bool SetSystemTrayEnabled(bool enabled);
 struct FileViewPreferences {

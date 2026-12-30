@@ -523,7 +523,11 @@
       <message name="IDS_CRFILES_SFTP_CHANGED" desc="SFTP connection dialog" meaning="crFiles SFTP">The SSH host key has changed. Connection blocked.</message>
       <message name="IDS_CRFILES_SFTP_KEY_ERROR" desc="SFTP connection dialog" meaning="crFiles SFTP">Cannot read the private key. Check the path and permissions.</message>
       <message name="IDS_CRFILES_SFTP_AUTH" desc="SFTP connection dialog" meaning="crFiles SFTP">SSH authentication failed. Check your account and sign-in method.</message>
-      <message name="IDS_CRFILES_REMOTE_EMPTY" desc="Network browser" meaning="crFiles WebDAV">No servers found. Enter a webdavs://, sftp:// or smb:// address.</message>
+      <message name="IDS_CRFILES_REMOTE_EMPTY" desc="Heading after network discovery finishes without results." meaning="crFiles quick connection">No network servers found</message>
+      <message name="IDS_CRFILES_QUICK_ADDRESS" desc="Quick connection field for a host name, IP address or URL." meaning="crFiles quick connection">Server address</message>
+      <message name="IDS_CRFILES_QUICK_INVALID" desc="Invalid quick connection address." meaning="crFiles quick connection">Enter a valid server address.</message>
+      <message name="IDS_CRFILES_QUICK_SMB_OFF" desc="Shown when an SMB address is entered while SMB is disabled." meaning="crFiles quick connection">SMB is disabled. Enable it in Settings and restart crFiles.</message>
+      <message name="IDS_CRFILES_QUICK_SHOW_SERVERS" desc="Open the server list while editing an address." meaning="crFiles quick connection">Show servers</message>
       <message name="IDS_CRFILES_REMOTE_ADDRESS" desc="Network browser" meaning="crFiles WebDAV">Enter a valid webdavs://, sftp:// or smb:// address.</message>
       <message name="IDS_CRFILES_DAV_STREAM" desc="Play remote media" meaning="crFiles WebDAV">Stream in browser</message>
       <message name="IDS_CRFILES_DAV_USER" desc="Network browser" meaning="crFiles WebDAV">Username</message>

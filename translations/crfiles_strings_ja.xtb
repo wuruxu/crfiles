@@ -501,7 +501,11 @@
   <translation id="1993777348306088825">カラフル</translation>
   <translation id="4663683976202513115">クラシック</translation>
 <translation id="624949103576924766">サーバーを検索しています…</translation>
-<translation id="512104266106274293">サーバーが見つかりません。webdavs://、sftp:// または smb:// のアドレスを入力してください。</translation>
+  <translation id="9079631388041133331">ネットワークサーバーが見つかりません</translation>
+  <translation id="5890268873200313312">サーバーアドレス</translation>
+  <translation id="856003953468519017">有効なサーバーアドレスを入力してください。</translation>
+  <translation id="8893636436636175237">SMB は無効です。設定で有効にして crFiles を再起動してください。</translation>
+  <translation id="2708414247418115943">サーバーを表示</translation>
 <translation id="2496759811985238160">有効な webdavs://、sftp:// または smb:// のアドレスを入力してください。</translation>
 <translation id="3923844913201884320">ユーザー名</translation>
 <translation id="2859463511235940901">WebDAV のユーザー名とパスワードを確認してください。</translation>

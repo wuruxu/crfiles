@@ -501,7 +501,11 @@
   <translation id="1993777348306088825">Спектр</translation>
   <translation id="4663683976202513115">Классика</translation>
 <translation id="624949103576924766">Поиск серверов…</translation>
-<translation id="512104266106274293">Серверы не найдены. Введите адрес webdavs://, sftp:// или smb://.</translation>
+  <translation id="9079631388041133331">Сетевые серверы не найдены</translation>
+  <translation id="5890268873200313312">Адрес сервера</translation>
+  <translation id="856003953468519017">Введите корректный адрес сервера.</translation>
+  <translation id="8893636436636175237">SMB отключён. Включите его в настройках и перезапустите crFiles.</translation>
+  <translation id="2708414247418115943">Показать серверы</translation>
 <translation id="2496759811985238160">Введите действительный адрес webdavs://, sftp:// или smb://.</translation>
 <translation id="3923844913201884320">Имя пользователя</translation>
 <translation id="2859463511235940901">Проверьте имя пользователя и пароль WebDAV.</translation>
