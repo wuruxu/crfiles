@@ -112,6 +112,7 @@
 #include "crFiles/workspace/pane_footer_view.h"
 #include "crFiles/workspace/pane_layout_model.h"
 #include "crFiles/workspace/pane_split_view.h"
+#include "crFiles/workspace/pane_view_state.h"
 #include "crFiles/crfiles_image_preview.h"
 #include "crFiles/browser/thumbnail_scheduler.h"
 #include "crFiles/crfiles_image_viewer.h"
@@ -411,21 +412,6 @@ constexpr std::array kSortMenuLabels = {
     IDS_CRFILES_SORT_CREATED_ASCENDING, IDS_CRFILES_SORT_CREATED_DESCENDING,
     IDS_CRFILES_SORT_PERMISSIONS_ASCENDING, IDS_CRFILES_SORT_PERMISSIONS_DESCENDING};
 
-struct FileViewOptions {
-  bool icons = true;
-  int icon_index = 1;
-  FileSort sort = FileSort::kModifiedDescending;
-  bool show_hidden = false;
-  bool size_column = true;
-  bool type_column = true;
-  bool modified_column = true;
-  bool created_column = false, permissions_column = false;
-  std::array<int, 6> column_widths = {280, 90, 140, 160, 160, 140};
-  bool operator==(const FileViewOptions&) const = default;
-  NetworkColumns NetworkColumnOptions() const {
-    return {size_column, type_column, modified_column, created_column, column_widths};
-  }
-};
 bool NeedsBirthTime(const FileViewOptions& options) {
   return DirectoryLoader::NeedsBirthTime(options.sort, options.created_column);
 }
@@ -468,9 +454,9 @@ struct EntryVisuals {
     thumbnail_attempted_edge = edge;
   }
   void ResetThumbnailAttempts(const base::FilePath& path) {
-    // A manual refresh must also recheck siblings referenced by Markdown.
+    // Recheck dynamic fields and Markdown assets. Stable pages hit the shared LRU.
     // Keep the old bitmap on screen while the new request runs.
-    if (croffice::preview::IsMarkdownPath(path)) SetThumbnailTier(0);
+    if (IsDocumentThumbnailPath(path)) SetThumbnailTier(0);
     else thumbnail_attempted_edge = thumbnail_source_edge;
   }
   unsigned document_retries = 0;
@@ -5806,36 +5792,11 @@ class FilesView : public views::View, public views::TextfieldController, public 
   void FileSelected(const ui::SelectedFileInfo& file, int) override {
     RememberFileAccess(file.path());
     destination_dialog_.reset();
-    if (selecting_send_) {
-      selecting_send_ = false;
-      ShowSharing({file.path()});
-      return;
-    }
     StartMenuTransfer(std::move(destination_sources_), file.path(), destination_move_);
   }
-  void MultiFilesSelected(const std::vector<ui::SelectedFileInfo>& files) override {
-    destination_dialog_.reset();
-    selecting_send_ = false;
-    std::vector<base::FilePath> paths;
-    for (const auto& file : files) {
-      RememberFileAccess(file.path());
-      paths.push_back(file.path());
-    }
-    if (!paths.empty()) ShowSharing(std::move(paths));
-  }
   void FileSelectionCanceled() override {
-    destination_dialog_.reset(); destination_sources_.clear(); selecting_send_ = false;
+    destination_dialog_.reset(); destination_sources_.clear();
   }
-  void ChooseFilesToSend() {
-    if (destination_dialog_) return;
-    if (SharingBusy()) { ShowSharing({}); return; }
-    selecting_send_ = true;
-    destination_dialog_ = ui::SelectFileDialog::Create(this, nullptr);
-    destination_dialog_->SelectFile(ui::SelectFileDialog::SELECT_OPEN_MULTI_FILE,
-        Text(IDS_CRFILES_TRAY_SEND), ActivePane()->Current().path, nullptr, 0, {},
-        GetWidget()->GetNativeWindow(), nullptr);
-  }
-  void ShowReceivedFiles() { Received(); }
   void ShowReceivedDirectory(const base::FilePath& directory) {
     if (directory.empty() || !directory.IsAbsolute()) return;
     if (auto* pane = ActivePane()) {
@@ -7163,14 +7124,7 @@ class FilesView : public views::View, public views::TextfieldController, public 
       result.Set("history_page", pane->history_page_); result.Set("search_page", pane->search_page_);
       result.Set("id", pane->pane_id_); result.Set("name", pane->pane_name_);
       result.Set("path", tab.path.AsUTF8Unsafe()); result.Set("scroll", pane->restored_scroll_.value_or(tab.scroll));
-      result.Set("icons", options.icons); result.Set("icon_index", options.icon_index);
-      result.Set("sort", static_cast<int>(options.sort)); result.Set("hidden", options.show_hidden);
-      result.Set("size_column", options.size_column); result.Set("type_column", options.type_column);
-      result.Set("modified_column", options.modified_column);
-      result.Set("created_column", options.created_column);
-      result.Set("permissions_column", options.permissions_column);
-      base::ListValue widths; for (int width : options.column_widths) widths.Append(width);
-      result.Set("widths", std::move(widths));
+      options.Save(result);
     }
     return result;
   }
@@ -7232,19 +7186,7 @@ class FilesView : public views::View, public views::TextfieldController, public 
       auto pane = std::make_unique<FilesView>(this, base::FilePath(), false, false, false, id, name ? *name : "");
       if (const auto* saved_id = data.FindString("id"); saved_id && base::Uuid::ParseLowercase(*saved_id).is_valid() && ids.insert(*saved_id).second)
         pane->pane_id_ = *saved_id;
-      auto& options = pane->Current().options;
-      options.icons = data.FindBool("icons").value_or(true);
-      options.icon_index = std::clamp(data.FindInt("icon_index").value_or(1), 0, static_cast<int>(kFileIconSizes.size()) - 1);
-      options.sort = static_cast<FileSort>(std::clamp(
-          data.FindInt("sort").value_or(static_cast<int>(options.sort)), 0, 11));
-      options.show_hidden = data.FindBool("hidden").value_or(false);
-      options.size_column = data.FindBool("size_column").value_or(true);
-      options.type_column = data.FindBool("type_column").value_or(true);
-      options.modified_column = data.FindBool("modified_column").value_or(true);
-      options.created_column = data.FindBool("created_column").value_or(false);
-      options.permissions_column = data.FindBool("permissions_column").value_or(false);
-      if (const auto* widths = data.FindList("widths"); widths)
-        for (size_t i = 0; i < std::min(widths->size(), options.column_widths.size()); ++i) options.column_widths[i] = std::clamp((*widths)[i].GetIfInt().value_or(options.column_widths[i]), 60, 1000);
+      pane->Current().options.Restore(data, PaneViewKind::kLocal);
       if (id > 0) {
         const auto* saved_root = data.FindString("tag_root");
         const auto* saved_path = data.FindString("path");
@@ -7263,17 +7205,7 @@ class FilesView : public views::View, public views::TextfieldController, public 
       ++leaves;
       auto pane = std::make_unique<FilesView>(this, base::FilePath(), false, false, false, -1, std::string(), SearchScope(), true);
       auto& options = pane->Current().options;
-      options.icons = data.FindBool("icons").value_or(true);
-      options.icon_index = std::clamp(data.FindInt("icon_index").value_or(1), 0, static_cast<int>(kFileIconSizes.size()) - 1);
-      options.show_hidden = data.FindBool("hidden").value_or(false);
-      options.size_column = data.FindBool("size_column").value_or(true);
-      options.type_column = data.FindBool("type_column").value_or(true);
-      options.modified_column = data.FindBool("modified_column").value_or(true);
-      options.created_column = data.FindBool("created_column").value_or(false);
-      options.sort = static_cast<FileSort>(std::clamp(data.FindInt("sort").value_or(2), 0, 9));
-      if (const auto* widths = data.FindList("widths"))
-        for (size_t i = 0; i < std::min(widths->size(), options.column_widths.size()); ++i)
-          options.column_widths[i] = std::clamp((*widths)[i].GetIfInt().value_or(options.column_widths[i]), 60, 1000);
+      options.Restore(data, PaneViewKind::kNetwork);
       SetNetworkPageLayout(pane->network_view_, options.icons, kFileIconSizes[options.icon_index], options.show_hidden, options.NetworkColumnOptions(), static_cast<int>(options.sort));
       if (const auto* id = data.FindString("id"); id && base::Uuid::ParseLowercase(*id).is_valid() && ids.insert(*id).second)
         pane->pane_id_ = *id;
@@ -7318,19 +7250,7 @@ class FilesView : public views::View, public views::TextfieldController, public 
     if (const auto* id = data.FindString("id"); id && base::Uuid::ParseLowercase(*id).is_valid() && ids.insert(*id).second)
       pane->pane_id_ = *id;
     if (const auto* name = data.FindString("name"); name && ValidPaneName(*name)) pane->pane_name_ = *name;
-    auto& options = pane->Current().options;
-    options.icons = data.FindBool("icons").value_or(true);
-    options.icon_index = std::clamp(data.FindInt("icon_index").value_or(1), 0, static_cast<int>(kFileIconSizes.size()) - 1);
-    options.sort = static_cast<FileSort>(std::clamp(
-        data.FindInt("sort").value_or(static_cast<int>(options.sort)), 0, 11));
-    options.show_hidden = data.FindBool("hidden").value_or(false);
-    options.size_column = data.FindBool("size_column").value_or(true);
-    options.type_column = data.FindBool("type_column").value_or(true);
-    options.modified_column = data.FindBool("modified_column").value_or(true);
-    options.created_column = data.FindBool("created_column").value_or(false);
-    options.permissions_column = data.FindBool("permissions_column").value_or(false);
-    if (const auto* widths = data.FindList("widths"); widths)
-      for (size_t i = 0; i < std::min(widths->size(), options.column_widths.size()); ++i) options.column_widths[i] = std::clamp((*widths)[i].GetIfInt().value_or(options.column_widths[i]), 60, 1000);
+    pane->Current().options.Restore(data, PaneViewKind::kLocal);
     pane->restored_scroll_ = std::max(0, data.FindInt("scroll").value_or(0));
     pane->UpdateShareButton();
     return pane;
@@ -8009,9 +7929,6 @@ class FilesView : public views::View, public views::TextfieldController, public 
     if (outer) outer->Replace(target, split.get());
     parent->AddChildView(std::move(split));
     parent->InvalidateLayout();
-  }
-  void RequestSplit(int direction) {
-    if (root_) root_->SplitPane(this, direction);
   }
   void SplitPane(FilesView* target, int direction, base::FilePath path = {}, std::optional<RemoteCredentials> network = std::nullopt,
                  std::optional<gfx::Rect> preview_bounds = std::nullopt) {
@@ -9957,9 +9874,9 @@ class FilesView : public views::View, public views::TextfieldController, public 
     return *data.tooltip;
   }
   void RememberRowThumbnail(const base::FilePath& path, const EntryVisuals& visual) {
-    // Dependency-free Markdown is already in the shared memory LRU.
-    // Never snapshot an external image under just the document's path.
-    if (croffice::preview::IsMarkdownPath(path) || visual.thumbnail_display.isNull() ||
+    // The shared document cache checks dependency and lifetime flags that
+    // a presentation-only snapshot cannot preserve.
+    if (IsDocumentThumbnailPath(path) || visual.thumbnail_display.isNull() ||
         visual.thumbnail_source_edge < RowThumbnailEdge(path,visual.thumbnail_display_edge)) return;
     // Copy only already-rendered representations. Do not retain the lazy
     // resize source (and its potentially large original) or generate pixels here.
@@ -10849,11 +10766,6 @@ class FilesView : public views::View, public views::TextfieldController, public 
         std::u16string(status_->GetText()) + u"\n" + NavigationPath(DisplayPath()));
     UpdateShareButton(); UpdateFooterVisibility();
   }
-  void OpenSelected() {
-    if (Current().selected.size() != 1) return;
-    auto path = *Current().selected.begin();
-    if (auto index = Current().entries.Find(path)) Open(path, Current().entries[*index].directory);
-  }
   bool BrowsingArchive() const { return archive_tab_.has_value(); }
   void ArchiveFolderChanged() {
     if (!BrowsingArchive()) return;
@@ -11370,7 +11282,6 @@ class FilesView : public views::View, public views::TextfieldController, public 
   uint64_t context_generation_ = 0;
   std::optional<ui::ClipboardSequenceNumberToken> clipboard_sequence_;
   scoped_refptr<ui::SelectFileDialog> destination_dialog_;
-  bool selecting_send_ = false;
   std::unique_ptr<ui::SimpleMenuModel> context_menu_, context_split_, context_open_with_, context_sort_;
   std::unique_ptr<views::MenuRunner> context_runner_;
   raw_ptr<HistoryHeader> history_header_ = nullptr;

@@ -75,6 +75,8 @@ std::string CacheKey(const base::FilePath& path, const base::File::Info& info, i
   key.WriteInt(edge); key.WriteInt(static_cast<int>(kN32_SkColorType));
   if (path.MatchesFinalExtension(FILE_PATH_LITERAL(".svg"))) key.WriteString("svg-v3");
   if (croffice::preview::IsOoxmlPath(path)) {
+    // Older entries could contain a live field rendered at a different time.
+    key.WriteString("office-cache-v2");
     key.WriteString(croffice::preview::OoxmlRenderVersion(path));
     if (path.MatchesExtension(FILE_PATH_LITERAL(".xlsx")))
       key.WriteString(base::i18n::GetConfiguredLocale());

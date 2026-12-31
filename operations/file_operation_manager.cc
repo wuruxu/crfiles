@@ -166,12 +166,6 @@ std::weak_ptr<FileOperation> FileOperationManager::EnqueueRemote(OperationKind k
   }
   return job;
 }
-void FileOperationManager::Publishing(uint64_t id) {
-  auto job = Find(id);
-  if (!job || job->finished()) return;
-  job->publishing = true;
-  Changed();
-}
 void FileOperationManager::FinishRemote(uint64_t id, int error) {
   auto job = Find(id);
   if (!job || job->finished()) return;
@@ -285,7 +279,7 @@ void FileOperationManager::Pause(uint64_t id, bool paused) {
   Schedule();
 }
 void FileOperationManager::SetPaused(const Job& job, bool paused) {
-  if (job->finished() || job->progress.canceled() || job->publishing || (paused && job->conflict)) return;
+  if (job->finished() || job->progress.canceled() || (paused && job->conflict)) return;
   job->progress.SetPaused(paused);
   job->pause_pending = paused && !job->remote_title.empty() && !job->local_publish &&
       job->state == OperationState::kRunning;
@@ -389,7 +383,6 @@ void FileOperationManager::Promote(uint64_t id) {
 void FileOperationManager::Cancel(uint64_t id) {
   auto job = Find(id);
   if (!job || job->finished() || job->progress.canceled()) return;
-  if (job->publishing) return;
   job->progress.Cancel();
   job->conflict.reset();
   job->answer.Reset();

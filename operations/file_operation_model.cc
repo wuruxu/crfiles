@@ -21,7 +21,7 @@ void FileOperationModel::Update(const FileOperationManager& manager) {
     groups_[section].indices.push_back(i);
     if (job.finished()) continue;
     active_ = true;
-    if (job.conflict || job.publishing || job.progress.canceled()) continue;
+    if (!job.CanPauseOrResume()) continue;
     if (job.progress.paused()) can_resume_ = true;
     else can_pause_ = true;
     if (controls_ == kCount || section == kRunning) controls_ = section;

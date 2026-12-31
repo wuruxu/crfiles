@@ -6,7 +6,6 @@
 #define CRFILES_SHARING_NEARBY_SOCKET_H_
 
 #include <utility>
-#include <string>
 #include <vector>
 #include "build/build_config.h"
 
@@ -14,7 +13,6 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
-#include <netioapi.h>
 #else
 #include <arpa/inet.h>
 #include <errno.h>
@@ -29,9 +27,6 @@
 #include "base/files/file_util.h"
 #include "base/threading/platform_thread.h"
 #include "base/time/time.h"
-#if BUILDFLAG(IS_MAC)
-#include "net/base/network_interfaces.h"
-#endif
 
 namespace crfiles::nearby {
 #if BUILDFLAG(IS_WIN)
@@ -161,14 +156,9 @@ inline int PendingError(Socket socket) {
   return getsockopt(socket, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&error), &size) == 0
       ? error : SocketError();
 }
-enum class InterfaceType { kOther, kWifi, kEthernet };
-struct LocalInterface {
-  in_addr address;
-  InterfaceType type;
-};
-
-inline std::vector<LocalInterface> LocalInterfaces(bool require_multicast) {
-  std::vector<LocalInterface> result;
+// Only active multicast interfaces participate in nearby discovery.
+inline std::vector<in_addr> LocalAddresses() {
+  std::vector<in_addr> result;
 #if BUILDFLAG(IS_WIN)
   ULONG size = 16 * 1024;
   std::vector<unsigned char> storage(size);
@@ -189,72 +179,24 @@ inline std::vector<LocalInterface> LocalInterfaces(bool require_multicast) {
   if (status != NO_ERROR) return result;
   for (auto* adapter = addresses; adapter; adapter = adapter->Next) {
     if (adapter->OperStatus != IfOperStatusUp || adapter->IfType == IF_TYPE_SOFTWARE_LOOPBACK ||
-        (require_multicast && (adapter->Flags & IP_ADAPTER_NO_MULTICAST))) continue;
-    InterfaceType type = InterfaceType::kOther;
-    if (!require_multicast) {
-      if (adapter->IfType == IF_TYPE_IEEE80211) {
-        type = InterfaceType::kWifi;
-      } else if (adapter->IfType == IF_TYPE_ETHERNET_CSMACD) {
-        MIB_IF_ROW2 row{};
-        row.InterfaceLuid = adapter->Luid;
-        if (GetIfEntry2(&row) == NO_ERROR && row.InterfaceAndOperStatusFlags.HardwareInterface)
-          type = InterfaceType::kEthernet;
-      }
-    }
+        (adapter->Flags & IP_ADAPTER_NO_MULTICAST)) continue;
     for (auto* item = adapter->FirstUnicastAddress; item; item = item->Next) {
       if (item->Address.lpSockaddr && item->Address.lpSockaddr->sa_family == AF_INET)
-        result.push_back({reinterpret_cast<sockaddr_in*>(item->Address.lpSockaddr)->sin_addr, type});
+        result.push_back(reinterpret_cast<sockaddr_in*>(item->Address.lpSockaddr)->sin_addr);
     }
   }
 #else
-#if BUILDFLAG(IS_MAC)
-  // Chromium queries Darwin's interface media types. /sys/class/net is Linux
-  // specific; interface names such as en0 do not identify Wi-Fi vs Ethernet.
-  net::NetworkInterfaceList networks;
-  if (!require_multicast) {
-    net::GetNetworkList(&networks, net::INCLUDE_HOST_SCOPE_VIRTUAL_INTERFACES);
-  }
-#endif
   ifaddrs* addresses = nullptr;
   if (getifaddrs(&addresses) != 0) return result;
   for (auto* item = addresses; item; item = item->ifa_next) {
     if (!item->ifa_addr || item->ifa_addr->sa_family != AF_INET ||
         !(item->ifa_flags & IFF_UP) ||
-        (require_multicast && !(item->ifa_flags & IFF_MULTICAST)) ||
+        !(item->ifa_flags & IFF_MULTICAST) ||
         (item->ifa_flags & IFF_LOOPBACK)) continue;
-    InterfaceType type = InterfaceType::kOther;
-    if (!require_multicast && item->ifa_name) {
-#if BUILDFLAG(IS_MAC)
-      for (const auto& network : networks) {
-        if (network.name != item->ifa_name) continue;
-        if (network.type == net::NetworkChangeNotifier::CONNECTION_WIFI)
-          type = InterfaceType::kWifi;
-        else if (network.type == net::NetworkChangeNotifier::CONNECTION_ETHERNET)
-          type = InterfaceType::kEthernet;
-        break;
-      }
-#else
-      const auto interface_path = base::FilePath("/sys/class/net").Append(item->ifa_name);
-      if (base::DirectoryExists(interface_path.Append("wireless")) ||
-          base::PathExists(interface_path.Append("phy80211"))) {
-        type = InterfaceType::kWifi;
-      } else if (base::PathExists(interface_path.Append("device"))) {
-        std::string hardware_type;
-        if (base::ReadFileToStringWithMaxSize(interface_path.Append("type"), &hardware_type, 32) &&
-            (hardware_type == "1\n" || hardware_type == "1"))
-          type = InterfaceType::kEthernet;
-      }
-#endif
-    }
-    result.push_back({reinterpret_cast<sockaddr_in*>(item->ifa_addr)->sin_addr, type});
+    result.push_back(reinterpret_cast<sockaddr_in*>(item->ifa_addr)->sin_addr);
   }
   freeifaddrs(addresses);
 #endif
-  return result;
-}
-inline std::vector<in_addr> LocalAddresses() {
-  std::vector<in_addr> result;
-  for (const auto& entry : LocalInterfaces(true)) result.push_back(entry.address);
   return result;
 }
 }  // namespace crfiles::nearby

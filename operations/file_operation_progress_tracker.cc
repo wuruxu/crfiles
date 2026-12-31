@@ -13,7 +13,7 @@ TransferPhase Phase(const FileOperation& job) {
   if (job.pause_pending) return TransferPhase::kPausing;
   if (job.progress.paused()) return TransferPhase::kPaused;
   if (job.state != OperationState::kRunning) return TransferPhase::kQueued;
-  if (job.publishing || job.local_publish) return TransferPhase::kPublishing;
+  if (job.local_publish) return TransferPhase::kPublishing;
   return job.progress.preparing ? TransferPhase::kPreparing : TransferPhase::kRunning;
 }
 

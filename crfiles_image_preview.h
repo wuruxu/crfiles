@@ -11,14 +11,6 @@
 namespace libcr { class SvgDecoder; }
 
 namespace crfiles {
-// Images/SVG/HEIC/HEIF, PDF first pages, and static video frames (up to 256 px).
-// Video decode runs in a time-limited child; decoding calls are worker-only.
-// Blocking decode: use MayBlock + WithBaseSyncPrimitives worker traits.
-// Encoded inputs share a 128 MiB admission budget. Raster/HEIC pixels and
-// PDF/SVG outputs share 320 MiB; larger HEIC requests run exclusively (up to
-// 800 MiB estimated buffers). Codec-private scratch and retained caches are
-// separate. PDFium/HEIC access is serialized; HEIC primary images allow 64 MP.
-gfx::ImageSkia LoadImagePreview(const base::FilePath& path, int maximum_edge);
 // UI-safe memory-only lookup using the directory's metadata snapshot. Performs
 // no filesystem IO or decoding; mutation epochs reject invalidated entries.
 gfx::ImageSkia FindMemoryThumbnail(const base::FilePath& path, int64_t size,
@@ -33,6 +25,13 @@ gfx::ImageSkia FindCachedThumbnail(const base::FilePath& path, int maximum_edge,
 gfx::ImageSkia LoadCachedThumbnail(const base::FilePath& path, int maximum_edge,
     const std::shared_ptr<std::atomic_bool>& canceled, bool* retry_document = nullptr,
     int row_edge = 0);
+// Images/SVG/HEIC/HEIF, PDF first pages, and static video frames (up to 256 px).
+// Video decode runs in a time-limited child; decoding calls are worker-only.
+// Blocking decode: use MayBlock + WithBaseSyncPrimitives worker traits.
+// Encoded inputs share a 128 MiB admission budget. Raster/HEIC pixels and
+// PDF/SVG outputs share 320 MiB; larger HEIC requests run exclusively (up to
+// 800 MiB estimated buffers). Codec-private scratch and retained caches are
+// separate. PDFium/HEIC access is serialized; HEIC primary images allow 64 MP.
 // Cooperative cancellation around IO and decode stages; an executing codec call
 // finishes before cancellation can be observed. PDF progressive rendering also
 // checks cancellation and a time budget; PDF loading/parsing cannot be interrupted.

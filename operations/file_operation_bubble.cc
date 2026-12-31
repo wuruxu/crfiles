@@ -418,7 +418,7 @@ void FileOperationBubble::SyncRows() {
       const size_t index = group.indices[slot];
       const auto& job = *jobs[index];
       retained.insert(job.id);
-      RowState state{job.finished(), job.publishing || job.progress.canceled(),
+      RowState state{job.finished(), job.progress.canceled(),
                      job.state == OperationState::kResolving, !!job.retry_remote, job.retried.size(), expanded_[job.id], section, job.question};
       auto existing = rows_.find(job.id);
       const bool just_finished = existing != rows_.end() && !existing->second.state.finished && state.finished;
@@ -503,7 +503,7 @@ void FileOperationBubble::AddJob(const FileOperation& job, RowState state) {
     Action(line, vector_icons::kCloseIcon, IDS_CRFILES_CLOSE,
            base::BindRepeating(&FileOperationManager::Dismiss, base::Unretained(&manager_.get()), job.id));
   }
-  if (!job.finished() && !job.conflict && !job.publishing && !job.progress.canceled()) {
+  if (job.CanPauseOrResume()) {
     if (job.state == OperationState::kQueued)
       Action(line, kArrowUpwardIcon, IDS_CRFILES_OPERATIONS_PROMOTE,
           base::BindRepeating(&FileOperationManager::Promote, base::Unretained(&manager_.get()), job.id));

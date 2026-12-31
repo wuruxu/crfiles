@@ -2838,30 +2838,6 @@ NearbySharing::NearbySharing()
 #endif
 }
 NearbySharing::~NearbySharing() { Disable(); }
-std::vector<NearbySharing::LocalAddress> NearbySharing::GetLocalIPv4Addresses() {
-  std::vector<LocalAddress> result;
-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
-  if (!nearby::InitializeSockets()) return result;
-  for (const auto& entry : nearby::LocalInterfaces(false)) {
-    const auto address = entry.address;
-    if (!IsPrivateAddress(address)) continue;
-    std::array<char, INET_ADDRSTRLEN> text{};
-    if (inet_ntop(AF_INET, &address, text.data(), text.size())) {
-      InterfaceType type = InterfaceType::kOther;
-      if (entry.type == nearby::InterfaceType::kWifi) type = InterfaceType::kWifi;
-      if (entry.type == nearby::InterfaceType::kEthernet) type = InterfaceType::kEthernet;
-      result.push_back({text.data(), type});
-    }
-  }
-  std::stable_sort(result.begin(), result.end(), [](const auto& a, const auto& b) {
-    return a.address < b.address;
-  });
-  result.erase(std::unique(result.begin(), result.end(), [](const auto& a, const auto& b) {
-    return a.address == b.address;
-  }), result.end());
-#endif
-  return result;
-}
 base::FilePath NearbySharing::DefaultReceiveDirectory() {
 #if BUILDFLAG(IS_MAC)
   return MacDownloadsDirectory().AppendASCII("crFiles Received");

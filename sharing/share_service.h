@@ -19,12 +19,6 @@ namespace crfiles {
 class ShareService {
  public:
   static constexpr int kAvatarCount = 9;
-  // Blocking interface enumeration; call on a worker. Matches Connect's policy.
-  enum class InterfaceType { kOther, kWifi, kEthernet };
-  struct LocalAddress {
-    std::string address;
-    InterfaceType type = InterfaceType::kOther;
-  };
   enum class Stage {
     kOff, kStarting, kReady, kConnecting, kPairing, kWaiting,
     kReceivingOffer, kTransferring, kComplete, kCanceled, kError,

@@ -193,18 +193,18 @@ gfx::ImageSkia LoadThumbnailImpl(const base::FilePath& path, int maximum_edge,
   const bool disk_hit = !image.isNull();
   bool upgrade = false;
   bool persist = !memory_only;
-  bool transient = false;
+  bool reusable = true;
   if (!disk_hit) {
     if (!decode || stopped()) return {};
     if (document) {
       // Only local directory previews may resolve sibling assets. A staged
       // network download never grants access to its temporary directory.
       auto result = LoadDocumentThumbnail(path, maximum_edge, canceled, path.DirName());
-      transient = croffice::preview::IsTransient(result.failure) ||
-          (result.reasons & croffice::preview::kExternalImage);
-      if (retry_document) *retry_document = transient && result.image.isNull() && !stopped();
-      upgrade = !transient && croffice::preview::CanUpgrade(result.quality,result.failure);
-      persist = persist && croffice::preview::CanPersist(result.quality,result.failure);
+      reusable = croffice::preview::CanReuse(result.quality, result.failure, result.reasons);
+      if (retry_document)
+        *retry_document = croffice::preview::IsTransient(result.failure) && result.image.isNull() && !stopped();
+      upgrade = reusable && croffice::preview::CanUpgrade(result.quality, result.failure);
+      persist = persist && croffice::preview::CanPersist(result.quality, result.failure, result.reasons);
       image = std::move(result.image);
     } else {
       image = LoadImagePreviewCancelable(path, maximum_edge, canceled);
@@ -250,7 +250,7 @@ gfx::ImageSkia LoadThumbnailImpl(const base::FilePath& path, int maximum_edge,
     if (existing != cache.index.end() && existing->second->epoch->Matches(existing->second->revision))
       return existing->second->image;
   }
-  if (!transient) StoreThumbnail(cache,key,image,std::move(epoch),revision);
+  if (reusable) StoreThumbnail(cache,key,image,std::move(epoch),revision);
   return image;
 }
 }
@@ -278,9 +278,6 @@ gfx::ImageSkia FindCachedThumbnail(const base::FilePath& path, int maximum_edge,
 gfx::ImageSkia LoadCachedThumbnail(const base::FilePath& path, int maximum_edge,
     const std::shared_ptr<std::atomic_bool>& canceled, bool* retry_document, int row_edge) {
   return LoadThumbnailImpl(path, maximum_edge, canceled, true, retry_document, row_edge);
-}
-gfx::ImageSkia LoadImagePreview(const base::FilePath& path, int maximum_edge) {
-  return LoadImagePreviewCancelable(path, maximum_edge, {});
 }
 gfx::ImageSkia LoadImagePreviewCancelable(const base::FilePath& path, int maximum_edge,
     const std::shared_ptr<std::atomic_bool>& canceled) {

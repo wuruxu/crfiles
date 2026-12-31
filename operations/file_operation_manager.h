@@ -43,7 +43,7 @@ struct FileOperation {
   std::u16string remote_recovery;
   int remote_error = 0;
   base::OnceClosure start_remote, cancel_remote, resume_remote, retry_remote;
-  bool publishing = false;
+  // The local transfer worker owns pause and cancellation during publication.
   bool local_publish = false;
   bool pause_pending = false;
   base::RepeatingCallback<void(bool)> pause_remote;
@@ -56,6 +56,7 @@ struct FileOperation {
   FileOperationResult result;
   std::set<base::FilePath> retried;
   bool finished() const { return state == OperationState::kFinished; }
+  bool CanPauseOrResume() const { return !finished() && !conflict && !progress.canceled(); }
   bool NeedsAttention() const;
 };
 
@@ -73,7 +74,6 @@ class FileOperationManager {
       std::set<std::string> servers, std::vector<base::FilePath> sources,
       base::FilePath destination, bool uses_cache, base::OnceClosure start, base::OnceClosure cancel);
   void PausedRemote(uint64_t id);
-  void Publishing(uint64_t id);
   void FinishRemote(uint64_t id, int error);
   void Pause(uint64_t id, bool paused);
   void Cancel(uint64_t id);

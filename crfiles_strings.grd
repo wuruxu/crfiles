@@ -56,7 +56,6 @@
       <message name="IDS_CRFILES_MAC_HIDE" desc="macOS application menu item.">Hide crFiles</message>
       <message name="IDS_CRFILES_MAC_QUIT" desc="Application menu and system tray exit item.">Quit crFiles</message>
       <message name="IDS_CRFILES_TRAY_OPEN" desc="System tray menu item to restore the file browser.">Open crFiles</message>
-      <message name="IDS_CRFILES_TRAY_SEND" desc="System tray menu item to choose files for sending.">Send files…</message>
       <message name="IDS_CRFILES_ACCEPT" desc="crFiles file manager interface.">Accept</message>
       <message name="IDS_CRFILES_BACK" desc="crFiles file manager interface.">Back</message>
       <message name="IDS_CRFILES_SCROLL_PATH_LEFT" desc="Tooltip and accessible name for the left scroll arrow in the breadcrumb path bar.">Scroll path left</message>
@@ -71,7 +70,6 @@
       <message name="IDS_CRFILES_CONNECT_CERT_ERROR" desc="crFiles file manager interface.">The phone certificate does not match. No credentials were sent.</message>
       <message name="IDS_CRFILES_DESCRIPTION" desc="crFiles file manager interface.">A tabbed file manager with support for Quick Share on Android.</message>
       <message name="IDS_CRFILES_DEVICE_NAME" desc="crFiles file manager interface.">Device name</message>
-      <message name="IDS_CRFILES_DISABLE" desc="crFiles file manager interface.">Disable nearby sharing</message>
       <message name="IDS_CRFILES_DOWNLOADS" desc="crFiles file manager interface.">Downloads</message>
       <message name="IDS_CRFILES_APPLICATIONS" desc="macOS Applications folder in the sidebar.">Applications</message>
       <message name="IDS_CRFILES_PIN" desc="Pin a tab to the leading group.">Pin</message>
@@ -82,7 +80,6 @@
       <message name="IDS_CRFILES_EXIT_FULLSCREEN" desc="crFiles file manager interface.">Exit fullscreen</message>
       <message name="IDS_CRFILES_FOLDER" desc="crFiles file manager interface.">Folder</message>
       <message name="IDS_CRFILES_FORWARD" desc="crFiles file manager interface.">Forward</message>
-      <message name="IDS_CRFILES_FULLSCREEN" desc="crFiles file manager interface.">Fullscreen</message>
       <message name="IDS_CRFILES_HOME" desc="crFiles file manager interface.">Home</message>
       <message name="IDS_CRFILES_ICONS" desc="crFiles file manager interface.">Icons</message>
       <message name="IDS_CRFILES_INSTALL_ON_DEVICE" desc="crFiles file manager interface.">Install on device</message>
@@ -98,7 +95,6 @@
       <message name="IDS_CRFILES_MENU" desc="crFiles file manager interface.">Menu</message>
       <message name="IDS_CRFILES_MINIMIZE" desc="crFiles file manager interface.">Minimize</message>
       <message name="IDS_CRFILES_MORE" desc="crFiles file manager interface.">Show more</message>
-      <message name="IDS_CRFILES_NEARBY" desc="crFiles file manager interface.">Nearby devices</message>
       <message name="IDS_CRFILES_NEARBY_OFF" desc="crFiles file manager interface.">Sharing is off.</message>
       <message name="IDS_CRFILES_NEARBY_DISCOVERY_UNAVAILABLE" desc="Local device discovery is unavailable and will retry">Device discovery is unavailable. Check your network and local-network permissions. Retrying automatically; you can still use a device address.</message>
       <message name="IDS_CRFILES_NEARBY_MAC_NETWORK_UNAVAILABLE" desc="macOS Nearby Sharing discovery repeatedly failed; network and Local Network permission troubleshooting, without asserting permission denial.">Nearby device discovery is unavailable. Check your network and allow crFiles in System Settings &gt; Privacy &amp; Security &gt; Local Network. If already allowed, turn access off and on. Retrying automatically.</message>
@@ -112,11 +108,7 @@
       <message name="IDS_CRFILES_IMAGE_LOADING" desc="Status while loading an image preview.">Loading image…</message>
       <message name="IDS_CRFILES_IMAGE_PREVIOUS" desc="Image viewer toolbar and accessibility.">Previous image</message>
       <message name="IDS_CRFILES_IMAGE_NEXT" desc="Image viewer toolbar and accessibility.">Next image</message>
-      <message name="IDS_CRFILES_IMAGE_ZOOM_IN" desc="Image viewer toolbar and accessibility.">Zoom in</message>
-      <message name="IDS_CRFILES_IMAGE_ZOOM_OUT" desc="Image viewer toolbar and accessibility.">Zoom out</message>
-      <message name="IDS_CRFILES_IMAGE_FIT" desc="Fit the image preview inside the window.">Fit to window</message>
       <message name="IDS_CRFILES_IMAGE_OPEN_SYSTEM" desc="Open the selected image with the operating system's default application.">Open in system app</message>
-      <message name="IDS_CRFILES_IMAGE_PREVIEW_HINT" desc="The viewer displays a scaled static preview rather than full-resolution or animated content.">Preview quality. Open in the system app for full-resolution viewing.</message>
       <message name="IDS_CRFILES_PHONE_SEND_ERROR" desc="crFiles file manager interface.">Could not finish sending. Check the connection, available phone storage and selected media (1–128 files, up to 16 GB each and 64 GB total). Completed files are kept.</message>
       <message name="IDS_CRFILES_PHONE_SEND_PAIR" desc="crFiles file manager interface.">Pair this phone in Connect first, then send again.</message>
       <message name="IDS_CRFILES_PHONE_SEND_PREPARING" desc="crFiles file manager interface.">Preparing photos and videos…</message>
@@ -129,7 +121,6 @@
       <message name="IDS_CRFILES_REJECT" desc="crFiles file manager interface.">Reject</message>
       <message name="IDS_CRFILES_RESTORE" desc="crFiles file manager interface.">Restore</message>
       <message name="IDS_CRFILES_SELECTED" desc="crFiles file manager interface.">selected</message>
-      <message name="IDS_CRFILES_SEND" desc="crFiles file manager interface.">Send selected files</message>
       <message name="IDS_CRFILES_SEND_ERROR" desc="crFiles file manager interface.">Select files to send and check that the device is available.</message>
       <message name="IDS_CRFILES_SETTINGS" desc="crFiles file manager interface.">Settings</message>
       <message name="IDS_CRFILES_SYSTEM_LANGUAGE" desc="crFiles file manager interface.">System default</message>
@@ -180,7 +171,6 @@
       <message name="IDS_CRFILES_NAME" desc="File view options and column labels.">Name</message>
       <message name="IDS_CRFILES_SHOW_SIDEBAR" desc="Tooltip when the sidebar is hidden.">Show sidebar</message>
       <message name="IDS_CRFILES_HIDE_SIDEBAR" desc="Tooltip when the sidebar is visible.">Hide sidebar</message>
-      <message name="IDS_CRFILES_TOGGLE_SIDEBAR" desc="Tooltip for the titlebar button that shows or hides the sidebar.">Toggle sidebar</message>
       <message name="IDS_CRFILES_SIDEBAR_WIDTH" desc="File view options and column labels.">Sidebar Width</message>
       <message name="IDS_CRFILES_DESKTOP" desc="Sidebar locations and system trash.">Desktop</message>
       <message name="IDS_CRFILES_TRASH" desc="Sidebar locations and system trash.">Trash</message>
@@ -329,9 +319,7 @@
       <message name="IDS_CRFILES_SEARCH_COMPLETE" desc="Directory search page and background search status.">Search complete</message>
       <message name="IDS_CRFILES_SEARCH_FAILED" desc="Directory search page and background search status.">Search failed. Check the folder or try again.</message>
       <message name="IDS_CRFILES_SEARCH_LIMIT" desc="Directory search page and background search status.">Search limit reached; narrow your query.</message>
-      <message name="IDS_CRFILES_SEARCH_MATCHES" desc="Directory search page and background search status.">matches</message>
       <message name="IDS_CRFILES_SEARCH_SCANNED" desc="Directory search page and background search status.">scanned</message>
-      <message name="IDS_CRFILES_SEARCH_SKIPPED" desc="Directory search page and background search status.">skipped or partially searched</message>
       <message name="IDS_CRFILES_SEARCH_OPEN_FOLDER" desc="Directory search page and background search status.">Open containing folder</message>
       <message name="IDS_CRFILES_SEARCH_HIDDEN" desc="Checkbox in the search filter menu to include hidden files and folders.">Hidden File</message>
       <message name="IDS_CRFILES_SEARCH_SLIDE" desc="Slide containing the matching text in a presentation." meaning="crFiles search slide">Slide <ph name="NUMBER">$1<ex>3</ex></ph></message>
@@ -357,10 +345,8 @@
       <message name="IDS_CRFILES_COPIED" desc="Confirmation after copying the author email address.">Copied</message>
       <message name="IDS_CRFILES_EXTRACT" desc="Archive extraction menu and progress dialog.">Extract</message>
       <message name="IDS_CRFILES_EXTRACT_HERE" desc="Archive extraction menu and progress dialog.">Extract here</message>
-      <message name="IDS_CRFILES_EXTRACT_FOLDER" desc="Archive extraction menu and progress dialog.">Extract to same-name folder</message>
       <message name="IDS_CRFILES_EXTRACT_TO" desc="Archive extraction menu and progress dialog.">Extract to…</message>
       <message name="IDS_CRFILES_ARCHIVE_PASSWORD" desc="Archive extraction menu and progress dialog.">Password (optional)</message>
-      <message name="IDS_CRFILES_EXTRACT_NOTICE" desc="Archive extraction menu and progress dialog.">Existing files and folders will not be overwritten.</message>
       <message name="IDS_CRFILES_EXTRACTING" desc="Archive extraction menu and progress dialog.">Extracting…</message>
       <message name="IDS_CRFILES_EXTRACT_ERROR" desc="Archive extraction menu and progress dialog.">Extraction failed. Check the password, archive format, available space, and conflicting names.</message>
       <message name="IDS_CRFILES_EXTRACT_SUCCESS" desc="Archive extraction menu and progress dialog.">Extraction completed.</message>
@@ -432,12 +418,10 @@
       <message name="IDS_CRFILES_QS_ERROR_SOURCE" meaning="Quick Share diagnostics" desc="Quick Share error or diagnostics action.">The source file could not be read.</message>
       <message name="IDS_CRFILES_QS_ERROR_UNSUPPORTED" meaning="Quick Share diagnostics" desc="Quick Share error or diagnostics action.">This sharing request is not supported.</message>
       <message name="IDS_CRFILES_QS_ERROR_PROTOCOL" meaning="Quick Share diagnostics" desc="Quick Share error or diagnostics action.">The devices could not complete the sharing protocol.</message>
-      <message name="IDS_CRFILES_QS_COPY_DIAGNOSTIC" meaning="Quick Share diagnostics" desc="Quick Share error or diagnostics action.">Copy diagnostics</message>
     <message name="IDS_CRFILES_QS_PROGRESS_FILE" meaning="Quick Share transfer progress" desc="Transfer progress label; finished counts payload completion, not remote delivery confirmation.">File</message>
 <message name="IDS_CRFILES_QS_PROGRESS_FINISHED" meaning="Quick Share transfer progress" desc="Transfer progress label; finished counts payload completion, not remote delivery confirmation.">Files transferred</message>
 <message name="IDS_CRFILES_QS_PROGRESS_SPEED" meaning="Quick Share transfer progress" desc="Transfer progress label; finished counts payload completion, not remote delivery confirmation.">Transfer speed</message>
 <message name="IDS_CRFILES_QS_PROGRESS_REMAINING" meaning="Quick Share transfer progress" desc="Transfer progress label; finished counts payload completion, not remote delivery confirmation.">Time remaining (min:sec)</message>
-<message name="IDS_CRFILES_QUICK_SHARE_FOLDER_HINT" desc="Quick Share directory selection and protocol limitations.">Send files with their folder structure. Empty folders are skipped. Up to 1024 files per transfer, including files inside folders. The receiver may handle folders differently.</message>
 <message name="IDS_CRFILES_QUICK_SHARE_TO_DEVICE" desc="Label to the left of the Send button in the Quick Share device popover.">Share to this device</message>
 <message name="IDS_CRFILES_QUICK_SHARE_COMPARE_CODE" desc="Quick Share label immediately followed by the verification code in bold.">Compare the code</message>
 <message name="IDS_CRFILES_QUICK_SHARE_WAIT_FOR_RECEIVER" desc="Status next to Transfer progress while waiting for the other device to accept Quick Share files.">Waiting for the other device to accept</message>
@@ -462,23 +446,17 @@
       <message name="IDS_CRFILES_TAGS_HINT" desc="Custom file tags interface.">Select tags to add or remove. Each path can have up to 6 tags. Unchanged mixed tags are preserved.</message>
       <message name="IDS_CRFILES_TAG_NAME" desc="Custom file tags interface.">Tag name</message>
       <message name="IDS_CRFILES_TAG_CREATE" desc="Custom file tags interface.">Create Tag</message>
-      <message name="IDS_CRFILES_TAG_APPLY" desc="Custom file tags interface.">Apply tags</message>
-      <message name="IDS_CRFILES_TAG_EDIT" desc="Custom file tags interface.">Edit tags</message>
       <message name="IDS_CRFILES_TAG_MIXED" desc="Custom file tags interface.">Some selected items</message>
       <message name="IDS_CRFILES_TAGS_EMPTY" desc="Custom file tags interface.">No tags yet. Create a tag to get started.</message>
       <message name="IDS_CRFILES_TAG_NAME_INVALID" desc="Custom file tags interface.">Use 1–40 characters without control characters.</message>
       <message name="IDS_CRFILES_TAG_LIMIT" desc="Custom file tags interface.">Each path can have up to 6 tags. No changes were saved.</message>
-      <message name="IDS_CRFILES_TAG_UNAVAILABLE" desc="Custom file tags interface.">Some paths are unavailable.</message>
-      <message name="IDS_CRFILES_TAGS_MAP_HINT" desc="Custom file tags interface.">Block area reflects item count. Empty tags keep a small block. Sizes include folder contents without counting nested paths twice.</message>
   <message name="IDS_CRFILES_TAG_SAVE_ERROR" desc="Warning when received files were saved but custom tag association failed">Files were received, but their tags could not be saved.</message>
-      <message name="IDS_CRFILES_TAG_ADD" desc="Custom file tag context menu and deletion.">Add Tags</message>
       <message name="IDS_CRFILES_TAG_DELETE" desc="Custom file tag context menu and deletion.">Delete Tag</message>
       <message name="IDS_CRFILES_TAG_DELETE_ERROR" desc="Custom file tag context menu and deletion.">Tags could not be deleted.</message>
       <message name="IDS_CRFILES_TAG_DELETE_CONFIRM" desc="Confirmation before deleting tags; selected virtual tag paths are listed below.">Delete the tags listed below and remove them from all associated files and folders? The files and folders themselves will be kept.</message>
       <message name="IDS_CRFILES_SYNC_START" desc="Button that starts or retries sync with the selected device.">Sync</message>
       <message name="IDS_CRFILES_SYNC_TO" desc="Two-way file synchronization interface.">Sync to</message>
       <message name="IDS_CRFILES_SYNC_SELECT_ONE" desc="Two-way file synchronization interface.">Select one file or folder to start a new sync.</message>
-      <message name="IDS_CRFILES_SYNC_RELATIONSHIPS" desc="Two-way file synchronization interface.">Sync relationships</message>
       <message name="IDS_CRFILES_SYNC_NO_DEVICES" desc="Two-way file synchronization interface.">No devices supporting sync are available. Enable nearby sharing on both devices.</message>
       <message name="IDS_CRFILES_SYNC_NONE" desc="Two-way file synchronization interface.">No sync relationships yet.</message>
       <message name="IDS_CRFILES_SYNC_WAITING" desc="Two-way file synchronization interface.">Waiting for the other device</message>
@@ -539,7 +517,6 @@
       <message name="IDS_CRFILES_DAV_REMEMBER" desc="Network browser" meaning="crFiles WebDAV">Remember password</message>
       <message name="IDS_CRFILES_DAV_STORE_ERROR" desc="Network browser" meaning="crFiles WebDAV">Could not update the saved password.</message>
       <message name="IDS_CRFILES_NETWORK" desc="SMB network browser.">Network</message>
-      <message name="IDS_CRFILES_NETWORK_SERVER" desc="SMB network browser.">Server or smb://server/share</message>
       <message name="IDS_CRFILES_NETWORK_NO_SPACE" meaning="crFiles network NO_SPACE" desc="Remote file browsing and transfer controls.">Not enough space on the destination.</message>
       <message name="IDS_CRFILES_NETWORK_MISSING" meaning="crFiles network MISSING" desc="Remote file browsing and transfer controls.">The remote item no longer exists.</message>
       <message name="IDS_CRFILES_NETWORK_SHARE_MISSING" meaning="crFiles network SHARE_MISSING" desc="Remote file browsing and transfer controls.">The network share was not found.</message>
@@ -557,7 +534,6 @@
       <message name="IDS_CRFILES_NETWORK_ADVANCED" meaning="crFiles remote sign-in" desc="Expand or collapse additional network sign-in fields.">Advanced options</message>
       <message name="IDS_CRFILES_NETWORK_DOMAIN" desc="SMB network browser.">Domain (optional)</message>
       <message name="IDS_CRFILES_NETWORK_AUTH_ERROR" desc="SMB network browser.">Sign-in failed. Check your username, password and domain.</message>
-      <message name="IDS_CRFILES_NETWORK_ADDRESS_ERROR" desc="SMB network browser.">Enter a server address or smb://server/share.</message>
       <message name="IDS_CRFILES_NETWORK_TOO_LARGE" desc="SMB network browser.">The operation exceeds the supported limit: 2 GB per file, 100,000 entries, or the maximum path length.</message>
       <message name="IDS_CRFILES_NETWORK_SAVE_ERROR" desc="SMB network browser.">Could not save the file. Check free space and folder permissions.</message>
       <message name="IDS_CRFILES_NETWORK_ERROR" desc="SMB network browser.">Could not access this share. Check the address, permissions and network connection.</message>
@@ -565,15 +541,8 @@
       <message name="IDS_CRFILES_NETWORK_TIMEOUT" meaning="crFiles browser" desc="File browser status.">Connection timed out.</message>
       <message name="IDS_CRFILES_NETWORK_INTERRUPTED" meaning="crFiles browser" desc="File browser status.">The network connection was interrupted.</message>
       <message name="IDS_CRFILES_SEARCH_NO_MATCHES" meaning="crFiles browser" desc="File browser status.">No matching files.</message>
-      <message name="IDS_CRFILES_NETWORK_DISCONNECTED" desc="SMB network browser.">The network worker stopped or timed out. Connect again to retry.</message>
-      <message name="IDS_CRFILES_NETWORK_SEARCHING" desc="SMB network browser.">Searching for SMB servers…</message>
-      <message name="IDS_CRFILES_NETWORK_NO_SERVERS" desc="SMB network browser.">No SMB servers found. You can enter a server address to connect.</message>
-      <message name="IDS_CRFILES_NETWORK_SAVE" desc="SMB network browser.">Save copy…</message>
       <message name="IDS_CRFILES_NETWORK_LIMIT" desc="SMB network browser.">Showing the first 1,000 entries.</message>
-      <message name="IDS_CRFILES_NETWORK_READ_ONLY" desc="SMB network browser.">Read-only access. Changes to downloaded copies stay on this device.</message>
-      <message name="IDS_CRFILES_NETWORK_UPLOAD" desc="SMB network file operations.">Upload…</message>
       <message name="IDS_CRFILES_NETWORK_UPLOADING" desc="SMB network file operations.">Uploading…</message>
-      <message name="IDS_CRFILES_NETWORK_UPLOAD_LIMIT" desc="SMB network file operations.">This version supports uploads up to 2 GB per file.</message>
       <message name="IDS_CRFILES_NETWORK_DELETE" desc="SMB network file operations.">Delete</message>
       <message name="IDS_CRFILES_NETWORK_DELETE_CONFIRM" desc="SMB network file operations.">Permanently delete the selected items and all folder contents from the server? This cannot be undone.</message>
       <message name="IDS_CRFILES_NETWORK_OPERATION_ERROR" desc="SMB network file operations.">Could not complete the operation. Check permissions, file names and the network connection.</message>
@@ -635,7 +604,6 @@
       <message name="IDS_CRFILES_APPLY_REMAINING" meaning="crFiles file browser actions" desc="Search, operation center and network browser controls.">Apply to remaining conflicts</message>
       <message name="IDS_CRFILES_CLEAR_INDEX" meaning="crFiles file browser actions" desc="Search, operation center and network browser controls.">Disable and clear this folder’s index</message>
       <message name="IDS_CRFILES_COMPLETED" meaning="crFiles file browser actions" desc="Search, operation center and network browser controls.">Completed</message>
-      <message name="IDS_CRFILES_CONTENT_SKIPPED" meaning="crFiles file browser actions" desc="Search, operation center and network browser controls.">Unreadable, unsupported or incomplete</message>
       <message name="IDS_CRFILES_DISCOVERED" meaning="crFiles file browser actions" desc="Search, operation center and network browser controls.">Discovered on this network</message>
       <message name="IDS_CRFILES_EDIT_LOCATION" meaning="crFiles file browser actions" desc="Search, operation center and network browser controls.">Edit network location</message>
       <message name="IDS_CRFILES_FORGET_PASSWORD" meaning="crFiles file browser actions" desc="Search, operation center and network browser controls.">Remove saved password</message>
@@ -648,7 +616,6 @@
       <message name="IDS_CRFILES_LINE" meaning="crFiles file browser actions" desc="Search, operation center and network browser controls.">Line</message>
       <message name="IDS_CRFILES_NOT_DISCOVERED" meaning="crFiles file browser actions" desc="Search, operation center and network browser controls.">Not discovered</message>
       <message name="IDS_CRFILES_PAGE" meaning="crFiles file browser actions" desc="Search, operation center and network browser controls.">Page</message>
-      <message name="IDS_CRFILES_PATH_SKIPPED" meaning="crFiles file browser actions" desc="Search, operation center and network browser controls.">Links, special files or inaccessible paths</message>
       <message name="IDS_CRFILES_PAUSE_ALL" meaning="crFiles file browser actions" desc="Search, operation center and network browser controls.">Pause all</message>
       <message name="IDS_CRFILES_RELEVANCE" meaning="crFiles file browser actions" desc="Search, operation center and network browser controls.">Relevance</message>
       <message name="IDS_CRFILES_RESUME_ALL" meaning="crFiles file browser actions" desc="Search, operation center and network browser controls.">Resume all</message>

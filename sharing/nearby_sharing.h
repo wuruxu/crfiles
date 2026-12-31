@@ -26,8 +26,6 @@ namespace crfiles {
 // Discovery is only an untrusted address hint, never an authorization decision.
 class NearbySharing : public ShareService {
  public:
-  static std::vector<LocalAddress> GetLocalIPv4Addresses();
-
   NearbySharing();
   ~NearbySharing() override;
   NearbySharing(const NearbySharing&) = delete;
