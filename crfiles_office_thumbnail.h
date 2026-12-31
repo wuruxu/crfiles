@@ -21,8 +21,10 @@ struct DocumentThumbnail {
   gfx::ImageSkia image;
   croffice::preview::Quality quality = croffice::preview::Quality::kUnavailable;
   croffice::preview::Failure failure = croffice::preview::Failure::kNone;
+  unsigned reasons = 0;
 };
 DocumentThumbnail LoadDocumentThumbnail(const base::FilePath& path, int edge,
-                                   const std::shared_ptr<std::atomic_bool>& canceled);
+                                   const std::shared_ptr<std::atomic_bool>& canceled,
+                                   const base::FilePath& markdown_directory = {});
 }
 #endif

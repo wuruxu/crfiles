@@ -30,6 +30,7 @@
 #include "base/i18n/rtl.h"
 #include "base/logging.h"
 #include "base/memory/discardable_memory_allocator.h"
+#include "base/memory/memory_pressure_listener_registry.h"
 #include "base/memory_coordinator/dummy_memory_consumer_registry.h"
 #include "base/memory_coordinator/memory_consumer_registry.h"
 #include "base/path_service.h"
@@ -65,6 +66,7 @@
 #include "mojo/public/cpp/bindings/generic_pending_receiver.h"
 #include "mojo/core/embedder/embedder.h"
 #include "mojo/core/embedder/scoped_ipc_support.h"
+#include "third_party/skia/include/core/SkGraphics.h"
 #include "ui/accessibility/ax_mode.h"
 #include "ui/accessibility/platform/ax_platform.h"
 #include "ui/base/ime/init/input_method_initializer.h"
@@ -492,8 +494,17 @@ int CrFilesEntry(int argc, char** argv) {
     base::i18n::InitializeICU();
     ui::RegisterPathProvider();
     base::SingleThreadTaskExecutor executor(base::MessagePumpType::UI);
+    base::MemoryPressureListenerRegistry pressure_registry;
     base::ThreadPoolInstance::CreateAndStartWithDefaultParams("OfficePreview");
-    base::ScopedClosureRunner shutdown(base::BindOnce([] { base::ThreadPoolInstance::Get()->Shutdown(); }));
+    // This process skips RunApplication(). Skia needs its own allocator
+    // when a fallback font supplies a bitmap glyph, e.g. a color emoji.
+    discardable_memory::DiscardableSharedMemoryManager discardable_memory_manager;
+    base::DiscardableMemoryAllocator::SetInstance(&discardable_memory_manager);
+    base::ScopedClosureRunner shutdown(base::BindOnce([] {
+      base::ThreadPoolInstance::Get()->Shutdown();
+      SkGraphics::PurgeAllCaches();
+      base::DiscardableMemoryAllocator::SetInstance(nullptr);
+    }));
     base::Thread thread("OfficePreviewIPC");
     if (!thread.StartWithOptions(base::Thread::Options(base::MessagePumpType::IO,0))) return 1;
     mojo::core::ScopedIPCSupport ipc(thread.task_runner(),mojo::core::ScopedIPCSupport::ShutdownPolicy::CLEAN);

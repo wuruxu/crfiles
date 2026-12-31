@@ -522,7 +522,7 @@ ui::ImageModel TabItemImage(const Tab& source,const Entry& item,bool archive) {
   }
   if (!archive) {
     if (!item.directory) {
-      auto cached=FindMemoryThumbnail(item.path,item.size,item.modified,kFileIconSizes.back());
+      auto cached=FindMemoryThumbnail(item.path,item.size,item.modified,RowThumbnailEdge(item.path,kFileIconSizes[index]));
       if (!cached.isNull()) return ui::ImageModel::FromImageSkia(cached);
     }
     if (auto cached=FindCachedFileIcon(item.path,item.mime,item.directory,kFileIconSizes[index]);

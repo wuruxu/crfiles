@@ -80,10 +80,8 @@ fmsix:
 	cp crFiles/README.md crFiles/VERSION crFiles/LICENSE "$$package/"; \
 	cp LICENSE "$$package/licenses/Chromium-LICENSE"; \
 	python3 build/util/version.py -f crFiles/VERSION -i crFiles/crFiles.AppxManifest.xml.version -o "$$package/AppxManifest.xml"; \
-	for asset in StoreLogo:50 Square44x44Logo:44 Square150x150Logo:150; do \
-		name=$${asset%:*}; size=$${asset#*:}; \
-		magick -background none crFiles/crFiles.svg -resize "$${size}x$${size}" -gravity center -extent "$${size}x$${size}" "$$package/Assets/$$name.png"; \
-	done; \
+	python3 libcr/tools/msix_icons.py crFiles --stage "$$package"; \
 	makemsix pack -d "$$package" -p "$$staging/crFiles.msix"; \
+	python3 libcr/tools/msix_icons.py crFiles --verify "$$staging/crFiles.msix"; \
 	mv -f -- "$$staging/crFiles.msix" "$(CRFILES_MSIX_PACKAGE)"; \
 	sha256sum "$(CRFILES_MSIX_PACKAGE)"

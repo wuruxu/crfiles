@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license in LICENSE.
 
 #include "crFiles/crfiles_video_thumbnail.h"
+#include "crFiles/crfiles_file_icons.h"
 
 #include <utility>
 
@@ -9,6 +10,7 @@
 #include "base/command_line.h"
 #include "base/files/file.h"
 #include "base/functional/callback.h"
+#include "base/memory/read_only_shared_memory_region.h"
 #include "base/run_loop.h"
 #include "base/task/single_thread_task_executor.h"
 #include "base/task/thread_pool/thread_pool_instance.h"
@@ -28,6 +30,7 @@
 #endif
 
 namespace crfiles {
+static_assert(kMaxFileIconEdge <= libcr::kMaxVideoThumbnailEdge);
 bool IsVideoThumbnailPath(const base::FilePath& path) {
   for (const auto* extension : {FILE_PATH_LITERAL(".mp4"), FILE_PATH_LITERAL(".mov"), FILE_PATH_LITERAL(".m4v"),
       FILE_PATH_LITERAL(".mkv"), FILE_PATH_LITERAL(".webm")})
@@ -51,7 +54,7 @@ VideoThumbnailService::~VideoThumbnailService() = default;
 void VideoThumbnailService::Decode(const base::FilePath& path, uint32_t edge, const std::vector<uint8_t>& access_bookmark, DecodeCallback callback) {
   auto access_grant = ResolveFileAccessBookmark(access_bookmark);
   mojom::VideoThumbnailPtr result;
-  if (!path.IsAbsolute() || edge == 0 || edge > 128) {
+  if (!path.IsAbsolute() || edge == 0 || edge > kMaxFileIconEdge) {
     std::move(callback).Run(std::move(result)); return;
   }
 #if BUILDFLAG(ENABLE_FFMPEG) || BUILDFLAG(IS_MAC)
@@ -64,12 +67,14 @@ void VideoThumbnailService::Decode(const base::FilePath& path, uint32_t edge, co
     if (bitmap.isNull()) bitmap = libcr::DecodeVideoThumbnailFrame(
         base::File(path, base::File::FLAG_OPEN | base::File::FLAG_READ), static_cast<int>(edge));
 #endif
-    if (!bitmap.isNull() && bitmap.width() <= static_cast<int>(edge) && bitmap.height() <= static_cast<int>(edge)) {
-      result = mojom::VideoThumbnail::New();
-      result->width = bitmap.width(); result->height = bitmap.height();
-      result->pixels.resize(128u * 128u * 4u, 0);
-      if (!bitmap.readPixels(SkImageInfo::MakeN32Premul(result->width, result->height),
-          result->pixels.data(), result->width * 4, 0, 0)) result.reset();
+    if (!bitmap.drawsNothing() && bitmap.width() <= static_cast<int>(edge) && bitmap.height() <= static_cast<int>(edge)) {
+      const auto info = SkImageInfo::MakeN32Premul(bitmap.width(), bitmap.height());
+      auto shared = base::ReadOnlySharedMemoryRegion::Create(info.computeMinByteSize());
+      if (shared.IsValid() && bitmap.readPixels(info, shared.mapping.memory(), info.minRowBytes(), 0, 0)) {
+        result = mojom::VideoThumbnail::New();
+        result->width = bitmap.width(); result->height = bitmap.height();
+        result->pixels = std::move(shared.region);
+      }
     }
   }
 #endif

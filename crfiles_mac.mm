@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 #include "crFiles/crfiles_file_access.h"
+#include "crFiles/crfiles_file_icons.h"
 #include "crFiles/crfiles_mac.h"
 #include "crFiles/crfiles_window.h"
 
@@ -379,7 +380,7 @@ base::FilePath MediaDirectoryMac(bool pictures) {
 
 SkBitmap DecodeVideoThumbnailMac(const base::FilePath& path, int edge) {
   @autoreleasepool {
-    if (!path.IsAbsolute() || edge <= 0 || edge > 128) return {};
+    if (!path.IsAbsolute() || edge <= 0 || edge > kMaxFileIconEdge) return {};
     AVURLAsset* asset = [AVURLAsset URLAssetWithURL:base::apple::FilePathToNSURL(path)
                                          options:nil];
     AVAssetImageGenerator* generator =

@@ -151,7 +151,8 @@ void StoreThumbnail(ThumbnailCache& cache, const ThumbnailKey& key, const gfx::I
   cache.index.emplace(key, cache.recent.begin()); cache.bytes += bytes;
 }
 gfx::ImageSkia LoadThumbnailImpl(const base::FilePath& path, int maximum_edge,
-    const std::shared_ptr<std::atomic_bool>& canceled, bool decode, bool* retry_document = nullptr) {
+    const std::shared_ptr<std::atomic_bool>& canceled, bool decode, bool* retry_document = nullptr,
+    int edge = 0) {
   if (retry_document) *retry_document = false;
   auto stopped = [&] { return canceled && canceled->load(std::memory_order_relaxed); };
   if (stopped() || maximum_edge <= 0) return {};
@@ -159,8 +160,16 @@ gfx::ImageSkia LoadThumbnailImpl(const base::FilePath& path, int maximum_edge,
   if (maximum_edge > (document ? croffice::preview::kMaxEdge : 720)) return {};
   auto epoch = ObserveFileCachePath(path, false);
   const auto revision = epoch->revision.load();
+  // A stale read says nothing about whether the document can be rendered.
+  // Use the bounded document retry queue instead of recording a failed tile.
+  auto stale = [&]() -> gfx::ImageSkia {
+    if (retry_document && document && !stopped()) *retry_document = true;
+    return {};
+  };
+  if (!epoch->Matches(revision)) return stale();
   base::File::Info before;
-  if (!base::GetFileInfo(path, &before) || before.is_directory || stopped()) return {};
+  if (!base::GetFileInfo(path, &before)) return stale();
+  if (before.is_directory || stopped()) return {};
   if (document && before.size <= 0) return {};
   const ThumbnailKey key{path, before.size, before.last_modified, before.creation_time, maximum_edge};
   auto& cache = Thumbnails();
@@ -175,7 +184,7 @@ gfx::ImageSkia LoadThumbnailImpl(const base::FilePath& path, int maximum_edge,
       return found->second->image;
     }
   }
-  if (!epoch->Matches(revision)) return {};
+  if (!epoch->Matches(revision)) return stale();
   // Disk hits share the cache-probe lane and bypass decoder slots entirely.
   // Neither filesystem IO nor image decoding holds the shared memory lock.
   // Keep text documents, including formatted Markdown, out of the disk cache.
@@ -188,27 +197,32 @@ gfx::ImageSkia LoadThumbnailImpl(const base::FilePath& path, int maximum_edge,
   if (!disk_hit) {
     if (!decode || stopped()) return {};
     if (document) {
-      auto result = LoadDocumentThumbnail(path, maximum_edge, canceled);
-      transient = croffice::preview::IsTransient(result.failure);
+      // Only local directory previews may resolve sibling assets. A staged
+      // network download never grants access to its temporary directory.
+      auto result = LoadDocumentThumbnail(path, maximum_edge, canceled, path.DirName());
+      transient = croffice::preview::IsTransient(result.failure) ||
+          (result.reasons & croffice::preview::kExternalImage);
       if (retry_document) *retry_document = transient && result.image.isNull() && !stopped();
-      upgrade = croffice::preview::CanUpgrade(result.quality,result.failure);
+      upgrade = !transient && croffice::preview::CanUpgrade(result.quality,result.failure);
       persist = persist && croffice::preview::CanPersist(result.quality,result.failure);
       image = std::move(result.image);
     } else {
       image = LoadImagePreviewCancelable(path, maximum_edge, canceled);
     }
   }
-  if (stopped() || image.isNull()) return {};
+  if (stopped()) return {};
+  if (!epoch->Matches(revision)) return stale();
+  if (image.isNull()) return {};
   base::File::Info after;
   if (!base::GetFileInfo(path, &after) || after.is_directory || before.size != after.size ||
-      before.last_modified != after.last_modified || before.creation_time != after.creation_time) return {};
-  if (!epoch->Matches(revision) || stopped()) return {};
+      before.last_modified != after.last_modified || before.creation_time != after.creation_time) return stale();
+  if (!epoch->Matches(revision)) return stale();
+  if (stopped()) return {};
   if (!disk_hit && persist) WriteDiskThumbnail(path, after, maximum_edge, image, canceled);
   // Reuse the rendered hover page for the row, including when the initial
   // icon job was canceled. Keep only a small, independent bitmap in the row.
   gfx::ImageSkia row;
-  const int edge = kFileIconSizes.back();
-  if (maximum_edge > edge && upgrade) {
+  if (maximum_edge > kMaxFileIconEdge && edge > 0 && edge <= kMaxFileIconEdge && upgrade) {
     SkBitmap bitmap = image.GetRepresentation(1.f).GetBitmap();
     int longest = std::max(bitmap.width(),bitmap.height());
     if (longest > edge) {
@@ -223,12 +237,13 @@ gfx::ImageSkia LoadThumbnailImpl(const base::FilePath& path, int maximum_edge,
     }
   }
   base::AutoLock guard(cache.lock);
-  if (stopped() || !epoch->Matches(revision)) return {};
+  if (stopped()) return {};
+  if (!epoch->Matches(revision)) return stale();
   if (!row.isNull()) {
     auto row_key = key;
     std::get<4>(row_key) = edge;
     StoreThumbnail(cache,row_key,row,epoch,revision);
-  } else if (maximum_edge == edge && document) {
+  } else if (maximum_edge <= kMaxFileIconEdge && document) {
     // A slower disk probe or an icon already queued before the hover may
     // finish last. Keep the newer rendered row for this file version.
     auto existing = cache.index.find(key);
@@ -261,8 +276,8 @@ gfx::ImageSkia FindCachedThumbnail(const base::FilePath& path, int maximum_edge,
   return LoadThumbnailImpl(path, maximum_edge, canceled, false);
 }
 gfx::ImageSkia LoadCachedThumbnail(const base::FilePath& path, int maximum_edge,
-    const std::shared_ptr<std::atomic_bool>& canceled, bool* retry_document) {
-  return LoadThumbnailImpl(path, maximum_edge, canceled, true, retry_document);
+    const std::shared_ptr<std::atomic_bool>& canceled, bool* retry_document, int row_edge) {
+  return LoadThumbnailImpl(path, maximum_edge, canceled, true, retry_document, row_edge);
 }
 gfx::ImageSkia LoadImagePreview(const base::FilePath& path, int maximum_edge) {
   return LoadImagePreviewCancelable(path, maximum_edge, {});

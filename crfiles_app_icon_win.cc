@@ -4,6 +4,7 @@
 #include "crFiles/crfiles_app_icon_win.h"
 
 #include <windows.h>
+#include <appmodel.h>
 #include <shlobj.h>
 
 #include <map>
@@ -23,7 +24,14 @@
 
 namespace crfiles {
 namespace {
-constexpr wchar_t kAppId[] = L"libcr.crfiles";
+constexpr wchar_t kPortableAppId[] = L"libcr.crfiles";
+
+// Only a confirmed unpackaged process should override the shell's identity.
+// MSIX owns its AUMID, activation command and taskbar icon across updates.
+bool IsPortable() {
+  UINT32 length = 0;
+  return ::GetCurrentPackageFullName(&length, nullptr) == APPMODEL_ERROR_NO_PACKAGE;
+}
 }  // namespace
 
 HICON GetCrFilesWindowsIcon(WindowsIconSize size, HMONITOR monitor) {
@@ -51,7 +59,8 @@ HICON GetCrFilesWindowsIcon(WindowsIconSize size, HMONITOR monitor) {
 }
 
 void InitializeCrFilesWindowsIdentity() {
-  const HRESULT result = ::SetCurrentProcessExplicitAppUserModelID(kAppId);
+  if (!IsPortable()) return;
+  const HRESULT result = ::SetCurrentProcessExplicitAppUserModelID(kPortableAppId);
   if (FAILED(result)) LOG(WARNING) << "Failed to set crFiles AppUserModelID, hr=" << result;
 }
 
@@ -72,6 +81,7 @@ void ConfigureCrFilesTaskbar(views::Widget* widget) {
   HWND hwnd = views::HWNDForWidget(widget);
   if (!hwnd) return;
   UpdateCrFilesWindowIcons(widget);
+  if (!IsPortable()) return;
   base::FilePath executable;
   if (base::PathService::Get(base::FILE_EXE, &executable)) {
     // A pinned shortcut must start a fresh browser without the current
@@ -81,10 +91,11 @@ void ConfigureCrFilesTaskbar(views::Widget* widget) {
     ui::win::SetAppIconForWindow(executable, 0, hwnd);
   }
   // Publish the ID last so the shell can read the complete relaunch details.
-  ui::win::SetAppIdForWindow(kAppId, hwnd);
+  ui::win::SetAppIdForWindow(kPortableAppId, hwnd);
 }
 
 void ClearCrFilesTaskbar(views::Widget* widget) {
+  if (!IsPortable()) return;
   if (HWND hwnd = views::HWNDForWidget(widget)) {
     ui::win::ClearWindowPropertyStore(hwnd);
   }

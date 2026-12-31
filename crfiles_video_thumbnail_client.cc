@@ -1,6 +1,7 @@
 // Copyright 2026 The Chromium Authors
 // Use of this source code is governed by a BSD-style license in LICENSE.
 #include "crFiles/crfiles_file_access.h"
+#include "crFiles/crfiles_file_icons.h"
 #include "crFiles/crfiles_video_thumbnail.h"
 #include <deque>
 #include <utility>
@@ -8,6 +9,7 @@
 #include "base/base_paths.h"
 #include "base/command_line.h"
 #include "base/functional/bind.h"
+#include "base/memory/read_only_shared_memory_region.h"
 #include "base/no_destructor.h"
 #include "base/path_service.h"
 #include "base/process/kill.h"
@@ -136,10 +138,14 @@ void VideoConnection::Received(std::shared_ptr<VideoRequest> request, mojom::Vid
   if (!result) { Finish({}, false); return; }
   const uint32_t edge = static_cast<uint32_t>(request->edge);
   if (!result->width || !result->height || result->width > edge || result->height > edge ||
-      result->pixels.size() != 128u * 128u * 4u) { Finish({}, true); return; }
+      !result->pixels.IsValid() || result->pixels.GetSize() != result->width * result->height * 4u) {
+    Finish({}, true); return;
+  }
+  auto mapping = result->pixels.Map();
   SkBitmap bitmap;
   const auto info = SkImageInfo::MakeN32Premul(result->width, result->height);
-  if (!bitmap.tryAllocPixels(info) || !bitmap.writePixels(SkPixmap(info, result->pixels.data(), result->width * 4))) {
+  if (!mapping.IsValid() || !bitmap.tryAllocPixels(info) ||
+      !bitmap.writePixels(SkPixmap(info, mapping.memory(), info.minRowBytes()))) {
     Finish({}, false); return;
   }
   bitmap.setImmutable();
@@ -178,7 +184,7 @@ VideoHost::~VideoHost() = default;
 }
 gfx::ImageSkia LoadVideoThumbnail(const base::FilePath& path, int maximum_edge,
     const std::shared_ptr<std::atomic_bool>& canceled) {
-  if (maximum_edge <= 0 || maximum_edge > 128 || (canceled && canceled->load())) return {};
+  if (maximum_edge <= 0 || maximum_edge > kMaxFileIconEdge || (canceled && canceled->load())) return {};
   static base::NoDestructor<VideoHost> host;
   if (!host->started) return {};
   base::AutoLock guard(host->slot);

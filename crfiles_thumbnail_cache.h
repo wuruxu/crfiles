@@ -7,7 +7,7 @@
 #include "base/files/file.h"
 #include "ui/gfx/image/image_skia.h"
 namespace crfiles {
-// Worker-only persistent cache for folder thumbnails (up to 128 pixels).
+// Worker-only persistent cache for folder thumbnails (up to 256 pixels).
 // Hover previews remain in the bounded memory cache.
 gfx::ImageSkia ReadDiskThumbnail(const base::FilePath& path, const base::File::Info& info,
     int edge, const std::shared_ptr<std::atomic_bool>& canceled);

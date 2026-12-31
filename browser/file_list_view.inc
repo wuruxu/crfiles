@@ -144,7 +144,7 @@ class FileListView : public views::View, public views::FocusChangeListener {
     if (icons_) {
       const int edge = std::max(0, std::min(cell - 12, row_height_ - 12));
       const int left = (width() - columns * (edge + 12)) / 2 + 6;
-      return gfx::Rect(left + static_cast<int>(index % columns) * (edge + 12), y + 6, edge, edge);
+      return gfx::Rect(left + static_cast<int>(index % columns) * (edge + 12), y + 6, edge, row_height_ - 12);
     }
     return gfx::Rect(x, y, cell, row_height_);
   }

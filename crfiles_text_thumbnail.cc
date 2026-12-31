@@ -1,6 +1,7 @@
 // Copyright 2026 The Chromium Authors
 // Use of this source code is governed by a BSD-style license in LICENSE.
 #include "crFiles/crfiles_text_thumbnail.h"
+#include "crFiles/crfiles_file_icons.h"
 #include <algorithm>
 #include <array>
 #include <optional>
@@ -115,7 +116,7 @@ bool IsTextThumbnailPath(const base::FilePath& path) {
 }
 gfx::ImageSkia LoadTextThumbnail(const base::FilePath& path, int edge,
     const std::shared_ptr<std::atomic_bool>& canceled) {
-  if (edge <= 0 || edge > 128 || Stopped(canceled)) return {};
+  if (edge <= 0 || edge > kMaxFileIconEdge || Stopped(canceled)) return {};
   base::File file(path, base::File::FLAG_OPEN | base::File::FLAG_READ);
   base::File::Info info;
   if (!file.IsValid() || !file.GetInfo(&info) || info.is_directory) return {};

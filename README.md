@@ -152,7 +152,7 @@ controls, menu, SVG renderer, themes and Viz compositor.
   hover/focus highlights and click ripples.
 - The combined view control toggles list/icon mode on the left and opens its
   options menu on the right. Neither button takes focus. The first menu section
-  has a discrete 22 / 32 / 48 / 64 / 96 / 128-pixel icon-size slider, a hidden-files
+  has a discrete 22 / 32 / 48 / 64 / 96 / 128 / 192 / 256-pixel icon-size slider, a hidden-files
   checkbox and an expandable Visible Columns section. Sorting is controlled by
   the list headers or the folder background context menu's Sort by submenu. Folders stay before files;
   equal sort keys are resolved by name (reversed for descending Type sorting). Name remains visible; Size, Type and Last
@@ -867,8 +867,9 @@ A waiter bypassed eight times gets priority for the next eligible slot.
 A bounded manifest lets cache lookups start before background reconciliation.
 
 Folder thumbnails also have a persistent cache of at most 4096 entries / 256 MiB.
-It covers images, SVG, PDF and video thumbnails up to 128 px; hover previews
-remain memory-only. Cache keys include the path, size, modification/creation
+It covers images, SVG, PDF and video thumbnails. Sizes through 128 px share
+128 px thumbnails. The 192 and 256 px sizes share 256 px thumbnails.
+Hover previews remain memory-only. Cache keys include the path, size, modification/creation
 timestamps and requested edge. Bounded pixel records validate dimensions and
 a SHA-256 checksum before allocation. Corrupt records are discarded, and misses
 fall back to decoding. Writes run on a separate best-effort sequence with at
@@ -933,14 +934,33 @@ resources are required.
 Files that cannot be previewed keep their normal icon. Opening a document still
 uses its associated application.
 
-Markdown files (`.md`, `.markdown`, `.mdown`, `.mkd`) use the same helper and
-renderer as the crOffice recent documents page. The preview normally reads
-up to 12 KiB and 64 lines of UTF-8 or BOM-marked UTF-16. Embedded drawing
-markers can extend the prefix to 256 KiB. It draws headings, emphasis, links, lists,
-tasks, quotes, tables and fenced code with basic highlighting. It skips
-closed YAML front matter when body text follows, joins soft-wrapped paragraphs
-and preserves nested list indentation. Image references
-show their alt text. The helper never opens linked files or fetches URLs.
+Markdown files (`.md`, `.markdown`, `.mdown`, `.mkd`) share a renderer with
+the crOffice recent documents page. The worker reads a UTF-8 or BOM-marked
+UTF-16 prefix and expands it when the first page needs more content or a
+block or image reference is incomplete.
+
+| Local view | Starting bytes / lines | Maximum bytes / lines | Pictures / decoded pixels |
+| --- | --- | --- | --- |
+| 22–48 px | 12 KiB / 64 | 32 KiB / 128 | 2 / 1 Mi |
+| 64–128 px | 12 KiB / 64 | 64 KiB / 256 | 4 / 2 Mi |
+| 192–256 px | 16 KiB / 128 | 128 KiB / 512 | 6 / 4 Mi |
+| Hover and Alt+P | 32 KiB / 128 | 256 KiB / 1024 | 8 / 8 Mi |
+
+Small Markdown tiles request a 96 px source. Drawing markers can extend the
+read to 256 KiB. Ordinary lines allow 8,192 UTF-16 units, and markup and
+links allow 16,384. Embedded image data uses the byte budget. Text layout
+is bounded separately by the visible area.
+
+The preview supports headings, links, emphasis, tasks, tables, fenced code,
+GitHub alerts, common HTML blocks, centered text and badge rows. The worker
+can read PNG, JPEG, GIF, WebP and static SVG images from the local document
+directory and its subdirectories, or decode Base64 data. It rejects absolute
+paths, parent traversal and symbolic links within the directory. Network
+downloads do not grant access to files beside the staging file. On Linux,
+an HTTPS image can use a fresh crOffice cache entry for a host with a saved
+grant. No image is fetched from the network. Missing pictures fall back to
+alt text or a compact placeholder. An external image prevents reuse of a
+thumbnail keyed solely by the document version.
 Markdown thumbnails are cached only in memory.
 
 Visible folder panes watch their directories for external changes on Linux and
@@ -1063,11 +1083,22 @@ On the Linux cross-build host, `make fmsix` packages existing Windows x64 output
 as an unsigned `/tmp/crFiles_<MAJOR>.<MINOR>.<PATCH>.<BUILD>_x64.msix`, using
 `crFiles/VERSION`. It does not compile. The package identity is `WURUXU.crFiles`
 and its publisher is `CN=72E91141-7461-4054-93AE-74652EFFF800`.
-It requires `makemsix` and ImageMagick (`magick`) and includes the same resources,
+It requires `makemsix`, ImageMagick (`magick`) and Python with Pillow 9.1 or
+newer. It includes the same resources,
 codec runtimes and licenses as `make wf0`. Override the input directory with
 `CRFILES_WIN_OUT_DIR` and the output path with `CRFILES_MSIX_PACKAGE`.
 The unsigned package is intended for Store submission or subsequent signing;
 local installation requires a signature trusted by the destination computer.
+
+Windows manages the MSIX taskbar identity, activation and icon selection.
+Portable builds keep the `libcr.crfiles` identity and executable icon.
+`make fmsix` renders the default and both unplated taskbar variants from
+`crFiles.svg` and verifies them in the archive. The path index at
+`resources/win/resources.pri` is reusable across version and artwork changes.
+If the package name, icon paths, sizes or qualifiers change, update the shared
+script and run `python3 libcr/tools/msix_icons.py crFiles --makepri PATH_TO_MAKEPRI_EXE`
+from the source root. On Linux append `--wine wine` with Windows SDK 10.0.19041.0.
+Routine packaging does not require Wine or MakePri.
 
 On the Linux cross-build host, `make wf0` packages existing out/win10 outputs
 without compiling. Override CRFILES_WIN_OUT_DIR and CRFILES_WIN_PACKAGE_ZIP to
@@ -1108,7 +1139,7 @@ sidebar and its resize edge without changing the saved sidebar preference.
 PDF thumbnails
 --------------
 List and Icon modes preview the first page of PDFs through the bundled PDFium library.
-Rendering fits the page on a white background within the existing 128 px thumbnail
+Rendering fits the page on a white background within the selected 128 or 256 px thumbnail
 limit. It uses the visible-first file-visual queue and shared 64 MiB / 1024-entry
 thumbnail LRU, with metadata and mutation checks before caching. PDFium is lazily
 initialized, and all PDF API calls and handle cleanup are serialized on workers.
@@ -1371,7 +1402,7 @@ temporary PNG files, PNG encoding or re-decoding are needed. The helper retires
 after 30 idle seconds and restarts lazily after a timeout, cancellation or crash. H.264 seeks near the start; HEVC starts from the initial
 parameter sets and decodes the first available frame, preserving aspect ratio, rotation and mirroring. The
 helper uses local-file-only custom I/O, at most 64 MiB of reads, one decoder
-thread, a 16-megapixel frame limit and a 128 px output edge. Cancellation or an
+thread, a 16-megapixel frame limit and an output edge of up to 256 px. Cancellation or an
 eight-second deadline terminates the helper. HEVC picture-buffer allocations
 are additionally capped at 32 pictures and a conservative 384 MiB budget. This is process isolation, not an
 OS security sandbox.
@@ -1396,7 +1427,7 @@ path input. Hover/press feedback does not change segment widths.
 
 ## Plain-text thumbnails
 
-In **Icon** mode, sizes **64, 96 and 128** can show a paper-style content preview
+In **Icon** mode, sizes **64, 96, 128, 192 and 256** can show a paper-style content preview
 for recognized text extensions, including `.conf`, `.txt`, `.bat`, `.sh`,
 `.ini`, `.json`, `.yaml`, `.yml`, `.log`, `.cfg`, `.toml`, `.csv`, `.xml`,
 `.bash`, `.zsh`, `.cmd` and `.ps1`. List mode and icon sizes of

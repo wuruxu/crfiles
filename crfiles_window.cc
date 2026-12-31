@@ -448,13 +448,31 @@ std::u16string PermissionsText(const std::optional<int>& permissions) {
 std::u16string CreatedText(base::Time created) {
   return created.is_null() ? u"—" : base::TimeFormatShortDateAndTime(created);
 }
+// Small Markdown tiles use a separate request size and prefix budget.
+// The source remains sharp at twice the largest display size in this tier.
+int RowThumbnailEdge(const base::FilePath& path,int edge) {
+  if (edge<=48 && croffice::preview::IsMarkdownPath(path)) return 96;
+  return FileThumbnailEdge(edge);
+}
 struct EntryVisuals {
   FileIcons images = {};
   gfx::ImageSkia thumbnail;
   gfx::ImageSkia thumbnail_display;
   int thumbnail_display_edge = 0;
   bool thumbnail_display_only = false;
-  bool thumbnail_attempted = false;
+  // A failed upgrade can leave the previous tier visible until a refresh.
+  int thumbnail_source_edge = 0;
+  int thumbnail_attempted_edge = 0;
+  void SetThumbnailTier(int edge) {
+    thumbnail_source_edge = edge;
+    thumbnail_attempted_edge = edge;
+  }
+  void ResetThumbnailAttempts(const base::FilePath& path) {
+    // A manual refresh must also recheck siblings referenced by Markdown.
+    // Keep the old bitmap on screen while the new request runs.
+    if (croffice::preview::IsMarkdownPath(path)) SetThumbnailTier(0);
+    else thumbnail_attempted_edge = thumbnail_source_edge;
+  }
   unsigned document_retries = 0;
   base::TimeTicks document_retry_at;
   std::array<bool, kFileIconSizes.size()> icon_loaded = {};
@@ -526,9 +544,11 @@ std::vector<FileVisualResult> LoadFileVisuals(std::vector<FileVisualRequest> bat
         result.retry_icon = icon.retry;
       }
     }
-    if (item.thumbnail && !stopped())
-      result.thumbnail = item.probe ? FindCachedThumbnail(item.path, kFileIconSizes.back(), item.canceled) :
-          LoadCachedThumbnail(item.path, kFileIconSizes.back(), item.canceled, &result.retry_document);
+    if (item.thumbnail && !stopped()) {
+      const int edge = RowThumbnailEdge(item.path,kFileIconSizes[item.icon_index]);
+      result.thumbnail = item.probe ? FindCachedThumbnail(item.path, edge, item.canceled) :
+          LoadCachedThumbnail(item.path, edge, item.canceled, &result.retry_document);
+    }
     // Return canceled items too, so the UI releases their pending reservations.
     results.push_back(std::move(result));
   }
@@ -564,8 +584,12 @@ class LiveDirectoryWatch {
     if (!coalesce_.IsRunning()) coalesce_.Start(FROM_HERE, base::Milliseconds(200), this, &LiveDirectoryWatch::Flush);
   }
   void Flush() {
-    { ScopedFileCacheMutation invalidate({path_}); }
     if (full_ || fallback_.IsRunning()) changes_.clear();
+    // Child mutations invalidate directory readers too. Invalidating the
+    // entire subtree for one changed file also discards unrelated renders.
+    std::vector<base::FilePath> affected(changes_.begin(), changes_.end());
+    if (affected.empty()) affected.push_back(path_);
+    { ScopedFileCacheMutation invalidate(std::move(affected)); }
     changed_.Run(path_, std::exchange(changes_, {}));
     full_ = false;
   }
@@ -2962,13 +2986,15 @@ class ViewOptions : public views::View, public views::SliderListener {
       values.insert(static_cast<float>(i) / (kFileIconSizes.size() - 1));
     slider_->SetAllowedValues(&values);
     slider_->SetValue(static_cast<float>(options_.icon_index) / (kFileIconSizes.size() - 1));
-    slider_->SetBorder(views::CreateEmptyBorder(gfx::Insets::VH(4, 12)));
-    slider_->SetPreferredSize(gfx::Size(280, 40));
+    constexpr int kTickWidth = 40;
+    constexpr int kTrackInset = kTickWidth / 2 - static_cast<int>(views::Slider::kThumbRadius);
+    slider_->SetBorder(views::CreateEmptyBorder(gfx::Insets::VH(4, kTrackInset)));
+    slider_->SetPreferredSize(gfx::Size(kTickWidth * kFileIconSizes.size(), 40));
     auto* ticks = sizes->AddChildView(std::make_unique<views::View>());
-    ticks->SetBorder(views::CreateEmptyBorder(gfx::Insets::VH(0, 12)));
     auto* ticks_layout = ticks->SetLayoutManager(std::make_unique<views::BoxLayout>(views::BoxLayout::Orientation::kHorizontal));
     for (int size : kFileIconSizes) {
       auto* tick = ticks->AddChildView(std::make_unique<views::Label>(base::NumberToString16(size)));
+      tick->SetPreferredSize(gfx::Size(kTickWidth, tick->GetPreferredSize({}).height()));
       ticks_layout->SetFlexForView(tick, 1);
     }
     // Discovery and share roots have no file metadata or hidden-file filter.
@@ -6239,9 +6265,10 @@ class FilesView : public views::View, public views::TextfieldController, public 
     hover_scheduler_.Start(false);
     hover_decode_running_ = true;
     const auto canceled = hover_cancel_;
+    const int row_edge = RowThumbnailEdge(hover_path_,kFileIconSizes[hover_owner_->Current().options.icon_index]);
     const int edge = IsDocumentThumbnailPath(hover_path_) ? croffice::preview::kMaxEdge : 720;
     base::ThreadPool::PostTaskAndReplyWithResult(FROM_HERE, {base::MayBlock(), base::WithBaseSyncPrimitives(), base::TaskPriority::USER_VISIBLE},
-        base::BindOnce(&LoadCachedThumbnail, hover_path_, edge, canceled, nullptr),
+        base::BindOnce(&LoadCachedThumbnail, hover_path_, edge, canceled, nullptr, row_edge),
         base::BindOnce(&FilesView::HoverImageLoaded, weak_.GetWeakPtr(), canceled));
   }
   void HoverImageLoaded(CancelFlag canceled, gfx::ImageSkia image) {
@@ -6257,14 +6284,27 @@ class FilesView : public views::View, public views::TextfieldController, public 
     if (!IsDocumentThumbnailPath(hover_path_)) return;
     for (const auto& [entry, button] : hover_owner_->visible_buttons_) {
       if (!button || entry->path != hover_path_) continue;
-      auto row = FindMemoryThumbnail(entry->path,entry->size,entry->modified,kFileIconSizes.back());
-      if (row.isNull()) return;
+      const int row_edge = RowThumbnailEdge(hover_path_,kFileIconSizes[hover_owner_->Current().options.icon_index]);
+      auto row = FindMemoryThumbnail(entry->path,entry->size,entry->modified,row_edge);
       auto& tab = hover_owner_->Current();
       auto& visual = tab.visuals[entry->path];
+      if (row.isNull()) {
+        // Markdown with external images cannot populate the shared row cache.
+        // A successful preview can still unblock a previously failed tile.
+        if (croffice::preview::IsMarkdownPath(entry->path) && visual.thumbnail.isNull() &&
+            !visual.thumbnail_display_only && (visual.thumbnail_attempted_edge >= row_edge ||
+                                               tab.failed_thumbnails.contains(entry->path))) {
+          tab.failed_thumbnails.erase(entry->path);
+          visual.ResetThumbnailAttempts(entry->path);
+          hover_owner_->QueueFileVisual(entry->path);
+          hover_owner_->RequestFileVisuals();
+        }
+        return;
+      }
       visual.thumbnail = std::move(row);
       visual.thumbnail_display = {};
       visual.thumbnail_display_only = false;
-      visual.thumbnail_attempted = true;
+      visual.SetThumbnailTier(row_edge);
       tab.failed_thumbnails.erase(entry->path);
       static_cast<FileButton*>(button.get())->SetFileImage(hover_owner_->FileImage(*entry));
       return;
@@ -8530,7 +8570,7 @@ class FilesView : public views::View, public views::TextfieldController, public 
       if (!revalidate) {
         tab.failed_thumbnails.clear();
         for (auto& [path, visual] : tab.visuals)
-          if (visual.thumbnail.isNull()) visual.thumbnail_attempted = false;
+          visual.ResetThumbnailAttempts(path);
         visual_queue_state_.reset();
       }
       UpdateStatus(); RequestFileVisuals(); return;
@@ -8542,7 +8582,7 @@ class FilesView : public views::View, public views::TextfieldController, public 
       if (!revalidate) {
         tab.failed_thumbnails.clear();
         for (auto& [path, visual] : tab.visuals)
-          if (visual.thumbnail.isNull()) visual.thumbnail_attempted = false;
+          visual.ResetThumbnailAttempts(path);
       }
       ApplyLiveDirectory(std::move(result));
       RequestFileVisuals();
@@ -8570,7 +8610,7 @@ class FilesView : public views::View, public views::TextfieldController, public 
         if (!revalidate) {
           tab.failed_thumbnails.clear();
           for (auto& [path, visual] : tab.visuals)
-            if (visual.thumbnail.isNull()) visual.thumbnail_attempted = false;
+            visual.ResetThumbnailAttempts(path);
         }
       } else {
         tab.selected.clear(); tab.visuals.clear(); tab.failed_thumbnails.clear();
@@ -9917,7 +9957,10 @@ class FilesView : public views::View, public views::TextfieldController, public 
     return *data.tooltip;
   }
   void RememberRowThumbnail(const base::FilePath& path, const EntryVisuals& visual) {
-    if (visual.thumbnail_display.isNull()) return;
+    // Dependency-free Markdown is already in the shared memory LRU.
+    // Never snapshot an external image under just the document's path.
+    if (croffice::preview::IsMarkdownPath(path) || visual.thumbnail_display.isNull() ||
+        visual.thumbnail_source_edge < RowThumbnailEdge(path,visual.thumbnail_display_edge)) return;
     // Copy only already-rendered representations. Do not retain the lazy
     // resize source (and its potentially large original) or generate pixels here.
     gfx::ImageSkia snapshot;
@@ -10183,20 +10226,20 @@ class FilesView : public views::View, public views::TextfieldController, public 
     if (visual.thumbnail_display_only && (visual.thumbnail_display_edge != edge || !allow_thumbnail ||
         !visual.thumbnail_display.HasRepresentation(display_scale))) {
       visual.thumbnail_display = {}; visual.thumbnail_display_only = false;
-      visual.thumbnail_attempted = false;
+      visual.SetThumbnailTier(0);
     }
     if (allow_thumbnail && visual.thumbnail.isNull()) {
       auto& cached = RowDisplay(entry.path);
       if (!cached.thumbnail.isNull() && cached.edge == edge &&
           cached.thumbnail.HasRepresentation(display_scale)) {
         visual.thumbnail_display = cached.thumbnail; visual.thumbnail_display_edge = edge;
-        visual.thumbnail_display_only = true; visual.thumbnail_attempted = true;
+        visual.thumbnail_display_only = true; visual.SetThumbnailTier(RowThumbnailEdge(entry.path,edge));
         return thumbnail_model();
       }
       if (visual.thumbnail_display_only) return thumbnail_model();
       if (!entry.directory) {
-        visual.thumbnail = FindMemoryThumbnail(entry.path, entry.size, entry.modified, kFileIconSizes.back());
-        if (!visual.thumbnail.isNull()) visual.thumbnail_attempted = true;
+        visual.thumbnail = FindMemoryThumbnail(entry.path, entry.size, entry.modified, RowThumbnailEdge(entry.path,edge));
+        if (!visual.thumbnail.isNull()) visual.SetThumbnailTier(RowThumbnailEdge(entry.path,edge));
       }
     }
     if (allow_thumbnail && !visual.thumbnail.isNull()) return thumbnail_model();
@@ -10240,9 +10283,10 @@ class FilesView : public views::View, public views::TextfieldController, public 
     const bool video = IsVideoThumbnailPath(entry.path);
     const bool document = IsDocumentThumbnailPath(entry.path);
     const bool pdf = entry.mime == "application/pdf" || entry.path.MatchesExtension(FILE_PATH_LITERAL(".pdf"));
-    const bool waiting = document && !visuals.thumbnail_attempted && visuals.document_retry_at > base::TimeTicks::Now();
+    const bool attempted = visuals.thumbnail_attempted_edge >= RowThumbnailEdge(entry.path,kFileIconSizes[options.icon_index]);
+    const bool waiting = document && !attempted && visuals.document_retry_at > base::TimeTicks::Now();
     if (waiting) ScheduleFileIconRetry(visuals.document_retry_at);
-    const bool thumbnail = !waiting && !entry.directory && !Current().failed_thumbnails.contains(entry.path) && !visuals.thumbnail_attempted &&
+    const bool thumbnail = !waiting && !entry.directory && !Current().failed_thumbnails.contains(entry.path) && !attempted &&
         (text ? text_preview : (video || pdf || document || IsHeicThumbnailPath(entry.path) ||
             entry.mime.starts_with("image/") || entry.path.MatchesExtension(FILE_PATH_LITERAL(".svg"))));
     FileVisualRequest request{entry.path, entry.mime, entry.directory, options.icon_index, false, thumbnail};
@@ -10555,8 +10599,10 @@ class FilesView : public views::View, public views::TextfieldController, public 
       bool fade_thumbnail = false;
       if (item.thumbnail) {
         auto& visuals = Current().visuals[entry->path];
+        const int requested_edge = RowThumbnailEdge(item.path,kFileIconSizes[item.icon_index]);
+        const bool higher_resolution = requested_edge > visuals.thumbnail_source_edge;
         const bool missing = result.thumbnail.isNull() && visuals.thumbnail.isNull() && !visuals.thumbnail_display_only;
-        const bool retry = missing && result.retry_document && visuals.document_retries < 2;
+        const bool retry = higher_resolution && result.retry_document && visuals.document_retries < 2;
         if (retry) {
           visuals.document_retry_at = base::TimeTicks::Now() +
               (visuals.document_retries++ == 0 ? base::Milliseconds(500) : base::Seconds(3));
@@ -10570,9 +10616,10 @@ class FilesView : public views::View, public views::TextfieldController, public 
         else Current().failed_thumbnails.erase(entry->path);
         fade_thumbnail = !item.probe && !result.thumbnail.isNull() &&
             visuals.thumbnail.isNull() && !visuals.thumbnail_display_only;
-        visuals.thumbnail_attempted = !retry;
-        // A late failed job must not replace an already available preview.
-        if (!result.thumbnail.isNull() && (visuals.thumbnail.isNull() || !IsDocumentThumbnailPath(entry->path))) {
+        // Keep a rendered hover page over a late thumbnail in the same tier.
+        if (higher_resolution && !retry) visuals.thumbnail_attempted_edge = requested_edge;
+        if (higher_resolution && !result.thumbnail.isNull()) {
+          visuals.thumbnail_source_edge = requested_edge;
           visuals.thumbnail = std::move(result.thumbnail);
           visuals.thumbnail_display = {};
           visuals.thumbnail_display_edge = 0;

@@ -27,23 +27,25 @@ mojom::OfficeBitmapPtr Share(const SkBitmap& bitmap, int edge) {
 class OfficePreviewService final : public mojom::OfficePreview {
  public:
   void Render(base::File file, croffice::preview::Format format, uint32_t edge,
-              mojo::ScopedMessagePipeHandle cancellation, RenderCallback callback) override {
+              const base::FilePath& markdown_directory, mojo::ScopedMessagePipeHandle cancellation, RenderCallback callback) override {
     using croffice::preview::Failure;
     using croffice::preview::Quality;
     if (format==croffice::preview::Format::kBoard)
-      return std::move(callback).Run(Quality::kUnavailable,Failure::kUnsupported,nullptr);
+      return std::move(callback).Run(Quality::kUnavailable,Failure::kUnsupported,0,nullptr);
     if (!edge || edge>croffice::preview::kMaxEdge)
-      return std::move(callback).Run(Quality::kUnavailable,Failure::kResourceLimit,nullptr);
+      return std::move(callback).Run(Quality::kUnavailable,Failure::kResourceLimit,0,nullptr);
     auto cancelled=[&] { return !cancellation.is_valid() || cancellation->QuerySignalsState().peer_closed(); };
-    auto result=croffice::preview::RenderPreview(file,format,croffice::preview::ThumbnailRequest(edge),cancelled);
+    auto request=croffice::preview::ThumbnailRequest(edge);
+    if (!markdown_directory.empty()) request.markdown_directory=markdown_directory.value();
+    auto result=croffice::preview::RenderPreview(file,format,request,cancelled);
     if (cancelled())
-      return std::move(callback).Run(Quality::kUnavailable,Failure::kCancelled,nullptr);
+      return std::move(callback).Run(Quality::kUnavailable,Failure::kCancelled,0,nullptr);
     if (result.bitmap.drawsNothing())
-      return std::move(callback).Run(Quality::kUnavailable,result.failure,nullptr);
+      return std::move(callback).Run(Quality::kUnavailable,result.failure,0,nullptr);
     auto shared=Share(result.bitmap,edge);
     if (!shared)
-      return std::move(callback).Run(Quality::kUnavailable,Failure::kTransient,nullptr);
-    std::move(callback).Run(result.quality,result.failure,std::move(shared));
+      return std::move(callback).Run(Quality::kUnavailable,Failure::kTransient,0,nullptr);
+    std::move(callback).Run(result.quality,result.failure,result.reasons,std::move(shared));
   }
 };
 }  // namespace

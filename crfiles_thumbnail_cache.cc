@@ -1,6 +1,7 @@
 // Copyright 2026 The Chromium Authors
 // Use of this source code is governed by a BSD-style license in LICENSE.
 #include "crFiles/crfiles_file_access.h"
+#include "crFiles/crfiles_file_icons.h"
 #include "crFiles/crfiles_thumbnail_cache.h"
 #include "crOffice/preview/office_preview.h"
 #include <algorithm>
@@ -42,7 +43,7 @@ namespace crfiles {
 namespace {
 constexpr size_t kMaximumBytes = 256 * 1024 * 1024;
 constexpr size_t kMaximumItems = 4096;
-constexpr size_t kMaximumFileBytes = 128 * 128 * 4 + 1024;
+constexpr size_t kMaximumFileBytes = kMaxFileIconEdge * kMaxFileIconEdge * 4 + 1024;
 bool Stopped(const std::shared_ptr<std::atomic_bool>& canceled) {
   return canceled && canceled->load(std::memory_order_relaxed);
 }
@@ -223,7 +224,7 @@ gfx::ImageSkia DecodeCache(std::string_view encoded, int edge) {
 }
 gfx::ImageSkia ReadDiskThumbnail(const base::FilePath& path, const base::File::Info& info,
     int edge, const std::shared_ptr<std::atomic_bool>& canceled) {
-  if (edge <= 0 || edge > 128 || Stopped(canceled)) return {};
+  if (edge <= 0 || edge > kMaxFileIconEdge || Stopped(canceled)) return {};
   const auto name = CacheKey(path, info, edge);
   std::string encoded;
   auto& cache = Cache();
@@ -265,16 +266,19 @@ namespace {
 struct PendingWrites {
   base::Lock lock;
   std::set<std::string> keys;
+  size_t bytes = 0;
 };
 PendingWrites& Writes() { static base::NoDestructor<PendingWrites> writes; return *writes; }
 struct WritePermit {
-  explicit WritePermit(std::string value);
+  WritePermit(std::string value, size_t reserved);
   ~WritePermit();
   std::string key;
+  size_t bytes;
 };
-WritePermit::WritePermit(std::string value) : key(std::move(value)) {}
+WritePermit::WritePermit(std::string value, size_t reserved) : key(std::move(value)), bytes(reserved) {}
 WritePermit::~WritePermit() {
   auto& writes = Writes(); base::AutoLock guard(writes.lock); writes.keys.erase(key);
+  writes.bytes -= bytes;
 }
 scoped_refptr<base::SequencedTaskRunner> DiskWriter() {
   static base::NoDestructor<scoped_refptr<base::SequencedTaskRunner>> runner(
@@ -284,7 +288,7 @@ scoped_refptr<base::SequencedTaskRunner> DiskWriter() {
 void StoreDiskThumbnail(const base::FilePath& path, const base::File::Info& info,
     int edge, const gfx::ImageSkia& image, const std::shared_ptr<std::atomic_bool>& canceled,
     bool upgrade) {
-  if (edge <= 0 || edge > 128 || image.isNull() || Stopped(canceled)) return;
+  if (edge <= 0 || edge > kMaxFileIconEdge || image.isNull() || Stopped(canceled)) return;
   const auto& bitmap = image.GetRepresentation(1.f).GetBitmap();
   const int width = bitmap.width(), height = bitmap.height();
   if (width <= 0 || height <= 0 || width > edge || height > edge) return;
@@ -328,16 +332,19 @@ void StoreDiskThumbnail(const base::FilePath& path, const base::File::Info& info
 void WriteDiskThumbnail(const base::FilePath& path, const base::File::Info& info,
     int edge, const gfx::ImageSkia& image, const std::shared_ptr<std::atomic_bool>& canceled,
     bool upgrade) {
-  if (edge <= 0 || edge > 128 || image.isNull() || Stopped(canceled)) return;
+  if (edge <= 0 || edge > kMaxFileIconEdge || image.isNull() || Stopped(canceled)) return;
   // Permit an upgrade behind a pending icon write. A later ordinary write
   // cannot displace the upgraded entry on the writer sequence.
   const auto key = CacheKey(path, info, edge) + (upgrade ? ":upgrade" : "");
+  const size_t bytes = static_cast<size_t>(edge) * edge * 4;
   auto& writes = Writes();
   {
     base::AutoLock guard(writes.lock);
-    // At most 2 MiB of 128 px image payloads waiting for disk. Drop optional
+    // At most 2 MiB of image payloads waiting for disk across both tiers. Drop optional
     // cache writes under pressure instead of delaying a thumbnail result.
-    if (writes.keys.size() >= 32 || !writes.keys.insert(key).second) return;
+    if (writes.keys.size() >= 32 || writes.bytes + bytes > 2u * 1024 * 1024 ||
+        !writes.keys.insert(key).second) return;
+    writes.bytes += bytes;
   }
   auto epoch = ObserveFileCachePath(path, false);
   const auto revision = epoch->revision.load();
@@ -350,6 +357,6 @@ void WriteDiskThumbnail(const base::FilePath& path, const base::File::Info& info
         before.last_modified != current.last_modified || before.creation_time != current.creation_time) return;
     if (!observed->Matches(version) || Stopped(token)) return;
     StoreDiskThumbnail(file, before, size, thumbnail, token, replace);
-  }, std::make_unique<WritePermit>(key), path, info, edge, image, canceled, std::move(epoch), revision, upgrade));
+  }, std::make_unique<WritePermit>(key, bytes), path, info, edge, image, canceled, std::move(epoch), revision, upgrade));
 }
 }

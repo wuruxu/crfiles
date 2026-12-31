@@ -10,7 +10,13 @@
 #include "ui/base/models/image_model.h"
 #include "ui/gfx/image/image_skia.h"
 namespace crfiles {
-inline constexpr std::array<int, 6> kFileIconSizes = {22, 32, 48, 64, 96, 128};
+// Indices are persisted in folder settings and workspaces. Append new sizes.
+inline constexpr std::array kFileIconSizes = {22, 32, 48, 64, 96, 128, 192, 256};
+inline constexpr int kMaxFileIconEdge = kFileIconSizes.back();
+// Share decoded pixels within each tier and retain existing 128 px cache keys.
+constexpr int FileThumbnailEdge(int icon_edge) {
+  return icon_edge <= 128 ? 128 : kMaxFileIconEdge;
+}
 // Workers return immutable pixels and a type from the static registry.
 // Native Shell and macOS application icons have no type key.
 struct FileIcon {

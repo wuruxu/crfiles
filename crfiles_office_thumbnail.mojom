@@ -1,6 +1,7 @@
 module crfiles.mojom;
 import "crOffice/preview/preview_types.mojom";
 import "mojo/public/mojom/base/file.mojom";
+import "mojo/public/mojom/base/file_path.mojom";
 import "mojo/public/mojom/base/shared_memory.mojom";
 
 struct OfficeBitmap {
@@ -12,7 +13,7 @@ struct OfficeBitmap {
 
 interface OfficePreview {
   Render(mojo_base.mojom.ReadOnlyFile file, croffice.mojom.PreviewFormat format,
-         uint32 edge, handle<message_pipe> cancellation)
+         uint32 edge, mojo_base.mojom.FilePath markdown_directory, handle<message_pipe> cancellation)
       => (croffice.mojom.PreviewQuality quality,
-          croffice.mojom.PreviewFailure failure, OfficeBitmap? bitmap);
+          croffice.mojom.PreviewFailure failure, uint32 reasons, OfficeBitmap? bitmap);
 };

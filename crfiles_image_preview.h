@@ -11,7 +11,7 @@
 namespace libcr { class SvgDecoder; }
 
 namespace crfiles {
-// Images/SVG/HEIC/HEIF, PDF first pages, and static video frames (up to 128 px).
+// Images/SVG/HEIC/HEIF, PDF first pages, and static video frames (up to 256 px).
 // Video decode runs in a time-limited child; decoding calls are worker-only.
 // Blocking decode: use MayBlock + WithBaseSyncPrimitives worker traits.
 // Encoded inputs share a 128 MiB admission budget. Raster/HEIC pixels and
@@ -31,7 +31,8 @@ gfx::ImageSkia FindCachedThumbnail(const base::FilePath& path, int maximum_edge,
 // thumbnails/hover previews up to 720 px are bounded by 64 MiB and 1024 entries;
 // larger previews bypass it.
 gfx::ImageSkia LoadCachedThumbnail(const base::FilePath& path, int maximum_edge,
-    const std::shared_ptr<std::atomic_bool>& canceled, bool* retry_document = nullptr);
+    const std::shared_ptr<std::atomic_bool>& canceled, bool* retry_document = nullptr,
+    int row_edge = 0);
 // Cooperative cancellation around IO and decode stages; an executing codec call
 // finishes before cancellation can be observed. PDF progressive rendering also
 // checks cancellation and a time budget; PDF loading/parsing cannot be interrupted.

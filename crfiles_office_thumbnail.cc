@@ -1,4 +1,5 @@
 #include "crFiles/crfiles_office_thumbnail.h"
+#include "crFiles/crfiles_file_icons.h"
 
 #include <algorithm>
 #include <deque>
@@ -36,6 +37,7 @@ struct Request {
       : file(std::move(input)), kind(format), edge(size), canceled(std::move(token)) {}
   bool Stopped() const { return abandoned.load() || (canceled && canceled->load()); }
   base::File file;
+  base::FilePath markdown_directory;
   Format kind;
   int edge;
   std::shared_ptr<std::atomic_bool> canceled;
@@ -56,7 +58,7 @@ class Connection {
       return true;
     });
     if (request->Stopped() || queue_.size() >= 16) return request->done.Signal();
-    if (request->edge > croffice::preview::kThumbnailEdge) queue_.push_front(std::move(request));
+    if (request->edge > kMaxFileIconEdge) queue_.push_front(std::move(request));
     else queue_.push_back(std::move(request));
     if (!active_) Next();
   }
@@ -109,7 +111,7 @@ class Connection {
       poll_.Start(FROM_HERE,base::Milliseconds(50),this,&Connection::Poll);
       mojo::MessagePipe cancellation;
       cancellation_=std::move(cancellation.handle0);
-      remote_->Render(std::move(active_->file),active_->kind,active_->edge,
+      remote_->Render(std::move(active_->file),active_->kind,active_->edge,active_->markdown_directory,
           std::move(cancellation.handle1),
           base::BindOnce(&Connection::Received,base::Unretained(this),active_));
       return;
@@ -129,7 +131,7 @@ class Connection {
       Finish(true);
     }
   }
-  void Received(std::shared_ptr<Request> request, Quality quality, Failure failure, mojom::OfficeBitmapPtr image) {
+  void Received(std::shared_ptr<Request> request, Quality quality, Failure failure, uint32_t reasons, mojom::OfficeBitmapPtr image) {
     if (request != active_) return;
     if (request->Stopped()) return Finish(false);
     if (!image) {
@@ -152,6 +154,7 @@ class Connection {
       request->result.image = gfx::ImageSkia::CreateFrom1xBitmap(bitmap);
       request->result.image.MakeThreadSafe();
       request->result.quality = quality;
+      request->result.reasons = reasons;
       request->result.failure = failure;
     }
     Finish(false);
@@ -186,7 +189,8 @@ struct Host {
 }  // namespace
 
 DocumentThumbnail LoadDocumentThumbnail(const base::FilePath& path, int edge,
-                                   const std::shared_ptr<std::atomic_bool>& canceled) {
+                                   const std::shared_ptr<std::atomic_bool>& canceled,
+                                   const base::FilePath& markdown_directory) {
   if (edge<=0 || edge>croffice::preview::kMaxEdge) return {{},Quality::kUnavailable,Failure::kResourceLimit};
   if (canceled && canceled->load()) return {{},Quality::kUnavailable,Failure::kCancelled};
   base::File input(path,base::File::FLAG_OPEN|base::File::FLAG_READ);
@@ -201,6 +205,7 @@ DocumentThumbnail LoadDocumentThumbnail(const base::FilePath& path, int edge,
   const auto kind = croffice::preview::IsMarkdownPath(path) ?
       Format::kMarkdown : Format::kOoxml;
   auto request = std::make_shared<Request>(std::move(input),kind,edge,canceled);
+  if (kind==Format::kMarkdown) request->markdown_directory=markdown_directory;
   if (!host->runner || !host->runner->PostTask(FROM_HERE,base::BindOnce([](std::shared_ptr<Request> item) {
         static base::NoDestructor<Connection> connection;
         connection->Submit(std::move(item));
